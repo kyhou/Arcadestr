@@ -66,6 +66,7 @@
         "depends": [
           "libc6 (>= 2.39)",
           "libsecret-1-0",
+          "libayatana-appindicator3-1",
           "libssl3t64 | libssl3"
         ]
       }

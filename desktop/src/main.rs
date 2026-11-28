@@ -80,6 +80,7 @@ mod startup_runtime;
 mod store_page_commands;
 #[cfg(test)]
 mod test_scratch;
+mod tray;
 
 use arcadestr_app::models::GameListing as AppGameListing;
 use command_contracts::{
@@ -8267,6 +8268,12 @@ fn main() {
         ));
     }
 
+    // Registered first: a second launch focuses the running client (which may
+    // be hidden in the tray) instead of starting another instance.
+    builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        tray::show_main(app);
+    }));
+
     builder
         .plugin(tauri_plugin_dialog::init())
         .manage(
@@ -8299,6 +8306,7 @@ fn main() {
             #[cfg(debug_assertions)]
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             settlement_ui::spawn_startup_recovery(app.handle().clone());
+            tray::install(app.handle());
             // Recovery completes synchronously before the first window is shown,
             // so stale installing rows cannot be presented to the frontend.
             let recovery_app_data = app
@@ -8830,12 +8838,21 @@ fn main() {
             #[cfg(debug_assertions)]
             test_extended_network_discovery,
         ])
+        .on_window_event(tray::on_window_event)
         .build(context)
         .expect("error while building Arcadestr")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
+                if tray::keep_running(app, code) {
+                    api.prevent_exit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => tray::show_main(app),
+            tauri::RunEvent::Exit => {
                 app.state::<Arc<launcher::Launcher>>().detach_all();
             }
+            _ => {}
         });
 }
 

@@ -10,8 +10,9 @@ rust-version.workspace = true
 [dependencies]
 arcadestr-app = { path = "../app", features = ["native"] }
 arcadestr-core = { path = "../core", features = ["native"] }
-tauri = { workspace = true }
+tauri = { workspace = true, features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 tauri-plugin-mcp-bridge = "0.12"
 tokio = { workspace = true }
 tracing = { workspace = true }
