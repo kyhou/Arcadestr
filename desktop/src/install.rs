@@ -1860,10 +1860,16 @@ mod tests {
         };
         let mut tags = vec![
             Tag::parse(["d", d_tag]).expect("d tag"),
-            Tag::parse(["file_hash", package.digest().as_str()]).expect("file hash tag"),
             Tag::parse(["server", "https://dist.example.com"]).expect("server tag"),
-            Tag::parse(["package", package_format]).expect("package tag"),
             Tag::parse(["platform", "linux-x86_64"]).expect("platform tag"),
+            Tag::parse([
+                "artifact",
+                "linux",
+                package.digest().as_str(),
+                package_format,
+                "linux-x86_64",
+            ])
+            .expect("artifact tag"),
         ];
         for profile in profiles {
             tags.push(
@@ -1875,6 +1881,7 @@ mod tests {
                     serde_json::to_string(&profile.arguments).expect("profile arguments JSON"),
                     launch_type_text(&profile.launch_type).to_owned(),
                     profile.display_name.clone(),
+                    "linux".to_owned(),
                 ])
                 .expect("launch tag"),
             );
@@ -1887,6 +1894,8 @@ mod tests {
             id: InstallationId::generate(),
             game_coordinate: format!("30402:{}:{d_tag}", keys.public_key().to_hex()),
             installation_root: root.to_owned(),
+            artifact_id: arcadestr_core::distribution::ArtifactId::parse("linux")
+                .expect("artifact ID"),
             package_digest: package.digest().clone(),
             package_format: package.format().clone(),
             resolved_target: arcadestr_core::distribution::PlatformTarget {

@@ -5,10 +5,11 @@
 //! these transitions.
 
 use arcadestr_core::adp_publish_contract::{
-    AdpLaunchTierIntent, AdpPublishValidationViolation, ArgumentRejection,
+    AdpLaunchTierIntent, AdpPublishValidationViolation, ArgumentRejection, ArtifactBuildSource,
     AuthoritativeAdpEditMetadata, AuthoritativeAdpEditMetadataPresent, AuthoritativeAdpEditTag,
-    AuthoritativeProfileRejection, DisplayNameRejection, ProfileIdRejection,
-    PublishAdpListingError, PublishAdpListingRequestExtension, PublisherLaunchDefault,
+    AuthoritativeArtifactRejection, AuthoritativeProfileRejection, DisplayNameRejection,
+    ListingArtifactIntent, ProfileIdRejection, PublishAdpListingError,
+    PublishAdpListingRequestExtension, PublisherLaunchDefault, PublisherLaunchProfile,
 };
 use arcadestr_core::archive_inspection_contract::{
     ArchiveAccountFailure, ArchiveCandidate, ArchiveFileSelection, ArchiveHandleFailure,
@@ -17,8 +18,8 @@ use arcadestr_core::archive_inspection_contract::{
     SelectableWorkingDirectory,
 };
 use arcadestr_core::distribution::{
-    parse_platform_tag, LaunchProfile, LaunchType, PackageFormat, PlatformTarget, ProfileId,
-    RelativePath, Sha256Digest, WorkingDir,
+    parse_platform_tag, ArtifactId, LaunchProfile, LaunchType, PackageFormat, PlatformTarget,
+    ProfileId, RelativePath, Sha256Digest, WorkingDir,
 };
 
 use crate::tauri_bridge::{PublishAdpListingRequest, PublishAdpListingResult};
@@ -299,24 +300,9 @@ pub(crate) fn archive_error_is_terminal(error: &ArchiveSelectionError) -> bool {
 pub(crate) struct DraftRowId(u64);
 
 impl DraftRowId {
+    #[cfg(test)]
     pub(crate) fn from_raw(value: u64) -> Self {
         Self(value)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PackageFormatDraft {
-    pub text: String,
-}
-
-impl PackageFormatDraft {
-    fn parsed(&self) -> Option<PackageFormat> {
-        match self.text.trim().to_ascii_lowercase().as_str() {
-            "zip" => Some(PackageFormat::Zip),
-            "tar.zst" | "tar.zstd" | "tar_zstd" => Some(PackageFormat::TarZstd),
-            "tar.gz" | "tar_gz" => Some(PackageFormat::TarGz),
-            _ => None,
-        }
     }
 }
 
@@ -374,11 +360,207 @@ impl<T: Clone> ArchivePathDraft<T> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Builds (ADP artifacts)
+// ---------------------------------------------------------------------------
+
+/// An artifact the authoritative listing already signed for this build slot.
+/// It is republished unchanged unless the publisher selects a replacement.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExistingArtifactDraft {
+    pub digest: String,
+    pub format: PackageFormat,
+}
+
+/// Persistable part of one build slot: its artifact ID and targets.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BuildDraft {
+    pub row_id: DraftRowId,
+    /// Stable artifact ID. Empty means "derive from the first target".
+    pub artifact_id: String,
+    /// Canonical `<os>-<arch>` targets this archive runs on.
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub existing: Option<ExistingArtifactDraft>,
+}
+
+impl BuildDraft {
+    pub(crate) fn empty(row_id: DraftRowId) -> Self {
+        Self {
+            row_id,
+            artifact_id: String::new(),
+            targets: Vec::new(),
+            existing: None,
+        }
+    }
+
+    /// The artifact ID that will be published: the explicit one, otherwise the
+    /// first target's operating system, otherwise a row-derived fallback.
+    pub(crate) fn effective_artifact_id(&self) -> String {
+        let explicit = self.artifact_id.trim();
+        if !explicit.is_empty() {
+            return explicit.to_string();
+        }
+        self.targets
+            .first()
+            .and_then(|target| parse_platform_tag(target))
+            .map(|target| target.os)
+            .unwrap_or_else(|| format!("build-{}", self.row_id.0))
+    }
+}
+
+/// One build slot: its draft plus the archive selected for it in this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuildState {
+    pub draft: BuildDraft,
+    pub archive: ArchiveSelectionState,
+}
+
+impl BuildState {
+    /// The selection a fresh build is bound to, if its archive is ready.
+    pub(crate) fn ready_selection_id(&self) -> Option<&ArchiveSelectionId> {
+        self.archive
+            .build_ready()
+            .then_some(self.archive.selected_build.as_ref())
+            .flatten()
+            .map(|build| &build.selection_id)
+    }
+
+    /// Detected format of the selected archive, else the signed format.
+    pub(crate) fn package_format(&self) -> Option<PackageFormat> {
+        self.archive
+            .summary
+            .as_ref()
+            .filter(|_| self.archive.selection.is_some())
+            .map(|summary| summary.detected_format.clone())
+            .or_else(|| {
+                self.draft
+                    .existing
+                    .as_ref()
+                    .map(|existing| existing.format.clone())
+            })
+    }
+}
+
+fn build_digest(build: &BuildState) -> Option<String> {
+    if build.archive.selection.is_some() {
+        return build
+            .archive
+            .build_ready()
+            .then_some(build.archive.selected_build.as_ref())
+            .flatten()
+            .map(|selected| selected.sha256.as_str().to_string());
+    }
+    build
+        .draft
+        .existing
+        .as_ref()
+        .map(|existing| existing.digest.clone())
+}
+
+/// Why the build list cannot yet be turned into publication artifacts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactDraftError {
+    Violation(AdpPublishValidationViolation),
+    Archive(ArchiveSelectionError),
+}
+
+/// Converts build slots into the artifacts a publication declares.
+pub(crate) fn artifacts_result(
+    builds: &[BuildState],
+) -> Result<Vec<ListingArtifactIntent>, ArtifactDraftError> {
+    use AdpPublishValidationViolation as V;
+    if builds.is_empty() {
+        return Err(ArtifactDraftError::Violation(V::MissingArtifact));
+    }
+    let mut artifacts = Vec::<ListingArtifactIntent>::with_capacity(builds.len());
+    let mut covered = Vec::<PlatformTarget>::new();
+    for build in builds {
+        let raw_id = build.draft.effective_artifact_id();
+        let id = ArtifactId::parse(&raw_id).map_err(|_| {
+            ArtifactDraftError::Violation(V::MalformedArtifact {
+                artifact_id: raw_id.clone(),
+                rejection: AuthoritativeArtifactRejection::ArtifactId(
+                    ProfileIdRejection::InvalidGrammar,
+                ),
+            })
+        })?;
+        if artifacts.iter().any(|existing| existing.id == id) {
+            return Err(ArtifactDraftError::Violation(V::DuplicateArtifactId {
+                artifact_id: id,
+            }));
+        }
+        if build.draft.targets.is_empty() {
+            return Err(ArtifactDraftError::Violation(V::EmptyArtifactTargets {
+                artifact_id: id,
+            }));
+        }
+        let mut targets = Vec::with_capacity(build.draft.targets.len());
+        for raw in &build.draft.targets {
+            let target = parse_platform_tag(raw).ok_or_else(|| {
+                ArtifactDraftError::Violation(V::InvalidArtifactTarget {
+                    artifact_id: raw_id.clone(),
+                    target: raw.clone(),
+                })
+            })?;
+            if covered.contains(&target) {
+                return Err(ArtifactDraftError::Violation(
+                    V::OverlappingArtifactTarget { target },
+                ));
+            }
+            covered.push(target.clone());
+            targets.push(target);
+        }
+        let (source, format) = match (
+            build
+                .archive
+                .selected_build
+                .as_ref()
+                .filter(|_| build.archive.build_ready()),
+            build.draft.existing.as_ref(),
+        ) {
+            (Some(selected), _) => (
+                ArtifactBuildSource::Selected {
+                    build: selected.clone(),
+                },
+                build.package_format(),
+            ),
+            (None, Some(existing)) if build.archive.selection.is_none() => (
+                ArtifactBuildSource::Existing {
+                    digest: existing.digest.clone(),
+                },
+                Some(existing.format.clone()),
+            ),
+            _ => {
+                return Err(ArtifactDraftError::Archive(
+                    ArchiveSelectionError::SelectedBuildRequired,
+                ))
+            }
+        };
+        let format = format.ok_or(ArtifactDraftError::Archive(
+            ArchiveSelectionError::SelectedBuildRequired,
+        ))?;
+        artifacts.push(ListingArtifactIntent {
+            id,
+            format,
+            targets,
+            source,
+        });
+    }
+    Ok(artifacts)
+}
+
+// ---------------------------------------------------------------------------
+// Launch profiles
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LaunchProfileDraft {
     /// Stable UI identity: live edits to `profile_id` must never change which
     /// row is reordered or removed.
     pub row_id: DraftRowId,
+    /// The build slot whose archive contains this profile's executable.
+    pub build_row: DraftRowId,
     pub profile_id: String,
     pub display_name: String,
     pub executable: ArchivePathDraft<RelativePath>,
@@ -388,9 +570,10 @@ pub(crate) struct LaunchProfileDraft {
 }
 
 impl LaunchProfileDraft {
-    pub(crate) fn empty(row_id: DraftRowId) -> Self {
+    pub(crate) fn empty(row_id: DraftRowId, build_row: DraftRowId) -> Self {
         Self {
             row_id,
+            build_row,
             profile_id: String::new(),
             display_name: String::new(),
             executable: ArchivePathDraft {
@@ -408,10 +591,6 @@ impl LaunchProfileDraft {
             arguments: Vec::new(),
             launch_type: LaunchType::Game,
         }
-    }
-
-    fn to_profile(&self, selection_id: Option<&ArchiveSelectionId>) -> Option<LaunchProfile> {
-        self.to_profile_result(selection_id).ok()
     }
 
     fn to_profile_result(
@@ -499,8 +678,12 @@ pub(crate) struct ProfileValidation {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LaunchTierDraft {
-    pub package_format: PackageFormatDraft,
+    /// Union of every build's targets, in build order. Derived from the builds
+    /// by [`PublishState::sync_launch_targets`]; never edited directly.
     pub platforms: Vec<String>,
+    /// Targets of each build slot. Derived like `platforms`.
+    #[serde(default)]
+    pub build_targets: Vec<(DraftRowId, Vec<String>)>,
     pub profiles: Vec<LaunchProfileDraft>,
     /// Canonical listing target to stable profile-row assignments. Profile IDs
     /// remain editable, so they cannot safely identify assignments in-form.
@@ -521,10 +704,8 @@ pub(crate) struct PublisherDefaultAssignmentDraft {
 impl Default for LaunchTierDraft {
     fn default() -> Self {
         Self {
-            package_format: PackageFormatDraft {
-                text: String::new(),
-            },
             platforms: Vec::new(),
+            build_targets: Vec::new(),
             profiles: Vec::new(),
             publisher_default_assignments: Vec::new(),
             automatic_profile_rows: Vec::new(),
@@ -535,10 +716,10 @@ impl Default for LaunchTierDraft {
 }
 
 impl LaunchTierDraft {
-    pub(crate) fn add_profile(&mut self) -> DraftRowId {
+    pub(crate) fn add_profile(&mut self, build_row: DraftRowId) -> DraftRowId {
         let id = DraftRowId(self.next_row_id);
         self.next_row_id = self.next_row_id.wrapping_add(1);
-        self.profiles.push(LaunchProfileDraft::empty(id));
+        self.profiles.push(LaunchProfileDraft::empty(id, build_row));
         id
     }
 
@@ -553,13 +734,39 @@ impl LaunchTierDraft {
         Some(removed)
     }
 
+    /// Profiles belonging to one build slot, in their signed order.
+    pub(crate) fn profiles_for_build(
+        &self,
+        build_row: DraftRowId,
+    ) -> impl Iterator<Item = &LaunchProfileDraft> {
+        self.profiles
+            .iter()
+            .filter(move |profile| profile.build_row == build_row)
+    }
+
+    /// Targets a profile can be the automatic Play action for: its build's.
+    pub(crate) fn profile_targets(&self, row_id: DraftRowId) -> Vec<String> {
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.row_id == row_id)
+        else {
+            return Vec::new();
+        };
+        self.build_targets
+            .iter()
+            .find(|(build_row, _)| *build_row == profile.build_row)
+            .map(|(_, targets)| targets.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn profile_has_publisher_defaults(&self, row_id: DraftRowId) -> bool {
         self.automatic_profile_rows.contains(&row_id)
     }
 
-    /// Enables or disables a profile's automatic Play mapping. A single target
-    /// is unambiguous and is assigned immediately; multi-target listings wait
-    /// for an explicit target choice from the publisher.
+    /// Enables or disables a profile's automatic Play mapping. A build with a
+    /// single target is unambiguous and is assigned immediately; multi-target
+    /// builds wait for an explicit target choice from the publisher.
     pub(crate) fn set_publisher_default_profile(
         &mut self,
         row_id: DraftRowId,
@@ -572,25 +779,25 @@ impl LaunchTierDraft {
         if !selectable {
             return false;
         }
+        let targets = self.profile_targets(row_id);
         if !enabled {
             self.publisher_default_assignments
                 .retain(|assignment| assignment.row_id != row_id);
             self.automatic_profile_rows
                 .retain(|selected| *selected != row_id);
-        } else if self.platforms.len() == 1 {
+        } else if targets.len() == 1 {
             if !self.automatic_profile_rows.contains(&row_id) {
                 self.automatic_profile_rows.push(row_id);
             }
-            let target = self.platforms[0].clone();
-            return self.assign_publisher_default(row_id, &target, true);
+            return self.assign_publisher_default(row_id, &targets[0], true);
         } else if !self.automatic_profile_rows.contains(&row_id) {
             self.automatic_profile_rows.push(row_id);
         }
         true
     }
 
-    /// Assigns one canonical listing target. Occupied targets move atomically
-    /// from their previous profile; no replacement is selected on removal.
+    /// Assigns one target of the profile's build. Occupied targets move
+    /// atomically from their previous profile; no replacement is selected on removal.
     pub(crate) fn assign_publisher_default(
         &mut self,
         row_id: DraftRowId,
@@ -601,7 +808,12 @@ impl LaunchTierDraft {
             .profiles
             .iter()
             .any(|profile| profile.row_id == row_id && profile.launch_type == LaunchType::Game);
-        if !selectable || !self.platforms.iter().any(|platform| platform == target) {
+        if !selectable
+            || !self
+                .profile_targets(row_id)
+                .iter()
+                .any(|value| value == target)
+        {
             return false;
         }
         let displaced_rows = self
@@ -681,20 +893,53 @@ impl LaunchTierDraft {
         true
     }
 
-    pub(crate) fn replace_platforms(&mut self, platforms: Vec<String>) {
-        if self.platforms != platforms {
-            self.platforms = platforms;
-            self.publisher_default_assignments.retain(|assignment| {
-                self.platforms
-                    .iter()
-                    .any(|platform| platform == &assignment.target)
-            });
-            self.automatic_profile_rows.retain(|row_id| {
+    /// Applies the builds' targets. Assignments to targets that left a
+    /// profile's build are dropped rather than silently moved.
+    pub(crate) fn replace_build_targets(&mut self, build_targets: Vec<(DraftRowId, Vec<String>)>) {
+        if self.build_targets == build_targets {
+            return;
+        }
+        let mut platforms = Vec::<String>::new();
+        for target in build_targets.iter().flat_map(|(_, targets)| targets) {
+            if !platforms.contains(target) {
+                platforms.push(target.clone());
+            }
+        }
+        self.platforms = platforms;
+        self.build_targets = build_targets;
+        let assignments = std::mem::take(&mut self.publisher_default_assignments);
+        self.publisher_default_assignments = assignments
+            .into_iter()
+            .filter(|assignment| {
+                self.profile_targets(assignment.row_id)
+                    .contains(&assignment.target)
+            })
+            .collect();
+        let retained = self
+            .automatic_profile_rows
+            .iter()
+            .copied()
+            .filter(|row_id| {
                 self.publisher_default_assignments
                     .iter()
                     .any(|assignment| assignment.row_id == *row_id)
-            });
-            self.candidate_generation = self.candidate_generation.wrapping_add(1);
+                    || self.profile_targets(*row_id).len() > 1
+            })
+            .collect();
+        self.automatic_profile_rows = retained;
+        self.candidate_generation = self.candidate_generation.wrapping_add(1);
+    }
+
+    /// Drops profiles of a removed build together with their assignments.
+    fn remove_build(&mut self, build_row: DraftRowId) {
+        let removed = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.build_row == build_row)
+            .map(|profile| profile.row_id)
+            .collect::<Vec<_>>();
+        for row_id in removed {
+            self.remove_profile(row_id);
         }
     }
 
@@ -702,8 +947,13 @@ impl LaunchTierDraft {
         self.candidate_generation
     }
 
-    pub(crate) fn mark_bindings_stale(&mut self) {
-        for profile in &mut self.profiles {
+    /// Marks bindings stale for every profile of one build after its archive changed.
+    pub(crate) fn mark_build_bindings_stale(&mut self, build_row: DraftRowId) {
+        for profile in self
+            .profiles
+            .iter_mut()
+            .filter(|profile| profile.build_row == build_row)
+        {
             profile.executable.mark_stale();
             profile.working_dir.mark_stale();
         }
@@ -759,66 +1009,69 @@ impl LaunchTierDraft {
     }
 
     /// The sole wire conversion. It returns either a complete validated tier
-    /// or `None`; an incomplete/partially valid tier has no representation.
-    pub(crate) fn to_intent(
-        &self,
-        selection_id: Option<&ArchiveSelectionId>,
-    ) -> Option<AdpLaunchTierIntent> {
-        self.to_intent_result(selection_id).ok()
-    }
-
+    /// or an error; an incomplete/partially valid tier has no representation.
     pub(crate) fn to_intent_result(
         &self,
-        selection_id: Option<&ArchiveSelectionId>,
+        builds: &[BuildState],
     ) -> Result<AdpLaunchTierIntent, AdpPublishValidationViolation> {
-        let package_format = self.package_format.parsed().ok_or_else(|| {
-            if self.package_format.text.trim().is_empty() {
-                AdpPublishValidationViolation::LaunchPackageCount { actual: 0 }
-            } else {
-                AdpPublishValidationViolation::UnsupportedPackageFormat {
-                    format: self.package_format.text.clone(),
-                }
-            }
-        })?;
-        let mut platforms = Vec::with_capacity(self.platforms.len());
-        for raw in &self.platforms {
-            let platform = parse_platform_tag(raw).ok_or_else(|| {
-                AdpPublishValidationViolation::InvalidLaunchPlatform {
-                    platform: raw.clone(),
-                }
-            })?;
-            if platforms.contains(&platform) {
-                return Err(AdpPublishValidationViolation::InvalidLaunchPlatform {
-                    platform: raw.clone(),
-                });
-            }
-            platforms.push(platform);
+        use AdpPublishValidationViolation as V;
+        if builds.is_empty() {
+            return Err(V::MissingArtifact);
         }
-        if platforms.is_empty() {
-            return Err(AdpPublishValidationViolation::MissingLaunchPlatform);
-        }
-
-        let mut launch_profiles = Vec::with_capacity(self.profiles.len());
+        let mut launch_profiles = Vec::<PublisherLaunchProfile>::with_capacity(self.profiles.len());
         for draft in &self.profiles {
-            let profile = draft.to_profile_result(selection_id)?;
+            let build = builds
+                .iter()
+                .find(|build| build.draft.row_id == draft.build_row);
+            let profile =
+                draft.to_profile_result(build.and_then(BuildState::ready_selection_id))?;
+            let Some(build) = build else {
+                return Err(V::UnknownLaunchArtifact {
+                    profile_id: profile.id,
+                    artifact_id: String::new(),
+                });
+            };
+            let raw_artifact_id = build.draft.effective_artifact_id();
+            let artifact_id =
+                ArtifactId::parse(&raw_artifact_id).map_err(|_| V::UnknownLaunchArtifact {
+                    profile_id: profile.id.clone(),
+                    artifact_id: raw_artifact_id.clone(),
+                })?;
             if launch_profiles
                 .iter()
-                .any(|existing: &LaunchProfile| existing.id == profile.id)
+                .any(|existing| existing.profile.id == profile.id)
             {
-                return Err(AdpPublishValidationViolation::DuplicateLaunchProfileId {
+                return Err(V::DuplicateLaunchProfileId {
                     profile_id: profile.id,
                 });
             }
-            launch_profiles.push(profile);
+            launch_profiles.push(PublisherLaunchProfile {
+                artifact_id,
+                profile,
+            });
         }
-        if !launch_profiles
-            .iter()
-            .any(|profile| profile.launch_type == LaunchType::Game)
-        {
-            return Err(AdpPublishValidationViolation::MissingGameLaunchProfile);
+        for build in builds {
+            if !self.profiles.iter().any(|profile| {
+                profile.build_row == build.draft.row_id && profile.launch_type == LaunchType::Game
+            }) {
+                let raw = build.draft.effective_artifact_id();
+                return Err(match ArtifactId::parse(&raw) {
+                    Ok(artifact_id) => V::ArtifactWithoutGameProfile { artifact_id },
+                    Err(_) => V::MissingGameLaunchProfile,
+                });
+            }
         }
         if self.publisher_default_assignments.is_empty() {
-            return Err(AdpPublishValidationViolation::MissingLaunchDefault);
+            return Err(V::MissingLaunchDefault);
+        }
+        let mut platforms = Vec::<PlatformTarget>::new();
+        for raw in &self.platforms {
+            let target = parse_platform_tag(raw).ok_or_else(|| V::InvalidLaunchPlatform {
+                platform: raw.clone(),
+            })?;
+            if !platforms.contains(&target) {
+                platforms.push(target);
+            }
         }
         let mut assignments = Vec::<(usize, PlatformTarget)>::new();
         for assignment in &self.publisher_default_assignments {
@@ -827,44 +1080,47 @@ impl LaunchTierDraft {
                 .iter()
                 .position(|profile| profile.row_id == assignment.row_id)
             else {
-                return Err(AdpPublishValidationViolation::MissingLaunchDefault);
+                return Err(V::MissingLaunchDefault);
             };
-            let profile = &launch_profiles[profile_index];
+            let profile = &launch_profiles[profile_index].profile;
             if profile.launch_type != LaunchType::Game {
-                return Err(AdpPublishValidationViolation::NonGameLaunchDefault {
+                return Err(V::NonGameLaunchDefault {
                     profile_id: profile.id.clone(),
                 });
             }
             let target = parse_platform_tag(&assignment.target).ok_or_else(|| {
-                AdpPublishValidationViolation::InvalidLaunchDefaultTarget {
+                V::InvalidLaunchDefaultTarget {
                     target: assignment.target.clone(),
                 }
             })?;
             if !platforms.contains(&target) {
-                return Err(
-                    AdpPublishValidationViolation::UndeclaredLaunchDefaultTarget { target },
-                );
+                return Err(V::UndeclaredLaunchDefaultTarget { target });
+            }
+            if !self
+                .profile_targets(assignment.row_id)
+                .contains(&assignment.target)
+            {
+                return Err(V::LaunchDefaultOutsideArtifact {
+                    profile_id: profile.id.clone(),
+                    target,
+                });
             }
             if assignments.iter().any(|(_, existing)| existing == &target) {
-                return Err(
-                    AdpPublishValidationViolation::OverlappingLaunchDefaultTarget { target },
-                );
+                return Err(V::OverlappingLaunchDefaultTarget { target });
             }
             assignments.push((profile_index, target));
         }
         for target in &platforms {
             if !assignments.iter().any(|(_, assigned)| assigned == target) {
-                return Err(
-                    AdpPublishValidationViolation::UncoveredLaunchDefaultTarget {
-                        target: target.clone(),
-                    },
-                );
+                return Err(V::UncoveredLaunchDefaultTarget {
+                    target: target.clone(),
+                });
             }
         }
         let publisher_defaults = launch_profiles
             .iter()
             .enumerate()
-            .filter_map(|(profile_index, profile)| {
+            .filter_map(|(profile_index, entry)| {
                 let targets = platforms
                     .iter()
                     .filter(|target| {
@@ -875,14 +1131,12 @@ impl LaunchTierDraft {
                     .cloned()
                     .collect::<Vec<_>>();
                 (!targets.is_empty()).then(|| PublisherLaunchDefault {
-                    profile_id: profile.id.clone(),
+                    profile_id: entry.profile.id.clone(),
                     targets,
                 })
             })
             .collect();
         Ok(AdpLaunchTierIntent {
-            package_format,
-            platforms,
             launch_profiles,
             publisher_defaults,
         })
@@ -896,29 +1150,13 @@ pub(crate) enum LaunchMode {
 }
 
 impl LaunchMode {
-    pub(crate) fn to_wire(
-        &self,
-        selection_id: Option<&ArchiveSelectionId>,
-    ) -> Option<Option<AdpLaunchTierIntent>> {
-        match self {
-            Self::DownloadOnly => Some(None),
-            Self::Launchable(draft) => draft.to_intent(selection_id).map(Some),
-        }
-    }
-
     pub(crate) fn to_wire_result(
         &self,
-        selection_id: Option<&ArchiveSelectionId>,
+        builds: &[BuildState],
     ) -> Result<Option<AdpLaunchTierIntent>, AdpPublishValidationViolation> {
         match self {
             Self::DownloadOnly => Ok(None),
-            Self::Launchable(draft) => draft.to_intent_result(selection_id).map(Some),
-        }
-    }
-
-    pub(crate) fn mark_bindings_stale(&mut self) {
-        if let Self::Launchable(draft) = self {
-            draft.mark_bindings_stale();
+            Self::Launchable(draft) => draft.to_intent_result(builds).map(Some),
         }
     }
 }
@@ -932,7 +1170,7 @@ pub(crate) enum InvalidAuthority {
 }
 
 /// Seven required semantic authority outcomes plus a typed invalid-authority
-/// state for signed-event failures outside the launch-tier table.
+/// state for signed-event failures outside the artifact and launch tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AuthoritativeEditState {
     Loading,
@@ -957,6 +1195,8 @@ pub(crate) struct AuthoritativeEditModel {
     pub owner_npub: String,
     pub state: AuthoritativeEditState,
     pub draft: LaunchMode,
+    /// Build slots projected from the signed artifacts.
+    pub builds: Vec<BuildDraft>,
     generation: u64,
     next_row_id: u64,
 }
@@ -967,6 +1207,7 @@ impl AuthoritativeEditModel {
             owner_npub,
             state: AuthoritativeEditState::Loading,
             draft,
+            builds: Vec::new(),
             generation: 0,
             next_row_id: 1,
         }
@@ -1002,12 +1243,12 @@ impl AuthoritativeEditModel {
             Ok(AuthoritativeAdpEditMetadata::Absent) => {
                 self.state = AuthoritativeEditState::Absent;
                 self.draft = LaunchMode::DownloadOnly;
+                self.builds = Vec::new();
             }
             Ok(AuthoritativeAdpEditMetadata::Present(metadata)) => {
-                self.draft = LaunchMode::Launchable(project_authoritative_draft(
-                    &metadata,
-                    &mut self.next_row_id,
-                ));
+                let (builds, draft) = project_authoritative_draft(&metadata, &mut self.next_row_id);
+                self.builds = builds;
+                self.draft = draft;
                 self.state = if metadata.defects.is_empty() {
                     AuthoritativeEditState::PresentValid(metadata)
                 } else {
@@ -1039,53 +1280,49 @@ fn invalid_authority(failure: InvalidAuthority) -> AuthoritativeEditState {
     AuthoritativeEditState::InvalidAuthority(failure)
 }
 
+/// Projects signed artifacts into build slots and signed launch metadata into
+/// a launch draft bound to those slots. Build row IDs and profile row IDs come
+/// from one counter so they never collide.
 fn project_authoritative_draft(
     metadata: &AuthoritativeAdpEditMetadataPresent,
     next_row_id: &mut u64,
-) -> LaunchTierDraft {
-    let package_tag = metadata
+) -> (Vec<BuildDraft>, LaunchMode) {
+    let mut next = || {
+        let row = DraftRowId(*next_row_id);
+        *next_row_id = next_row_id.wrapping_add(1);
+        row
+    };
+    let mut artifact_tags = metadata
         .tags
         .iter()
         .filter_map(|tag| match tag {
-            AuthoritativeAdpEditTag::Package {
+            AuthoritativeAdpEditTag::Artifact {
                 event_tag_index,
-                raw,
-                package_format,
-            } => Some((*event_tag_index, raw, package_format)),
-            _ => None,
-        })
-        .min_by_key(|(event_tag_index, _, _)| *event_tag_index);
-    let package_format = package_tag
-        .map(|(_, raw, parsed)| {
-            parsed
-                .as_ref()
-                .map(package_format_text)
-                .or_else(|| raw.get(1).cloned())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-
-    let mut platforms: Vec<_> = metadata
-        .tags
-        .iter()
-        .filter_map(|tag| match tag {
-            AuthoritativeAdpEditTag::Platform {
-                event_tag_index,
-                raw_platform,
-                target,
+                artifact: Some(artifact),
                 ..
-            } => Some((
-                *event_tag_index,
-                target
-                    .as_ref()
-                    .map(platform_text)
-                    .or_else(|| raw_platform.clone())
-                    .unwrap_or_default(),
-            )),
+            } => Some((*event_tag_index, artifact)),
             _ => None,
         })
-        .collect();
-    platforms.sort_by_key(|(index, _)| *index);
+        .collect::<Vec<_>>();
+    artifact_tags.sort_by_key(|(index, _)| *index);
+    let mut builds = Vec::<BuildDraft>::new();
+    for (_, artifact) in artifact_tags {
+        if builds
+            .iter()
+            .any(|build| build.artifact_id == artifact.id.as_str())
+        {
+            continue;
+        }
+        builds.push(BuildDraft {
+            row_id: next(),
+            artifact_id: artifact.id.as_str().to_string(),
+            targets: artifact.targets.iter().map(platform_text).collect(),
+            existing: artifact.format.clone().map(|format| ExistingArtifactDraft {
+                digest: artifact.digest.clone(),
+                format,
+            }),
+        });
+    }
 
     let mut profiles: Vec<_> = metadata
         .tags
@@ -1094,19 +1331,26 @@ fn project_authoritative_draft(
             AuthoritativeAdpEditTag::Launch {
                 event_tag_index,
                 profile: Some(profile),
+                valid_artifact_id: Some(artifact_id),
                 ..
-            } => Some((*event_tag_index, profile)),
+            } => Some((*event_tag_index, profile, artifact_id)),
             _ => None,
         })
         .collect();
-    profiles.sort_by_key(|(index, _)| *index);
+    profiles.sort_by_key(|(index, _, _)| *index);
+    if profiles.is_empty() {
+        return (builds, LaunchMode::DownloadOnly);
+    }
     let profiles: Vec<_> = profiles
         .into_iter()
-        .map(|(_, profile)| {
-            let row_id = DraftRowId(*next_row_id);
-            *next_row_id = next_row_id.wrapping_add(1);
-            LaunchProfileDraft {
-                row_id,
+        .filter_map(|(_, profile, artifact_id)| {
+            let build_row = builds
+                .iter()
+                .find(|build| build.artifact_id == artifact_id.as_str())?
+                .row_id;
+            Some(LaunchProfileDraft {
+                row_id: next(),
+                build_row,
                 profile_id: profile.id.as_str().to_string(),
                 display_name: profile.display_name.clone(),
                 executable: ArchivePathDraft {
@@ -1123,14 +1367,10 @@ fn project_authoritative_draft(
                 },
                 arguments: profile.arguments.clone(),
                 launch_type: profile.launch_type.clone(),
-            }
+            })
         })
         .collect();
 
-    let has_launch_default_tag = metadata
-        .tags
-        .iter()
-        .any(|tag| matches!(tag, AuthoritativeAdpEditTag::LaunchDefault { .. }));
     let overlapping_targets = metadata
         .defects
         .iter()
@@ -1142,7 +1382,7 @@ fn project_authoritative_draft(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut publisher_default_assignments = metadata
+    let publisher_default_assignments = metadata
         .publisher_defaults
         .iter()
         .filter_map(|default| {
@@ -1160,20 +1400,6 @@ fn project_authoritative_draft(
             })
         })
         .collect::<Vec<_>>();
-    if !has_launch_default_tag {
-        if let Some(row_id) = profiles
-            .iter()
-            .find(|profile| profile.launch_type == LaunchType::Game)
-            .map(|profile| profile.row_id)
-        {
-            publisher_default_assignments.extend(platforms.iter().filter_map(|(_, target)| {
-                parse_platform_tag(target).map(|canonical| PublisherDefaultAssignmentDraft {
-                    target: platform_text(&canonical),
-                    row_id,
-                })
-            }));
-        }
-    }
     let automatic_profile_rows =
         publisher_default_assignments
             .iter()
@@ -1184,26 +1410,23 @@ fn project_authoritative_draft(
                 rows
             });
 
-    LaunchTierDraft {
-        package_format: PackageFormatDraft {
-            text: package_format,
-        },
-        platforms: platforms.into_iter().map(|(_, value)| value).collect(),
+    let mut tier = LaunchTierDraft {
+        platforms: Vec::new(),
+        build_targets: Vec::new(),
         profiles,
         publisher_default_assignments,
         automatic_profile_rows,
         next_row_id: *next_row_id,
         candidate_generation: 0,
-    }
-}
-
-fn package_format_text(format: &PackageFormat) -> String {
-    match format {
-        PackageFormat::Zip => "zip",
-        PackageFormat::TarZstd => "tar.zst",
-        PackageFormat::TarGz => "tar.gz",
-    }
-    .to_string()
+    };
+    // Assignments survive only where they fall inside the profile's build.
+    tier.replace_build_targets(
+        builds
+            .iter()
+            .map(|build| (build.row_id, build.targets.clone()))
+            .collect(),
+    );
+    (builds, LaunchMode::Launchable(tier))
 }
 
 fn platform_text(platform: &PlatformTarget) -> String {
@@ -1268,7 +1491,7 @@ pub(crate) struct PublishIdentityOverlay {
 }
 
 /// Applies retry identity without reconstructing the prepared payload. In
-/// particular, `selected_build` and `extension` are left byte-for-byte equal.
+/// particular, the selected builds and `extension` are left byte-for-byte equal.
 pub(crate) fn overlay_publish_identity(
     prepared: &PreparedPublish,
     overlay: PublishIdentityOverlay,
@@ -1299,75 +1522,28 @@ pub(crate) fn partial_retry_payload(
         .unwrap_or(current)
 }
 
-pub(crate) fn preserve_edited_platforms(
-    mut projected: LaunchMode,
-    current_platforms: Vec<String>,
-    platform_user_revision: u64,
-) -> LaunchMode {
-    if platform_user_revision > 0 {
-        if let LaunchMode::Launchable(tier) = &mut projected {
-            tier.replace_platforms(current_platforms);
-        }
-    }
-    projected
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArtifactFlow {
-    NoArtifact,
-    SelectedArtifact,
-    ExactExistingReuse,
-    SelectedRequired,
-}
-
-pub(crate) fn classify_artifact_flow(
-    artifact_required: bool,
-    selected_build: Option<&BuildSelectionRef>,
-    existing_digest: Option<&str>,
-    desired_digest: Option<&str>,
-) -> ArtifactFlow {
-    if !artifact_required {
-        ArtifactFlow::NoArtifact
-    } else if selected_build.is_some() {
-        ArtifactFlow::SelectedArtifact
-    } else if existing_digest.is_some() && existing_digest == desired_digest {
-        ArtifactFlow::ExactExistingReuse
-    } else {
-        ArtifactFlow::SelectedRequired
-    }
-}
-
+/// Final gate before submission. A launch tier or fulfillment needs at least
+/// one build, and the legacy path transport is never sent.
 pub(crate) fn prepare_publish(
     mut request: PublishAdpListingRequest,
     extension: PublishAdpListingRequestExtension,
-    selected_build: Option<BuildSelectionRef>,
     artifact_required: bool,
-    desired_digest: Option<&str>,
 ) -> Result<PreparedPublish, ArchiveSelectionError> {
-    let flow = classify_artifact_flow(
-        artifact_required,
-        selected_build.as_ref(),
-        request.existing_file_hash.as_deref(),
-        desired_digest,
-    );
-    if flow == ArtifactFlow::SelectedRequired {
-        return Err(ArchiveSelectionError::SelectedBuildRequired);
-    }
-    if flow == ArtifactFlow::NoArtifact && extension.launch_tier.is_some() {
+    if !artifact_required {
+        if extension.launch_tier.is_some() {
+            return Err(ArchiveSelectionError::SelectedBuildRequired);
+        }
+        request.artifacts.clear();
+    } else if request.artifacts.is_empty() {
         return Err(ArchiveSelectionError::SelectedBuildRequired);
     }
     request.file_path = None;
-    request.selected_build = (flow == ArtifactFlow::SelectedArtifact)
-        .then_some(selected_build)
-        .flatten();
-    if flow == ArtifactFlow::NoArtifact {
-        request.existing_file_hash = None;
-    }
     Ok(PreparedPublish { request, extension })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ArchiveDirtyIdentity {
+    pub build_row: DraftRowId,
     pub selection_id: ArchiveSelectionId,
     pub sha256: Option<Sha256Digest>,
 }
@@ -1383,6 +1559,7 @@ pub(crate) struct BoundPathSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProfileDirtySnapshot {
     pub row_id: DraftRowId,
+    pub build_row: DraftRowId,
     pub profile_id: String,
     pub display_name: String,
     pub executable: BoundPathSnapshot,
@@ -1395,8 +1572,6 @@ pub(crate) struct ProfileDirtySnapshot {
 pub(crate) enum LaunchDirtySnapshot {
     DownloadOnly,
     Launchable {
-        package_format: String,
-        platforms: Vec<String>,
         profiles: Vec<ProfileDirtySnapshot>,
         publisher_default_assignments: Vec<PublisherDefaultAssignmentDraft>,
         automatic_profile_rows: Vec<DraftRowId>,
@@ -1408,7 +1583,6 @@ pub(crate) struct ProviderBuildFields {
     pub fulfillment_mode: String,
     pub operator_url: Option<String>,
     pub servers: Vec<String>,
-    pub existing_file_hash: Option<String>,
     pub existing_fulfillment_pubkey: Option<String>,
     pub version: Option<String>,
     pub nip94_event_id: Option<String>,
@@ -1423,7 +1597,8 @@ pub(crate) struct DefectReviewState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PublishDirtySnapshot {
-    pub archive: Option<ArchiveDirtyIdentity>,
+    pub builds: Vec<BuildDraft>,
+    pub archives: Vec<ArchiveDirtyIdentity>,
     pub launch: LaunchDirtySnapshot,
     pub provider_build: ProviderBuildFields,
     pub acknowledged_removed_profile_ids: Vec<ProfileId>,
@@ -1432,28 +1607,31 @@ pub(crate) struct PublishDirtySnapshot {
 
 impl PublishDirtySnapshot {
     pub(crate) fn capture(
-        archive: &ArchiveSelectionState,
-        launch: &LaunchMode,
+        state: &PublishState,
         provider_build: ProviderBuildFields,
         acknowledged_removed_profile_ids: Vec<ProfileId>,
         defect_review: DefectReviewState,
     ) -> Self {
-        let archive = archive
-            .selection
-            .as_ref()
-            .map(|selection| ArchiveDirtyIdentity {
-                selection_id: selection.selection_id.clone(),
-                sha256: archive
-                    .selected_build
-                    .as_ref()
-                    .filter(|build| build.selection_id == selection.selection_id)
-                    .map(|build| build.sha256.clone()),
-            });
-        let launch = match launch {
+        let archives = state
+            .builds
+            .iter()
+            .filter_map(|build| {
+                let selection = build.archive.selection.as_ref()?;
+                Some(ArchiveDirtyIdentity {
+                    build_row: build.draft.row_id,
+                    selection_id: selection.selection_id.clone(),
+                    sha256: build
+                        .archive
+                        .selected_build
+                        .as_ref()
+                        .filter(|selected| selected.selection_id == selection.selection_id)
+                        .map(|selected| selected.sha256.clone()),
+                })
+            })
+            .collect();
+        let launch = match &state.launch {
             LaunchMode::DownloadOnly => LaunchDirtySnapshot::DownloadOnly,
             LaunchMode::Launchable(tier) => LaunchDirtySnapshot::Launchable {
-                package_format: tier.package_format.text.clone(),
-                platforms: tier.platforms.clone(),
                 publisher_default_assignments: tier.publisher_default_assignments.clone(),
                 automatic_profile_rows: tier.automatic_profile_rows.clone(),
                 profiles: tier
@@ -1461,6 +1639,7 @@ impl PublishDirtySnapshot {
                     .iter()
                     .map(|profile| ProfileDirtySnapshot {
                         row_id: profile.row_id,
+                        build_row: profile.build_row,
                         profile_id: profile.profile_id.clone(),
                         display_name: profile.display_name.clone(),
                         executable: bound_path_snapshot(&profile.executable),
@@ -1472,7 +1651,12 @@ impl PublishDirtySnapshot {
             },
         };
         Self {
-            archive,
+            builds: state
+                .builds
+                .iter()
+                .map(|build| build.draft.clone())
+                .collect(),
+            archives,
             launch,
             provider_build,
             acknowledged_removed_profile_ids,
@@ -1493,64 +1677,369 @@ fn bound_path_snapshot<T>(path: &ArchivePathDraft<T>) -> BoundPathSnapshot {
     }
 }
 
-/// Coordinates archive invalidation with launch bindings while keeping both
-/// pure submodels independently testable.
+/// The most build slots one publication can carry: each fresh build holds one
+/// live archive selection, and the backend keeps at most four alive.
+pub(crate) const MAX_BUILDS: usize = 4;
+
+/// Coordinates build slots, their archives, and launch bindings while keeping
+/// every pure submodel independently testable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PublishState {
-    pub archive: ArchiveSelectionState,
+    pub builds: Vec<BuildState>,
+    /// The build whose archive the picker and inspection UI act on.
+    pub active_build: DraftRowId,
     pub launch: LaunchMode,
+    next_build_row: u64,
 }
 
 impl PublishState {
+    /// A fresh publication with one empty build slot.
+    pub(crate) fn new(owner_npub: String, launch: LaunchMode) -> Self {
+        let first = BuildState {
+            draft: BuildDraft::empty(DraftRowId(1)),
+            archive: ArchiveSelectionState::new(owner_npub),
+        };
+        let mut state = Self {
+            active_build: first.draft.row_id,
+            builds: vec![first],
+            launch,
+            next_build_row: 2,
+        };
+        state.sync_launch_targets();
+        state
+    }
+
+    fn active_index(&self) -> usize {
+        self.builds
+            .iter()
+            .position(|build| build.draft.row_id == self.active_build)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn active(&self) -> &BuildState {
+        &self.builds[self.active_index()]
+    }
+
+    pub(crate) fn active_mut(&mut self) -> &mut BuildState {
+        let index = self.active_index();
+        &mut self.builds[index]
+    }
+
+    /// The active build's archive state.
+    pub(crate) fn archive(&self) -> &ArchiveSelectionState {
+        &self.active().archive
+    }
+
+    pub(crate) fn archive_mut(&mut self) -> &mut ArchiveSelectionState {
+        &mut self.active_mut().archive
+    }
+
+    pub(crate) fn build(&self, row: DraftRowId) -> Option<&BuildState> {
+        self.builds.iter().find(|build| build.draft.row_id == row)
+    }
+
+    /// The archive of one specific build. Asynchronous archive operations
+    /// capture the row when they start, so switching tabs mid-operation can
+    /// never apply a result to another build.
+    pub(crate) fn archive_of_mut(&mut self, row: DraftRowId) -> Option<&mut ArchiveSelectionState> {
+        self.builds
+            .iter_mut()
+            .find(|build| build.draft.row_id == row)
+            .map(|build| &mut build.archive)
+    }
+
+    /// Digest the active build will publish: a checked new archive, else the
+    /// signed one when no replacement is pending.
+    pub(crate) fn active_build_digest(&self) -> Option<String> {
+        build_digest(self.active())
+    }
+
+    /// Whether every build has a file ready to publish.
+    pub(crate) fn all_builds_ready(&self) -> bool {
+        !self.builds.is_empty()
+            && self
+                .builds
+                .iter()
+                .all(|build| build_digest(build).is_some())
+    }
+
+    /// Applies signed digests to builds the publisher already edited, by
+    /// artifact ID, without replacing their targets or launch bindings.
+    pub(crate) fn merge_existing_artifacts(&mut self, signed: &[BuildDraft]) {
+        for build in &mut self.builds {
+            let id = build.draft.effective_artifact_id();
+            if let Some(existing) = signed
+                .iter()
+                .find(|candidate| candidate.artifact_id == id)
+                .and_then(|candidate| candidate.existing.clone())
+            {
+                build.draft.existing = Some(existing);
+            }
+        }
+    }
+
+    pub(crate) fn select_build(&mut self, row: DraftRowId) -> bool {
+        if self.build(row).is_none() {
+            return false;
+        }
+        self.active_build = row;
+        true
+    }
+
+    /// Adds an empty build slot and makes it active.
+    pub(crate) fn add_build(&mut self) -> Option<DraftRowId> {
+        if self.builds.len() >= MAX_BUILDS {
+            return None;
+        }
+        let row = DraftRowId(self.next_build_row);
+        self.next_build_row = self.next_build_row.wrapping_add(1);
+        let owner = self.archive().owner_npub.clone();
+        self.builds.push(BuildState {
+            draft: BuildDraft::empty(row),
+            archive: ArchiveSelectionState::new(owner),
+        });
+        self.active_build = row;
+        self.sync_launch_targets();
+        Some(row)
+    }
+
+    /// Removes a build slot with its launch profiles. The last slot is never
+    /// removed. Returns the removed slot's selection so its handle can be discarded.
+    pub(crate) fn remove_build(&mut self, row: DraftRowId) -> Option<Option<ArchiveFileSelection>> {
+        if self.builds.len() <= 1 {
+            return None;
+        }
+        let index = self
+            .builds
+            .iter()
+            .position(|build| build.draft.row_id == row)?;
+        let mut removed = self.builds.remove(index);
+        if let LaunchMode::Launchable(tier) = &mut self.launch {
+            tier.remove_build(row);
+        }
+        if self.active_build == row {
+            self.active_build = self.builds[index.min(self.builds.len() - 1)].draft.row_id;
+        }
+        self.sync_launch_targets();
+        Some(removed.archive.selection.take())
+    }
+
+    /// Sets a build's targets. A target moves out of any other build that held
+    /// it, so artifacts never overlap.
+    pub(crate) fn set_build_targets(&mut self, row: DraftRowId, targets: Vec<String>) -> bool {
+        if self.build(row).is_none() {
+            return false;
+        }
+        let mut canonical = Vec::<String>::new();
+        for raw in targets {
+            let Some(target) = parse_platform_tag(&raw) else {
+                continue;
+            };
+            let value = platform_text(&target);
+            if !canonical.contains(&value) {
+                canonical.push(value);
+            }
+        }
+        for build in &mut self.builds {
+            if build.draft.row_id == row {
+                build.draft.targets = canonical.clone();
+            } else {
+                build
+                    .draft
+                    .targets
+                    .retain(|target| !canonical.contains(target));
+            }
+        }
+        self.sync_launch_targets();
+        true
+    }
+
+    pub(crate) fn set_build_artifact_id(&mut self, row: DraftRowId, artifact_id: String) -> bool {
+        let Some(build) = self
+            .builds
+            .iter_mut()
+            .find(|build| build.draft.row_id == row)
+        else {
+            return false;
+        };
+        build.draft.artifact_id = artifact_id;
+        true
+    }
+
+    /// Every build's targets, in build order.
+    pub(crate) fn declared_targets(&self) -> Vec<String> {
+        let mut targets = Vec::<String>::new();
+        for target in self.builds.iter().flat_map(|build| &build.draft.targets) {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+        targets
+    }
+
+    /// Pushes build targets into the launch draft; launch never owns targets.
+    pub(crate) fn sync_launch_targets(&mut self) {
+        let build_targets = self
+            .builds
+            .iter()
+            .map(|build| (build.draft.row_id, build.draft.targets.clone()))
+            .collect::<Vec<_>>();
+        if let LaunchMode::Launchable(tier) = &mut self.launch {
+            let generation = tier.candidate_generation();
+            tier.replace_build_targets(build_targets);
+            if tier.candidate_generation() != generation {
+                for build in &mut self.builds {
+                    build.archive.queries.invalidate_candidates();
+                }
+            }
+        }
+    }
+
+    /// Replaces the build slots and launch draft with an authoritative projection.
+    /// Archive selections of replaced slots are returned for discarding.
+    pub(crate) fn apply_authoritative(
+        &mut self,
+        builds: Vec<BuildDraft>,
+        launch: LaunchMode,
+    ) -> Vec<ArchiveFileSelection> {
+        let owner = self.archive().owner_npub.clone();
+        let discarded = self
+            .builds
+            .iter_mut()
+            .filter_map(|build| build.archive.selection.take())
+            .collect();
+        let builds = if builds.is_empty() {
+            vec![BuildDraft::empty(DraftRowId(self.next_build_row))]
+        } else {
+            builds
+        };
+        self.next_build_row = builds
+            .iter()
+            .map(|build| build.row_id.0)
+            .max()
+            .unwrap_or(0)
+            .max(self.next_build_row)
+            .wrapping_add(1);
+        self.builds = builds
+            .into_iter()
+            .map(|draft| BuildState {
+                draft,
+                archive: ArchiveSelectionState::new(owner.clone()),
+            })
+            .collect();
+        self.active_build = self.builds[0].draft.row_id;
+        self.launch = launch;
+        self.sync_launch_targets();
+        discarded
+    }
+
+    /// Switches between download-only and launchable, keeping the builds.
+    pub(crate) fn set_launchable(&mut self, launchable: bool) -> bool {
+        let changed = match (&self.launch, launchable) {
+            (LaunchMode::DownloadOnly, true) => {
+                self.launch = LaunchMode::Launchable(LaunchTierDraft::default());
+                true
+            }
+            (LaunchMode::Launchable(_), false) => {
+                self.launch = LaunchMode::DownloadOnly;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.sync_launch_targets();
+        }
+        changed
+    }
+
+    /// Adds a launch profile to the active build.
+    pub(crate) fn add_profile(&mut self) -> Option<DraftRowId> {
+        let build_row = self.active_build;
+        match &mut self.launch {
+            LaunchMode::Launchable(tier) => Some(tier.add_profile(build_row)),
+            LaunchMode::DownloadOnly => None,
+        }
+    }
+
+    pub(crate) fn artifacts(&self) -> Result<Vec<ListingArtifactIntent>, ArtifactDraftError> {
+        artifacts_result(&self.builds)
+    }
+
+    pub(crate) fn launch_intent(
+        &self,
+    ) -> Result<Option<AdpLaunchTierIntent>, AdpPublishValidationViolation> {
+        self.launch.to_wire_result(&self.builds)
+    }
+
     pub(crate) fn apply_picker(
         &mut self,
         operation: &ArchiveOperationIdentity,
         response: Result<Option<ArchiveFileSelection>, ArchiveSelectionError>,
     ) -> Transition<Option<ArchiveFileSelection>> {
         let selected = response.as_ref().is_ok_and(Option::is_some);
-        let transition = self.archive.apply_picker(operation, response);
+        let row = self.active_build;
+        let transition = self.archive_mut().apply_picker(operation, response);
         if selected && matches!(transition, Transition::Applied(_)) {
-            self.launch.mark_bindings_stale();
+            self.mark_build_bindings_stale(row);
         }
         transition
+    }
+
+    fn mark_build_bindings_stale(&mut self, row: DraftRowId) {
+        if let LaunchMode::Launchable(tier) = &mut self.launch {
+            tier.mark_build_bindings_stale(row);
+        }
     }
 
     pub(crate) fn invalidate_account(
         &mut self,
         next_owner_npub: String,
         failure: ArchiveAccountFailure,
-    ) -> Option<ArchiveFileSelection> {
-        let selection = self.archive.invalidate_account(next_owner_npub, failure);
-        self.launch.mark_bindings_stale();
-        selection
-    }
-
-    pub(crate) fn archive_replaced(&mut self) {
-        self.launch.mark_bindings_stale();
-    }
-
-    pub(crate) fn replace_launch_platforms(&mut self, platforms: Vec<String>) {
-        if let LaunchMode::Launchable(tier) = &mut self.launch {
-            let generation = tier.candidate_generation();
-            tier.replace_platforms(platforms);
-            if tier.candidate_generation() != generation {
-                self.archive.queries.invalidate_candidates();
+    ) -> Vec<ArchiveFileSelection> {
+        let mut selections = Vec::new();
+        let rows = self
+            .builds
+            .iter()
+            .map(|build| build.draft.row_id)
+            .collect::<Vec<_>>();
+        for build in &mut self.builds {
+            if let Some(selection) = build
+                .archive
+                .invalidate_account(next_owner_npub.clone(), failure.clone())
+            {
+                selections.push(selection);
             }
+        }
+        for row in rows {
+            self.mark_build_bindings_stale(row);
+        }
+        selections
+    }
+
+    /// After a successful publication every leased archive was consumed.
+    pub(crate) fn consume_selected_archive(&mut self) {
+        let rows = self
+            .builds
+            .iter()
+            .map(|build| build.draft.row_id)
+            .collect::<Vec<_>>();
+        for build in &mut self.builds {
+            build.archive.consume_success();
+        }
+        for row in rows {
+            self.mark_build_bindings_stale(row);
         }
     }
 
-    pub(crate) fn consume_selected_archive(&mut self) {
-        self.archive.consume_success();
-        self.launch.mark_bindings_stale();
-    }
-
     pub(crate) fn apply_archive_error(&mut self, error: ArchiveSelectionError) {
+        let row = self.active_build;
         if archive_error_is_terminal(&error) {
-            self.archive.apply_operation_error(error);
-            self.launch.mark_bindings_stale();
+            self.archive_mut().apply_operation_error(error);
+            self.mark_build_bindings_stale(row);
         } else {
-            self.archive.error = Some(error);
-            self.archive.busy = false;
+            let archive = self.archive_mut();
+            archive.error = Some(error);
+            archive.busy = false;
         }
     }
 }
@@ -1558,7 +2047,6 @@ impl PublishState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arcadestr_core::adp_publish_contract::AuthoritativeAdpEditDefect;
     use arcadestr_core::archive_inspection_contract::{
         ArchiveHazardCounts, ArchiveInspectionCounts, ArchiveWarningCounts, SafeArchiveFilename,
     };
@@ -1632,31 +2120,89 @@ mod tests {
         }
     }
 
-    fn valid_tier(selection: &str) -> LaunchTierDraft {
-        let mut tier = LaunchTierDraft::default();
-        tier.package_format.text = "zip".to_string();
-        tier.replace_platforms(vec!["linux-x86_64".to_string()]);
-        let row_id = tier.add_profile();
+    const DIGEST_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn build_b(value: &str) -> BuildSelectionRef {
+        BuildSelectionRef {
+            selection_id: selection_id(value),
+            sha256: Sha256Digest::parse(DIGEST_B).expect("valid digest fixture"),
+        }
+    }
+
+    /// Makes a build's archive ready with a selected, inspected, hashed file.
+    fn ready(
+        state: &mut PublishState,
+        row: DraftRowId,
+        selection_value: &str,
+        selected: BuildSelectionRef,
+    ) {
+        let archive = state.archive_of_mut(row).expect("build exists");
+        archive.selection = Some(selection(selection_value, 10));
+        archive.summary = Some(summary(selection_value));
+        archive.selected_build = Some(selected);
+    }
+
+    /// Adds one confirmed game profile to `build_row` and makes it Play there.
+    fn add_game(
+        state: &mut PublishState,
+        build_row: DraftRowId,
+        profile_id: &str,
+        selection_value: &str,
+    ) -> DraftRowId {
+        let LaunchMode::Launchable(tier) = &mut state.launch else {
+            panic!("launchable");
+        };
+        let row_id = tier.add_profile(build_row);
         let profile = tier
             .profiles
             .iter_mut()
             .find(|profile| profile.row_id == row_id)
             .expect("new row exists");
-        profile.profile_id = "game".to_string();
-        profile.display_name = "Game".to_string();
+        profile.profile_id = profile_id.to_string();
+        profile.display_name = "Play".to_string();
         profile.executable.confirm(
-            selection_id(selection),
+            selection_id(selection_value),
             RelativePath::parse("bin/game").expect("valid path"),
             "bin/game".to_string(),
         );
         profile.working_dir.confirm(
-            selection_id(selection),
+            selection_id(selection_value),
             WorkingDir::parse("bin").expect("valid working directory"),
             "bin".to_string(),
         );
-        profile.arguments = vec!["--fullscreen".to_string()];
         assert!(tier.set_publisher_default_profile(row_id, true));
-        tier
+        row_id
+    }
+
+    /// One Linux build with a selected archive and a confirmed game profile.
+    fn single_build_state() -> PublishState {
+        let mut state = PublishState::new(
+            "owner".to_string(),
+            LaunchMode::Launchable(LaunchTierDraft::default()),
+        );
+        let row = state.active_build;
+        assert!(state.set_build_targets(row, vec!["linux-x86_64".to_string()]));
+        ready(&mut state, row, SELECTION_A, build(SELECTION_A));
+        add_game(&mut state, row, "game", SELECTION_A);
+        state
+    }
+
+    /// A Windows build and a Linux build, each with its own archive and game.
+    fn two_build_state() -> (PublishState, DraftRowId, DraftRowId) {
+        let mut state = PublishState::new(
+            "owner".to_string(),
+            LaunchMode::Launchable(LaunchTierDraft::default()),
+        );
+        let windows = state.active_build;
+        state.set_build_targets(windows, vec!["windows-x86_64".to_string()]);
+        state.set_build_artifact_id(windows, "win".to_string());
+        ready(&mut state, windows, SELECTION_A, build(SELECTION_A));
+        add_game(&mut state, windows, "play-win", SELECTION_A);
+        let linux = state.add_build().expect("second build");
+        state.set_build_targets(linux, vec!["linux-x86_64".to_string()]);
+        ready(&mut state, linux, SELECTION_B, build_b(SELECTION_B));
+        add_game(&mut state, linux, "play-linux", SELECTION_B);
+        (state, windows, linux)
     }
 
     fn request() -> PublishAdpListingRequest {
@@ -1676,8 +2222,7 @@ mod tests {
             servers: Vec::new(),
             accepted_terms: Vec::new(),
             file_path: Some("must-not-cross-boundary".to_string()),
-            selected_build: None,
-            existing_file_hash: None,
+            artifacts: Vec::new(),
             existing_fulfillment_pubkey: None,
             version: None,
             acquisition: crate::models::AcquisitionPolicy::Gated,
@@ -1696,14 +2241,6 @@ mod tests {
             state.apply_picker(&operation, Ok(None)),
             Transition::Applied(None)
         );
-        assert_eq!(
-            state
-                .selection
-                .as_ref()
-                .map(|item| item.selection_id.as_str()),
-            Some(SELECTION_A)
-        );
-
         let operation = state.begin_picker(request_id(REQUEST_B));
         assert_eq!(
             state.apply_picker(&operation, Err(ArchiveSelectionError::PickerFailed)),
@@ -1719,28 +2256,26 @@ mod tests {
     }
 
     #[test]
-    fn picker_replacement_returns_old_selection_and_stales_bindings() {
-        let mut state = PublishState {
-            archive: ArchiveSelectionState::new("owner".to_string()),
-            launch: LaunchMode::Launchable(valid_tier(SELECTION_A)),
-        };
-        state.archive.selection = Some(selection(SELECTION_A, 10));
-        let operation = state.archive.begin_picker(request_id(REQUEST_A));
+    fn picker_replacement_stales_only_the_active_builds_bindings() {
+        let (mut state, windows, linux) = two_build_state();
+        state.select_build(windows);
+        let operation = state.archive_mut().begin_picker(request_id(REQUEST_A));
         let replaced = state.apply_picker(&operation, Ok(Some(selection(SELECTION_B, 20))));
         assert!(matches!(replaced, Transition::Applied(Some(_))));
         let LaunchMode::Launchable(tier) = &state.launch else {
             panic!("launch tier retained");
         };
-        assert!(tier.profiles[0].executable.stale);
-        assert_eq!(tier.profiles[0].executable.text, "bin/game");
-        assert_eq!(
-            tier.profiles[0]
-                .executable
-                .confirmed
-                .as_ref()
-                .map(|binding| binding.selection_id.as_str()),
-            Some(SELECTION_A)
-        );
+        let windows_profile = tier
+            .profiles_for_build(windows)
+            .next()
+            .expect("windows profile");
+        let linux_profile = tier
+            .profiles_for_build(linux)
+            .next()
+            .expect("linux profile");
+        assert!(windows_profile.executable.stale);
+        assert_eq!(windows_profile.executable.text, "bin/game");
+        assert!(!linux_profile.executable.stale);
     }
 
     #[test]
@@ -1757,8 +2292,6 @@ mod tests {
             state.apply_summary(&old, Ok(summary(SELECTION_A))),
             Transition::Stale
         );
-        assert!(state.summary.is_none());
-
         let mut wrong_owner = old;
         wrong_owner.operation_generation = state.operation_generation;
         wrong_owner.owner_npub = "other".to_string();
@@ -1766,316 +2299,338 @@ mod tests {
             state.apply_summary(&wrong_owner, Ok(summary(SELECTION_A))),
             Transition::Stale
         );
-
-        state.selected_build = Some(build(SELECTION_A));
-        let old_hash = state
-            .begin_selection_operation(request_id(REQUEST_A))
-            .expect("hash operation");
-        let _new_hash = state
-            .begin_selection_operation(request_id(REQUEST_B))
-            .expect("newer hash operation");
-        let replacement_digest = Sha256Digest::parse(&"22".repeat(32)).expect("digest");
-        assert_eq!(
-            state.apply_hash(
-                &old_hash,
-                Ok(BuildSelectionRef {
-                    selection_id: selection_id(SELECTION_A),
-                    sha256: replacement_digest,
-                }),
-            ),
-            Transition::Stale
-        );
-        assert_eq!(
-            state
-                .selected_build
-                .as_ref()
-                .map(|build| build.sha256.as_str()),
-            Some(DIGEST_A)
-        );
     }
 
     #[test]
-    fn account_and_terminal_failures_invalidate_build_but_transport_retries() {
-        let mut state = PublishState {
-            archive: ArchiveSelectionState::new("owner".to_string()),
-            launch: LaunchMode::Launchable(valid_tier(SELECTION_A)),
-        };
-        state.archive.selection = Some(selection(SELECTION_A, 10));
-        state.archive.selected_build = Some(build(SELECTION_A));
+    fn account_change_invalidates_every_build_but_transport_retries() {
+        let (mut state, windows, linux) = two_build_state();
         state.apply_archive_error(ArchiveSelectionError::Transport);
-        assert!(state.archive.selected_build.is_some());
-        assert!(state.archive.error.is_some());
-
-        state.invalidate_account(
+        assert!(state.archive().selected_build.is_some());
+        let selections = state.invalidate_account(
             "other-owner".to_string(),
             ArchiveAccountFailure::AccountMismatch,
         );
-        assert!(state.archive.selected_build.is_none());
-        assert!(state.archive.selection.is_none());
+        assert_eq!(selections.len(), 2);
+        for row in [windows, linux] {
+            assert!(state.build(row).expect("build").archive.selection.is_none());
+        }
         let LaunchMode::Launchable(tier) = &state.launch else {
             panic!("launch tier retained");
         };
-        assert!(tier.profiles[0].working_dir.stale);
+        assert!(tier
+            .profiles
+            .iter()
+            .all(|profile| profile.working_dir.stale));
     }
 
     #[test]
-    fn platform_change_invalidates_only_candidate_generation() {
-        let tier = valid_tier(SELECTION_A);
-        let profile = tier.profiles[0].clone();
-        let generation = tier.candidate_generation();
-        let mut state = PublishState {
-            archive: ArchiveSelectionState::new("owner".to_string()),
-            launch: LaunchMode::Launchable(tier),
+    fn a_target_belongs_to_one_build_and_drives_launch_targets() {
+        let (mut state, windows, linux) = two_build_state();
+        assert_eq!(
+            state.declared_targets(),
+            vec!["windows-x86_64".to_string(), "linux-x86_64".to_string()]
+        );
+        // Moving linux into the Windows build removes it from the Linux build.
+        state.set_build_targets(
+            windows,
+            vec!["windows-x86_64".to_string(), "LINUX-amd64".to_string()],
+        );
+        assert_eq!(
+            state.build(windows).expect("windows").draft.targets,
+            vec!["windows-x86_64", "linux-x86_64"]
+        );
+        assert!(state.build(linux).expect("linux").draft.targets.is_empty());
+        let LaunchMode::Launchable(tier) = &state.launch else {
+            panic!("launchable");
         };
-        state.archive.selection = Some(selection(SELECTION_A, 10));
-        state.archive.summary = Some(summary(SELECTION_A));
-        state.archive.selected_build = Some(build(SELECTION_A));
-        state.archive.queries.candidate_platform = parse_platform_tag("linux-x86_64");
+        assert_eq!(tier.platforms, vec!["windows-x86_64", "linux-x86_64"]);
+        // The Linux game's Play assignment left with the target.
+        assert!(!tier
+            .publisher_default_assignments
+            .iter()
+            .any(|assignment| assignment.target == "linux-x86_64"));
+    }
 
-        state.replace_launch_platforms(vec!["windows-x86_64".to_string()]);
+    #[test]
+    fn two_builds_produce_two_artifacts_and_build_scoped_launch_metadata() {
+        let (state, _, _) = two_build_state();
+        let artifacts = state.artifacts().expect("artifacts");
+        assert_eq!(
+            artifacts
+                .iter()
+                .map(|artifact| (artifact.id.as_str().to_string(), artifact.targets.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "win".to_string(),
+                    vec![parse_platform_tag("windows-x86_64").expect("target")]
+                ),
+                (
+                    "linux".to_string(),
+                    vec![parse_platform_tag("linux-x86_64").expect("target")]
+                ),
+            ]
+        );
+        assert!(artifacts
+            .iter()
+            .all(|artifact| matches!(artifact.source, ArtifactBuildSource::Selected { .. })));
 
-        let LaunchMode::Launchable(tier) = state.launch else {
-            panic!("launchable tier");
-        };
-        assert_ne!(tier.candidate_generation(), generation);
-        assert_eq!(tier.profiles[0], profile);
-        assert!(!tier.profiles[0].executable.stale);
-        assert!(state.archive.queries.candidate_platform.is_none());
-        assert!(state.archive.build_ready());
+        let intent = state
+            .launch_intent()
+            .expect("valid tier")
+            .expect("launchable");
+        assert_eq!(
+            intent
+                .launch_profiles
+                .iter()
+                .map(|entry| (entry.profile.id.as_str(), entry.artifact_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("play-win", "win"), ("play-linux", "linux")]
+        );
+        assert_eq!(
+            intent
+                .publisher_defaults
+                .iter()
+                .map(|default| (default.profile_id.as_str(), default.targets.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "play-win",
+                    vec![parse_platform_tag("windows-x86_64").expect("target")]
+                ),
+                (
+                    "play-linux",
+                    vec![parse_platform_tag("linux-x86_64").expect("target")]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_build_needs_a_file_targets_and_a_unique_id() {
+        let (mut state, windows, linux) = two_build_state();
+        // A pending (unhashed) selection blocks publication.
+        state.archive_of_mut(linux).expect("linux").selected_build = None;
+        assert_eq!(
+            state.artifacts(),
+            Err(ArtifactDraftError::Archive(
+                ArchiveSelectionError::SelectedBuildRequired
+            ))
+        );
+        assert!(!state.all_builds_ready());
+
+        let (mut state, windows_row, _) = two_build_state();
+        state.set_build_artifact_id(windows_row, "linux".to_string());
+        assert!(matches!(
+            state.artifacts(),
+            Err(ArtifactDraftError::Violation(
+                AdpPublishValidationViolation::DuplicateArtifactId { .. }
+            ))
+        ));
+
+        let (mut state, _, linux_row) = two_build_state();
+        state.set_build_targets(linux_row, Vec::new());
+        assert!(matches!(
+            state.artifacts(),
+            Err(ArtifactDraftError::Violation(
+                AdpPublishValidationViolation::EmptyArtifactTargets { .. }
+            ))
+        ));
+        let _ = windows;
+    }
+
+    #[test]
+    fn unchanged_signed_builds_are_reused_only_without_a_pending_replacement() {
+        let mut state = PublishState::new("owner".to_string(), LaunchMode::DownloadOnly);
+        state.apply_authoritative(
+            vec![BuildDraft {
+                row_id: DraftRowId(7),
+                artifact_id: "linux".to_string(),
+                targets: vec!["linux-x86_64".to_string()],
+                existing: Some(ExistingArtifactDraft {
+                    digest: DIGEST_A.to_string(),
+                    format: PackageFormat::TarZstd,
+                }),
+            }],
+            LaunchMode::DownloadOnly,
+        );
+        let artifacts = state.artifacts().expect("reuse");
+        assert_eq!(
+            artifacts[0].source,
+            ArtifactBuildSource::Existing {
+                digest: DIGEST_A.to_string()
+            }
+        );
+        assert_eq!(artifacts[0].format, PackageFormat::TarZstd);
+        assert_eq!(state.active_build_digest().as_deref(), Some(DIGEST_A));
+
+        // Selecting a replacement file stops reuse until it is checked.
+        state.archive_mut().selection = Some(selection(SELECTION_A, 10));
+        assert_eq!(
+            state.artifacts(),
+            Err(ArtifactDraftError::Archive(
+                ArchiveSelectionError::SelectedBuildRequired
+            ))
+        );
+        assert_eq!(state.active_build_digest(), None);
     }
 
     #[test]
     fn partial_launch_tier_can_never_cross_wire_boundary() {
-        let selection = selection_id(SELECTION_A);
-        let mut tier = valid_tier(SELECTION_A);
-        assert!(tier.to_intent(Some(&selection)).is_some());
-        tier.profiles[0].display_name.clear();
-        assert!(tier.to_intent(Some(&selection)).is_none());
-        assert!(matches!(
-            tier.to_intent_result(Some(&selection)),
-            Err(AdpPublishValidationViolation::InvalidLaunchDisplayName {
-                reason: DisplayNameRejection::InvalidLength,
-                ..
-            })
-        ));
-        tier.profiles[0].display_name = "Play".to_string();
-        tier.profiles[0].profile_id = "INVALID".to_string();
-        assert!(matches!(
-            tier.to_intent_result(Some(&selection)),
-            Err(AdpPublishValidationViolation::MalformedLaunchProfile {
-                rejection: AuthoritativeProfileRejection::ProfileId(
-                    ProfileIdRejection::InvalidGrammar
-                ),
-                ..
-            })
-        ));
-        assert_eq!(LaunchMode::Launchable(tier).to_wire(Some(&selection)), None);
-        assert_eq!(LaunchMode::DownloadOnly.to_wire(None), Some(None));
-    }
-
-    #[test]
-    fn profile_rows_add_remove_reorder_and_ignore_live_id_edits_for_identity() {
-        let mut tier = LaunchTierDraft::default();
-        tier.replace_platforms(vec!["linux-x86_64".to_string()]);
-        let first = tier.add_profile();
-        let second = tier.add_profile();
-        assert!(tier.set_publisher_default_profile(first, true));
-        tier.profiles[0].profile_id = "same".to_string();
-        tier.profiles[1].profile_id = "same".to_string();
-        assert!(tier
-            .live_profile_validation()
-            .iter()
-            .all(|validation| { validation.errors.contains(&ProfileDraftError::DuplicateId) }));
-
-        tier.profiles[0].profile_id = "renamed".to_string();
-        assert_eq!(tier.profiles[0].row_id, first);
-        assert!(tier.profile_has_publisher_defaults(first));
-        assert!(tier.reorder_profile(second, 0));
-        assert_eq!(tier.profiles[0].row_id, second);
-        assert!(tier.profile_has_publisher_defaults(first));
-        assert_eq!(
-            tier.remove_profile(first).map(|row| row.row_id),
-            Some(first)
-        );
-        assert!(tier.publisher_default_assignments.is_empty());
-        assert_eq!(tier.profiles.len(), 1);
-    }
-
-    #[test]
-    fn publisher_defaults_require_each_target_and_existing_game_rows() {
-        let selection = selection_id(SELECTION_A);
-        let mut tier = valid_tier(SELECTION_A);
-        let default_row = tier.profiles[0].row_id;
-
-        tier.publisher_default_assignments[0].row_id = DraftRowId(999);
-        assert_eq!(
-            tier.to_intent_result(Some(&selection)),
-            Err(AdpPublishValidationViolation::MissingLaunchDefault)
-        );
-
-        tier.publisher_default_assignments[0].row_id = default_row;
-        assert!(tier.set_profile_launch_type(default_row, LaunchType::Tool));
-        assert!(tier.publisher_default_assignments.is_empty());
-        assert_eq!(
-            tier.to_intent_result(Some(&selection)),
-            Err(AdpPublishValidationViolation::MissingGameLaunchProfile)
-        );
-
-        assert!(tier.set_profile_launch_type(default_row, LaunchType::Game));
-        assert!(tier.set_publisher_default_profile(default_row, true));
-        assert_eq!(
-            tier.to_intent_result(Some(&selection))
-                .expect("reselected game should publish")
-                .publisher_defaults[0]
-                .profile_id
-                .as_str(),
-            "game"
-        );
-
-        tier.profiles[0].launch_type = LaunchType::Tool;
-        assert_eq!(
-            tier.to_intent_result(Some(&selection)),
-            Err(AdpPublishValidationViolation::MissingGameLaunchProfile)
-        );
-    }
-
-    #[test]
-    fn target_assignments_move_atomically_and_survive_rename_and_reorder() {
-        let selection = selection_id(SELECTION_A);
-        let mut tier = valid_tier(SELECTION_A);
-        tier.replace_platforms(vec![
-            "linux-x86_64".to_string(),
-            "windows-x86_64".to_string(),
-        ]);
-        let first = tier.profiles[0].row_id;
-        let template = tier.profiles[0].clone();
-        let second = tier.add_profile();
-        let second_profile = tier
-            .profiles
-            .iter_mut()
-            .find(|profile| profile.row_id == second)
-            .expect("second profile");
-        *second_profile = LaunchProfileDraft {
-            row_id: second,
-            profile_id: "windows-game".to_string(),
-            display_name: "Windows Game".to_string(),
-            ..template
+        let mut state = single_build_state();
+        let LaunchMode::Launchable(tier) = &mut state.launch else {
+            panic!("launchable");
         };
+        tier.profiles[0].profile_id = "Invalid ID".to_string();
+        assert!(state.launch_intent().is_err());
 
-        assert!(tier.set_publisher_default_profile(second, true));
-        assert!(tier.assign_publisher_default(second, "windows-x86_64", true));
-        assert!(tier.assign_publisher_default(second, "linux-x86_64", true));
-        assert!(!tier.profile_has_publisher_defaults(first));
-        assert!(tier.profile_has_publisher_defaults(second));
-        assert!(tier.assign_publisher_default(first, "linux-x86_64", true));
-        tier.profiles
-            .iter_mut()
-            .find(|profile| profile.row_id == first)
-            .expect("first profile")
-            .profile_id = "renamed-game".to_string();
-        assert!(tier.reorder_profile(second, 0));
-
-        let intent = tier
-            .to_intent_result(Some(&selection))
-            .expect("both targets are explicitly covered");
-        assert_eq!(intent.publisher_defaults.len(), 2);
-        assert_eq!(
-            intent.publisher_defaults[0].profile_id.as_str(),
-            "windows-game"
-        );
-        assert_eq!(
-            intent.publisher_defaults[1].profile_id.as_str(),
-            "renamed-game"
-        );
+        let mut state = single_build_state();
+        let row = state.add_build().expect("second build");
+        state.set_build_targets(row, vec!["windows-x86_64".to_string()]);
+        assert!(matches!(
+            state.launch_intent(),
+            Err(AdpPublishValidationViolation::ArtifactWithoutGameProfile { .. })
+        ));
     }
 
     #[test]
-    fn removal_type_and_platform_changes_drop_assignments_without_replacement() {
-        let mut tier = valid_tier(SELECTION_A);
-        let first = tier.profiles[0].row_id;
-        tier.replace_platforms(vec![
-            "linux-x86_64".to_string(),
-            "windows-x86_64".to_string(),
-        ]);
-        assert!(tier.assign_publisher_default(first, "windows-x86_64", true));
-        tier.replace_platforms(vec!["windows-x86_64".to_string()]);
-        assert_eq!(tier.publisher_default_assignments.len(), 1);
-        assert_eq!(
-            tier.publisher_default_assignments[0].target,
-            "windows-x86_64"
-        );
-
-        assert!(tier.set_profile_launch_type(first, LaunchType::Tool));
-        assert!(tier.publisher_default_assignments.is_empty());
-        assert!(tier.automatic_profile_rows.is_empty());
-        assert!(tier.set_profile_launch_type(first, LaunchType::Game));
-        assert!(tier.publisher_default_assignments.is_empty());
-        assert_eq!(
-            tier.remove_profile(first).map(|profile| profile.row_id),
-            Some(first)
-        );
-        assert!(tier.publisher_default_assignments.is_empty());
+    fn play_targets_are_limited_to_the_profiles_build() {
+        let (mut state, windows, linux) = two_build_state();
+        let LaunchMode::Launchable(tier) = &mut state.launch else {
+            panic!("launchable");
+        };
+        let windows_game = tier
+            .profiles_for_build(windows)
+            .next()
+            .expect("profile")
+            .row_id;
+        assert_eq!(tier.profile_targets(windows_game), vec!["windows-x86_64"]);
+        assert!(!tier.assign_publisher_default(windows_game, "linux-x86_64", true));
+        let _ = linux;
     }
 
-    fn authoritative_profile() -> LaunchProfile {
-        LaunchProfile {
-            id: ProfileId::parse("game").expect("profile id"),
-            display_name: "Game".to_string(),
-            executable: RelativePath::parse("game.exe").expect("relative path"),
-            working_dir: WorkingDir::parse(".").expect("working directory"),
-            arguments: vec!["--safe".to_string()],
-            launch_type: LaunchType::Game,
+    #[test]
+    fn removing_a_build_drops_its_profiles_and_assignments() {
+        let (mut state, windows, linux) = two_build_state();
+        let removed = state.remove_build(linux).expect("removed");
+        assert!(
+            removed.is_some(),
+            "the removed build's selection is returned"
+        );
+        assert_eq!(state.builds.len(), 1);
+        let LaunchMode::Launchable(tier) = &state.launch else {
+            panic!("launchable");
+        };
+        assert!(tier
+            .profiles
+            .iter()
+            .all(|profile| profile.build_row == windows));
+        assert_eq!(tier.platforms, vec!["windows-x86_64"]);
+        assert!(
+            state.remove_build(windows).is_none(),
+            "the last build stays"
+        );
+        assert!(state.launch_intent().expect("valid").is_some());
+    }
+
+    #[test]
+    fn build_count_is_capped_by_live_archive_selections() {
+        let mut state = PublishState::new("owner".to_string(), LaunchMode::DownloadOnly);
+        for _ in 1..MAX_BUILDS {
+            assert!(state.add_build().is_some());
         }
+        assert!(state.add_build().is_none());
     }
 
-    fn metadata(defective: bool) -> AuthoritativeAdpEditMetadataPresent {
+    fn two_artifact_metadata() -> AuthoritativeAdpEditMetadataPresent {
+        use arcadestr_core::adp_publish_contract::AuthoritativeArtifact;
+        let target = |raw: &str| parse_platform_tag(raw).expect("target");
+        let artifact = |index,
+                        id: &str,
+                        digest: &str,
+                        format: PackageFormat,
+                        raw_format: &str,
+                        raw_target: &str| {
+            AuthoritativeAdpEditTag::Artifact {
+                event_tag_index: index,
+                raw: vec![
+                    "artifact".into(),
+                    id.into(),
+                    digest.into(),
+                    raw_format.into(),
+                    raw_target.into(),
+                ],
+                raw_artifact_id: Some(id.into()),
+                valid_artifact_id: Some(ArtifactId::parse(id).expect("id")),
+                artifact: Some(AuthoritativeArtifact {
+                    id: ArtifactId::parse(id).expect("id"),
+                    digest: digest.into(),
+                    raw_format: raw_format.into(),
+                    format: Some(format),
+                    raw_targets: vec![raw_target.into()],
+                    targets: vec![target(raw_target)],
+                }),
+                rejection: None,
+            }
+        };
+        let launch = |index, id: &str, executable: &str, artifact_id: &str| {
+            AuthoritativeAdpEditTag::Launch {
+                event_tag_index: index,
+                raw: Vec::new(),
+                raw_profile_id: Some(id.into()),
+                valid_profile_id: Some(ProfileId::parse(id).expect("id")),
+                raw_artifact_id: Some(artifact_id.into()),
+                valid_artifact_id: Some(ArtifactId::parse(artifact_id).expect("artifact id")),
+                profile: Some(LaunchProfile {
+                    id: ProfileId::parse(id).expect("id"),
+                    display_name: "Play".into(),
+                    executable: RelativePath::parse(executable).expect("path"),
+                    working_dir: WorkingDir::parse(".").expect("dir"),
+                    arguments: Vec::new(),
+                    launch_type: LaunchType::Game,
+                }),
+                rejection: None,
+            }
+        };
         AuthoritativeAdpEditMetadataPresent {
             tags: vec![
-                AuthoritativeAdpEditTag::Launch {
-                    event_tag_index: 8,
-                    raw: vec!["launch".to_string(), "raw-evidence".to_string()],
-                    raw_profile_id: Some("game".to_string()),
-                    valid_profile_id: Some(ProfileId::parse("game").expect("profile id")),
-                    profile: Some(authoritative_profile()),
-                    rejection: None,
+                artifact(
+                    3,
+                    "win",
+                    DIGEST_A,
+                    PackageFormat::Zip,
+                    "zip",
+                    "windows-x86_64",
+                ),
+                artifact(
+                    4,
+                    "linux",
+                    DIGEST_B,
+                    PackageFormat::TarZstd,
+                    "tar.zst",
+                    "linux-x86_64",
+                ),
+                launch(5, "play-win", "Game.exe", "win"),
+                launch(6, "play-linux", "Game", "linux"),
+            ],
+            defects: Vec::new(),
+            publisher_defaults: vec![
+                PublisherLaunchDefault {
+                    profile_id: ProfileId::parse("play-win").expect("id"),
+                    targets: vec![target("windows-x86_64")],
                 },
-                AuthoritativeAdpEditTag::Package {
-                    event_tag_index: 2,
-                    raw: vec!["package".to_string(), "zip".to_string()],
-                    package_format: Some(PackageFormat::Zip),
-                },
-                AuthoritativeAdpEditTag::Platform {
-                    event_tag_index: 4,
-                    raw: vec!["platform".to_string(), "linux-x86_64".to_string()],
-                    raw_platform: Some("linux-x86_64".to_string()),
-                    target: parse_platform_tag("linux-x86_64"),
-                },
-                AuthoritativeAdpEditTag::LaunchDefault {
-                    event_tag_index: 9,
-                    raw: vec!["launch_default".to_string(), "game".to_string()],
-                    raw_profile_id: Some("game".to_string()),
-                    valid_profile_id: Some(ProfileId::parse("game").expect("profile id")),
-                    raw_targets: Vec::new(),
-                    targets: Vec::new(),
-                    legacy: true,
+                PublisherLaunchDefault {
+                    profile_id: ProfileId::parse("play-linux").expect("id"),
+                    targets: vec![target("linux-x86_64")],
                 },
             ],
-            defects: defective
-                .then_some(AuthoritativeAdpEditDefect::MissingPlatform)
-                .into_iter()
-                .collect(),
-            publisher_defaults: vec![PublisherLaunchDefault {
-                profile_id: ProfileId::parse("game").expect("publisher default profile id"),
-                targets: vec![parse_platform_tag("linux-x86_64").expect("target")],
-            }],
         }
     }
 
     #[test]
-    fn authority_has_seven_outcomes_and_preserves_raw_defects() {
+    fn authority_outcomes_and_two_artifact_projection() {
         let mut model = AuthoritativeEditModel::new("owner".to_string(), LaunchMode::DownloadOnly);
         assert!(matches!(model.state, AuthoritativeEditState::Loading));
-
         let request = model
             .begin_load(Some("event".to_string()))
             .expect("request");
@@ -2086,67 +2641,73 @@ mod tests {
             }),
         );
         assert!(matches!(model.state, AuthoritativeEditState::RelayError(_)));
-
-        let request = model
-            .begin_load(Some("event".to_string()))
-            .expect("request");
-        model.apply_response(
-            &request,
-            Err(PublishAdpListingError::AuthoritativeListingNotFound {
-                coordinate: "30402:owner:id".to_string(),
-            }),
-        );
-        assert!(matches!(model.state, AuthoritativeEditState::NotFound(_)));
-
         let request = model
             .begin_load(Some("event".to_string()))
             .expect("request");
         model.apply_response(&request, Ok(AuthoritativeAdpEditMetadata::Absent));
         assert!(matches!(model.state, AuthoritativeEditState::Absent));
+        assert!(model.builds.is_empty());
 
         let request = model
             .begin_load(Some("event".to_string()))
             .expect("request");
         model.apply_response(
             &request,
-            Ok(AuthoritativeAdpEditMetadata::Present(metadata(false))),
+            Ok(AuthoritativeAdpEditMetadata::Present(
+                two_artifact_metadata(),
+            )),
         );
         assert!(matches!(
             model.state,
             AuthoritativeEditState::PresentValid(_)
         ));
-        let LaunchMode::Launchable(authoritative_draft) = &model.draft else {
-            panic!("authoritative launch draft");
-        };
-        assert!(authoritative_draft.to_intent(None).is_some());
-        let merged =
-            preserve_edited_platforms(model.draft.clone(), vec!["windows-x86_64".to_string()], 1);
-        let LaunchMode::Launchable(merged) = merged else {
-            panic!("merged authoritative launch draft");
-        };
-        assert_eq!(merged.platforms, vec!["windows-x86_64"]);
-        let mut replaced = model.draft.clone();
-        replaced.mark_bindings_stale();
-        let LaunchMode::Launchable(replaced) = replaced else {
-            panic!("authoritative launch draft");
-        };
-        assert!(replaced.to_intent(None).is_none());
-
-        let request = model
-            .begin_load(Some("event".to_string()))
-            .expect("request");
-        model.apply_response(
-            &request,
-            Ok(AuthoritativeAdpEditMetadata::Present(metadata(true))),
-        );
-        let AuthoritativeEditState::PresentDefective(raw) = &model.state else {
-            panic!("defective state");
-        };
-        assert_eq!(raw.tags[0], metadata(true).tags[0]);
         assert_eq!(
-            raw.defects,
-            vec![AuthoritativeAdpEditDefect::MissingPlatform]
+            model
+                .builds
+                .iter()
+                .map(|build| (
+                    build.artifact_id.as_str(),
+                    build.targets.clone(),
+                    build.existing.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "win",
+                    vec!["windows-x86_64".to_string()],
+                    Some(ExistingArtifactDraft {
+                        digest: DIGEST_A.to_string(),
+                        format: PackageFormat::Zip
+                    })
+                ),
+                (
+                    "linux",
+                    vec!["linux-x86_64".to_string()],
+                    Some(ExistingArtifactDraft {
+                        digest: DIGEST_B.to_string(),
+                        format: PackageFormat::TarZstd
+                    })
+                ),
+            ]
         );
+
+        // Applied to the form, the signed metadata republishes unchanged.
+        let mut state = PublishState::new("owner".to_string(), LaunchMode::DownloadOnly);
+        state.apply_authoritative(model.builds.clone(), model.draft.clone());
+        let intent = state.launch_intent().expect("valid").expect("launchable");
+        assert_eq!(
+            intent
+                .launch_profiles
+                .iter()
+                .map(|entry| (entry.profile.id.as_str(), entry.artifact_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("play-win", "win"), ("play-linux", "linux")]
+        );
+        assert!(state
+            .artifacts()
+            .expect("artifacts")
+            .iter()
+            .all(|artifact| matches!(artifact.source, ArtifactBuildSource::Existing { .. })));
 
         let request = model
             .begin_load(Some("event".to_string()))
@@ -2159,168 +2720,85 @@ mod tests {
             }),
         );
         assert!(matches!(model.state, AuthoritativeEditState::Stale(_)));
-
         assert!(model.begin_load(None).is_none());
-        assert!(matches!(
-            model.state,
-            AuthoritativeEditState::InvalidAuthority(InvalidAuthority::MissingEventId)
-        ));
     }
 
     #[test]
-    fn authoritative_defaults_hydrate_by_profile_and_legacy_no_tag_falls_back() {
-        let mut next_row_id = 1;
-        let current = project_authoritative_draft(&metadata(false), &mut next_row_id);
-        assert_eq!(
-            current.publisher_default_assignments,
-            vec![PublisherDefaultAssignmentDraft {
-                target: "linux-x86_64".to_string(),
-                row_id: current.profiles[0].row_id,
-            }]
-        );
-
-        let mut legacy = metadata(false);
-        legacy.publisher_defaults.clear();
-        legacy
-            .tags
-            .retain(|tag| !matches!(tag, AuthoritativeAdpEditTag::LaunchDefault { .. }));
-        let legacy = project_authoritative_draft(&legacy, &mut next_row_id);
-        assert_eq!(
-            legacy.publisher_default_assignments,
-            vec![PublisherDefaultAssignmentDraft {
-                target: "linux-x86_64".to_string(),
-                row_id: legacy.profiles[0].row_id,
-            }]
-        );
-
-        let mut malformed = metadata(false);
-        malformed.publisher_defaults.clear();
-        let malformed = project_authoritative_draft(&malformed, &mut next_row_id);
-        assert!(malformed.publisher_default_assignments.is_empty());
-    }
-
-    #[test]
-    fn scoped_authoritative_defaults_hydrate_by_target_and_overlap_is_not_chosen() {
-        let mut scoped = metadata(false);
-        scoped.tags.push(AuthoritativeAdpEditTag::Platform {
-            event_tag_index: 5,
-            raw: vec!["platform".to_string(), "windows-x86_64".to_string()],
-            raw_platform: Some("windows-x86_64".to_string()),
-            target: parse_platform_tag("windows-x86_64"),
-        });
-        let second = LaunchProfile {
-            id: ProfileId::parse("windows-game").expect("profile id"),
-            display_name: "Windows Game".to_string(),
-            ..authoritative_profile()
-        };
-        scoped.tags.push(AuthoritativeAdpEditTag::Launch {
-            event_tag_index: 10,
-            raw: vec!["launch".to_string(), "windows-game".to_string()],
-            raw_profile_id: Some("windows-game".to_string()),
-            valid_profile_id: Some(second.id.clone()),
-            profile: Some(second.clone()),
-            rejection: None,
-        });
-        if let Some(AuthoritativeAdpEditTag::LaunchDefault {
-            raw,
-            raw_targets,
-            targets,
-            legacy,
-            ..
-        }) = scoped
-            .tags
-            .iter_mut()
-            .find(|tag| matches!(tag, AuthoritativeAdpEditTag::LaunchDefault { .. }))
-        {
-            *raw = vec![
-                "launch_default".to_string(),
-                "game".to_string(),
-                "linux-x86_64".to_string(),
-            ];
-            *raw_targets = vec!["linux-x86_64".to_string()];
-            *targets = vec![parse_platform_tag("linux-x86_64").expect("target")];
-            *legacy = false;
-        }
-        scoped.tags.push(AuthoritativeAdpEditTag::LaunchDefault {
-            event_tag_index: 11,
-            raw: vec![
-                "launch_default".to_string(),
-                "windows-game".to_string(),
-                "windows-x86_64".to_string(),
-            ],
-            raw_profile_id: Some("windows-game".to_string()),
-            valid_profile_id: Some(second.id.clone()),
-            raw_targets: vec!["windows-x86_64".to_string()],
-            targets: vec![parse_platform_tag("windows-x86_64").expect("target")],
-            legacy: false,
-        });
-        scoped.publisher_defaults.push(PublisherLaunchDefault {
-            profile_id: second.id,
-            targets: vec![parse_platform_tag("windows-x86_64").expect("target")],
-        });
-
-        let mut next_row_id = 1;
-        let projected = project_authoritative_draft(&scoped, &mut next_row_id);
-        assert_eq!(projected.publisher_default_assignments.len(), 2);
-        assert_eq!(
-            projected
-                .to_intent_result(None)
-                .expect("scoped defaults cover both targets")
-                .publisher_defaults
-                .len(),
-            2
-        );
-
-        scoped
-            .defects
-            .push(AuthoritativeAdpEditDefect::OverlappingLaunchDefaultTarget {
-                target: parse_platform_tag("linux-x86_64").expect("target"),
-                event_tag_indices: vec![9, 11],
-            });
-        let projected = project_authoritative_draft(&scoped, &mut next_row_id);
-        assert!(!projected
-            .publisher_default_assignments
-            .iter()
-            .any(|assignment| assignment.target == "linux-x86_64"));
-    }
-
-    #[test]
-    fn failed_authority_response_does_not_overwrite_draft() {
-        let original = LaunchMode::Launchable(valid_tier(SELECTION_A));
-        let mut model = AuthoritativeEditModel::new("owner".to_string(), original.clone());
+    fn edited_builds_keep_their_targets_and_learn_signed_digests() {
+        let (mut state, _, _) = two_build_state();
+        let mut model = AuthoritativeEditModel::new("owner".to_string(), LaunchMode::DownloadOnly);
         let request = model
             .begin_load(Some("event".to_string()))
             .expect("request");
         model.apply_response(
             &request,
-            Err(PublishAdpListingError::AuthoritativeSignatureInvalid {
-                event_id: "bad".to_string(),
-            }),
+            Ok(AuthoritativeAdpEditMetadata::Present(
+                two_artifact_metadata(),
+            )),
         );
-        assert_eq!(model.draft, original);
+        state.merge_existing_artifacts(&model.builds);
+        assert_eq!(
+            state
+                .builds
+                .iter()
+                .map(|build| build
+                    .draft
+                    .existing
+                    .as_ref()
+                    .map(|existing| existing.digest.clone()))
+                .collect::<Vec<_>>(),
+            vec![Some(DIGEST_A.to_string()), Some(DIGEST_B.to_string())]
+        );
+        assert_eq!(state.builds[0].draft.targets, vec!["windows-x86_64"]);
+    }
+
+    #[test]
+    fn prepare_publish_requires_builds_for_fulfillment_or_launch() {
+        let state = single_build_state();
+        let extension = PublishAdpListingRequestExtension {
+            launch_tier: state.launch_intent().expect("valid"),
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_publish(request(), extension.clone(), false),
+            Err(ArchiveSelectionError::SelectedBuildRequired)
+        );
+        assert_eq!(
+            prepare_publish(request(), extension.clone(), true),
+            Err(ArchiveSelectionError::SelectedBuildRequired)
+        );
+        let mut with_builds = request();
+        with_builds.artifacts = state.artifacts().expect("artifacts");
+        let prepared = prepare_publish(with_builds, extension, true).expect("prepared");
+        assert!(prepared.request.file_path.is_none());
+        assert_eq!(prepared.request.artifacts.len(), 1);
+
+        let mut no_fulfillment = request();
+        no_fulfillment.artifacts = state.artifacts().expect("artifacts");
+        let prepared = prepare_publish(
+            no_fulfillment,
+            PublishAdpListingRequestExtension::default(),
+            false,
+        )
+        .expect("buy-only");
+        assert!(prepared.request.artifacts.is_empty());
     }
 
     #[test]
     fn retry_preserves_prepared_payload_including_partial_publication() {
+        let (state, _, _) = two_build_state();
+        let mut with_builds = request();
+        with_builds.artifacts = state.artifacts().expect("artifacts");
         let prepared = prepare_publish(
-            request(),
+            with_builds,
             PublishAdpListingRequestExtension {
-                store_page: None,
-                authorize_operators: false,
-                server_roles: Vec::new(),
-                commercial_intent: Default::default(),
-                operation_id: None,
-                launch_tier: valid_tier(SELECTION_A).to_intent(Some(&selection_id(SELECTION_A))),
-                acknowledged_removed_profile_ids: vec![
-                    ProfileId::parse("removed").expect("profile id")
-                ],
+                launch_tier: state.launch_intent().expect("valid"),
+                acknowledged_removed_profile_ids: vec![ProfileId::parse("removed").expect("id")],
+                ..Default::default()
             },
-            Some(build(SELECTION_A)),
             true,
-            None,
         )
         .expect("prepared");
-        assert!(prepared.request.file_path.is_none());
         let mut attempt = PublishAttempt::default();
         attempt.start(prepared.clone());
         attempt.fail(PublishAdpListingError::PartialPublication {
@@ -2334,84 +2812,69 @@ mod tests {
             attempt.partial_successful_servers,
             vec!["https://one.example"]
         );
+        let overlay = PublishIdentityOverlay {
+            existing_event_id: Some("published-event".to_string()),
+            d_tag: Some("published-id".to_string()),
+            pending_d_tag: None,
+        };
         let current = overlay_publish_identity(
             attempt.prepared.as_ref().expect("prepared attempt"),
-            PublishIdentityOverlay {
-                existing_event_id: Some("published-event".to_string()),
-                d_tag: Some("published-id".to_string()),
-                pending_d_tag: None,
-            },
+            overlay.clone(),
         );
-        let retry = partial_retry_payload(
-            &attempt,
-            current.clone(),
-            PublishIdentityOverlay {
-                existing_event_id: Some("published-event".to_string()),
-                d_tag: Some("published-id".to_string()),
-                pending_d_tag: None,
-            },
-        );
+        let retry = partial_retry_payload(&attempt, current.clone(), overlay);
         assert_eq!(retry, current);
         assert_eq!(
-            retry
-                .extension
-                .launch_tier
-                .as_ref()
-                .and_then(|tier| tier.publisher_defaults.first())
-                .map(|default| default.profile_id.as_str()),
-            Some("game")
-        );
-        assert_eq!(
-            retry.request.selected_build,
+            retry.request.artifacts,
             attempt
                 .prepared
                 .as_ref()
-                .and_then(|prepared| prepared.request.selected_build.clone())
-        );
-        assert_eq!(
-            retry.extension,
-            attempt
-                .prepared
-                .as_ref()
-                .map(|prepared| prepared.extension.clone())
-                .expect("prepared extension")
+                .expect("prepared")
+                .request
+                .artifacts
         );
     }
 
     #[test]
-    fn durable_launch_drafts_preserve_text_but_never_restore_archive_capabilities() {
-        let original = valid_tier(SELECTION_A);
+    fn durable_drafts_preserve_text_but_never_restore_archive_capabilities() {
+        let (state, _, _) = two_build_state();
+        let LaunchMode::Launchable(original) = state.launch.clone() else {
+            panic!("launchable");
+        };
         let encoded = serde_json::to_value(&original).expect("draft JSON");
         arcadestr_core::publisher_recovery::validate_durable_payload(&encoded)
             .expect("no native handles");
         let restored: LaunchTierDraft = serde_json::from_value(encoded).expect("restore draft");
-        assert_eq!(restored.package_format, original.package_format);
         assert_eq!(
             restored.publisher_default_assignments,
             original.publisher_default_assignments
         );
-        assert_eq!(
-            restored.profiles[0].executable.text,
-            original.profiles[0].executable.text
-        );
         assert!(restored.profiles[0].executable.confirmed.is_none());
-        assert!(restored.profiles[0]
-            .executable
-            .authoritative_value
-            .is_none());
-        assert!(restored.to_intent(None).is_none());
+        let builds = state
+            .builds
+            .iter()
+            .map(|build| build.draft.clone())
+            .collect::<Vec<_>>();
+        let encoded = serde_json::to_value(&builds).expect("builds JSON");
+        arcadestr_core::publisher_recovery::validate_durable_payload(&encoded)
+            .expect("no native handles");
+        let mut restored_state = PublishState::new("owner".to_string(), LaunchMode::DownloadOnly);
+        restored_state.apply_authoritative(
+            serde_json::from_value(encoded).expect("restore builds"),
+            LaunchMode::Launchable(restored),
+        );
+        assert!(
+            restored_state.artifacts().is_err(),
+            "files must be selected again"
+        );
+        assert!(restored_state.launch_intent().is_err());
     }
 
     #[test]
     fn identity_overlay_changes_only_identity() {
-        let prepared = prepare_publish(
-            request(),
-            PublishAdpListingRequestExtension::default(),
-            Some(build(SELECTION_A)),
-            true,
-            None,
-        )
-        .expect("prepared");
+        let prepared = PreparedPublish {
+            request: request(),
+            extension: PublishAdpListingRequestExtension::default(),
+        };
         let updated = overlay_publish_identity(
             &prepared,
             PublishIdentityOverlay {
@@ -2420,166 +2883,38 @@ mod tests {
                 pending_d_tag: Some("pending".to_string()),
             },
         );
-        assert_eq!(
-            updated.request.selected_build,
-            prepared.request.selected_build
-        );
+        assert_eq!(updated.request.artifacts, prepared.request.artifacts);
         assert_eq!(updated.extension, prepared.extension);
         assert_eq!(updated.request.existing_event_id.as_deref(), Some("event"));
         assert_eq!(updated.request.existing_d_tag.as_deref(), Some("id"));
     }
 
-    fn dirty_snapshot(
-        archive: &ArchiveSelectionState,
-        tier: &LaunchTierDraft,
-        acknowledgements: Vec<ProfileId>,
-    ) -> PublishDirtySnapshot {
+    fn dirty_snapshot(state: &PublishState) -> PublishDirtySnapshot {
         PublishDirtySnapshot::capture(
-            archive,
-            &LaunchMode::Launchable(tier.clone()),
+            state,
             ProviderBuildFields::default(),
-            acknowledgements,
+            Vec::new(),
             DefectReviewState::default(),
         )
     }
 
     #[test]
-    fn dirty_snapshot_tracks_selection_order_arguments_and_acknowledgements() {
-        let mut archive = ArchiveSelectionState::new("owner".to_string());
-        archive.selection = Some(selection(SELECTION_A, 1));
-        archive.selected_build = Some(build(SELECTION_A));
-        let mut tier = valid_tier(SELECTION_A);
-        let baseline = dirty_snapshot(&archive, &tier, Vec::new());
-
-        archive.selected_build = Some(build(SELECTION_B));
-        assert_ne!(baseline, dirty_snapshot(&archive, &tier, Vec::new()));
-        archive.selected_build = Some(build(SELECTION_A));
-
-        let second = tier.add_profile();
-        assert_ne!(baseline, dirty_snapshot(&archive, &tier, Vec::new()));
-        tier.remove_profile(second);
-        tier.profiles[0].arguments.push("--new".to_string());
-        assert_ne!(baseline, dirty_snapshot(&archive, &tier, Vec::new()));
-        tier.profiles[0].arguments.pop();
-        assert_ne!(
-            baseline,
-            dirty_snapshot(
-                &archive,
-                &tier,
-                vec![ProfileId::parse("removed").expect("profile id")]
-            )
-        );
-    }
-
-    #[test]
-    fn dirty_snapshot_tracks_profile_reordering() {
-        let mut archive = ArchiveSelectionState::new("owner".to_string());
-        archive.selection = Some(selection(SELECTION_A, 1));
-        archive.selected_build = Some(build(SELECTION_A));
-        let mut tier = valid_tier(SELECTION_A);
-        let second = tier.add_profile();
-        let row = tier
-            .profiles
-            .iter_mut()
-            .find(|profile| profile.row_id == second)
-            .expect("second row");
-        row.profile_id = "config".to_string();
-        row.display_name = "Configuration".to_string();
-        let baseline = dirty_snapshot(&archive, &tier, Vec::new());
-        assert!(tier.reorder_profile(second, 0));
-        assert_ne!(baseline, dirty_snapshot(&archive, &tier, Vec::new()));
-    }
-
-    #[test]
-    fn dirty_snapshot_tracks_publisher_default_selection() {
-        let mut archive = ArchiveSelectionState::new("owner".to_string());
-        archive.selection = Some(selection(SELECTION_A, 1));
-        archive.selected_build = Some(build(SELECTION_A));
-        let mut tier = valid_tier(SELECTION_A);
-        let baseline = dirty_snapshot(&archive, &tier, Vec::new());
-        tier.publisher_default_assignments.clear();
-
-        assert_ne!(baseline, dirty_snapshot(&archive, &tier, Vec::new()));
-    }
-
-    #[test]
-    fn selected_build_guard_distinguishes_no_artifact_reuse_and_required() {
-        assert_eq!(
-            classify_artifact_flow(false, None, None, None),
-            ArtifactFlow::NoArtifact
-        );
-        assert_eq!(
-            classify_artifact_flow(true, None, Some(DIGEST_A), Some(DIGEST_A)),
-            ArtifactFlow::ExactExistingReuse
-        );
-        assert_eq!(
-            classify_artifact_flow(true, None, Some(DIGEST_A), None),
-            ArtifactFlow::SelectedRequired
-        );
-        assert!(prepare_publish(
-            request(),
-            PublishAdpListingRequestExtension::default(),
-            None,
-            true,
-            None,
-        )
-        .is_err());
-
-        let mut no_artifact = request();
-        no_artifact.file_path = Some("/forged/archive.zip".to_string());
-        no_artifact.existing_file_hash = Some(DIGEST_A.to_string());
-        let prepared = prepare_publish(
-            no_artifact,
-            PublishAdpListingRequestExtension::default(),
-            Some(build(SELECTION_A)),
-            false,
-            None,
-        )
-        .expect("metadata-only publication");
-        assert_eq!(prepared.request.file_path, None);
-        assert_eq!(prepared.request.selected_build, None);
-        assert_eq!(prepared.request.existing_file_hash, None);
-
-        let mut reused = request();
-        reused.existing_file_hash = Some(DIGEST_A.to_string());
-        let prepared = prepare_publish(
-            reused,
-            PublishAdpListingRequestExtension::default(),
-            None,
-            true,
-            Some(DIGEST_A),
-        )
-        .expect("exact existing artifact reuse");
-        assert_eq!(prepared.request.file_path, None);
-        assert_eq!(prepared.request.selected_build, None);
-        assert_eq!(
-            prepared.request.existing_file_hash.as_deref(),
-            Some(DIGEST_A)
-        );
-
-        let mut detached = request();
-        detached.existing_file_hash = Some("22".repeat(32));
-        assert!(prepare_publish(
-            detached,
-            PublishAdpListingRequestExtension::default(),
-            None,
-            true,
-            Some(DIGEST_A),
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn dirty_snapshot_excludes_transient_archive_state() {
-        let mut archive = ArchiveSelectionState::new("owner".to_string());
-        archive.selection = Some(selection(SELECTION_A, 1));
-        archive.selected_build = Some(build(SELECTION_A));
-        let tier = valid_tier(SELECTION_A);
-        let before = dirty_snapshot(&archive, &tier, Vec::new());
-        archive.busy = true;
-        archive.error = Some(ArchiveSelectionError::Transport);
-        archive.operation_generation = 99;
-        assert_eq!(before, dirty_snapshot(&archive, &tier, Vec::new()));
+    fn dirty_snapshot_tracks_builds_but_excludes_transient_archive_state() {
+        let (mut state, windows, _) = two_build_state();
+        let before = dirty_snapshot(&state);
+        {
+            let archive = state.archive_mut();
+            archive.busy = true;
+            archive.error = Some(ArchiveSelectionError::Transport);
+            archive.operation_generation = 99;
+        }
+        assert_eq!(before, dirty_snapshot(&state));
+        state.set_build_artifact_id(windows, "windows".to_string());
+        assert_ne!(before, dirty_snapshot(&state));
+        let (mut state, _, linux) = two_build_state();
+        let before = dirty_snapshot(&state);
+        state.set_build_targets(linux, vec!["linux-aarch64".to_string()]);
+        assert_ne!(before, dirty_snapshot(&state));
     }
 
     #[test]

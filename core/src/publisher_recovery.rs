@@ -46,6 +46,82 @@ pub fn verify_reselected_artifact(expected: &str, verified_actual: &str) -> Resu
     Ok(())
 }
 
+/// Artifact digests an operation committed to when it leased new archives,
+/// keyed by artifact ID. Stored canonically in `PublisherOperation::artifact_hash`.
+pub type ArtifactPins = std::collections::BTreeMap<String, String>;
+
+/// Canonical persisted form of the pins: a JSON object with sorted keys.
+pub fn encode_artifact_pins(pins: &ArtifactPins) -> Result<String, String> {
+    for (artifact_id, digest) in pins {
+        crate::distribution::ArtifactId::parse(artifact_id)
+            .map_err(|_| "Invalid pinned artifact ID".to_string())?;
+        crate::distribution::Sha256Digest::parse(digest)
+            .map_err(|_| "Invalid pinned artifact digest".to_string())?;
+    }
+    serde_json::to_string(pins).map_err(|_| "Invalid artifact pins".into())
+}
+
+/// Parses persisted pins, rejecting non-canonical IDs or digests.
+pub fn decode_artifact_pins(value: &str) -> Result<ArtifactPins, String> {
+    let pins: ArtifactPins =
+        serde_json::from_str(value).map_err(|_| "Invalid pinned artifact record".to_string())?;
+    if pins.is_empty() {
+        return Err("Pinned artifact record is empty".into());
+    }
+    encode_artifact_pins(&pins)?;
+    Ok(pins)
+}
+
+/// A reselected archive for `artifact_id` must reproduce its pinned digest.
+pub fn verify_reselected_artifact_pin(
+    pins: &ArtifactPins,
+    artifact_id: &str,
+    verified_actual: &str,
+) -> Result<(), String> {
+    let expected = pins.get(artifact_id).ok_or_else(|| {
+        "Recovery cannot introduce an archive for an artifact the operation did not select"
+            .to_string()
+    })?;
+    verify_reselected_artifact(expected, verified_actual)
+}
+
+#[cfg(test)]
+mod artifact_pin_tests {
+    use super::*;
+
+    #[test]
+    fn pins_round_trip_canonically_and_reject_hostile_values() {
+        let mut pins = ArtifactPins::new();
+        pins.insert("win".into(), "ab".repeat(32));
+        pins.insert("linux".into(), "cd".repeat(32));
+        let encoded = encode_artifact_pins(&pins).expect("encodes");
+        assert_eq!(
+            encoded,
+            format!(
+                r#"{{"linux":"{}","win":"{}"}}"#,
+                "cd".repeat(32),
+                "ab".repeat(32)
+            )
+        );
+        assert_eq!(decode_artifact_pins(&encoded).expect("decodes"), pins);
+
+        assert!(decode_artifact_pins("{}").is_err());
+        assert!(decode_artifact_pins(&"ab".repeat(32)).is_err());
+        assert!(decode_artifact_pins(&format!(r#"{{"Win":"{}"}}"#, "ab".repeat(32))).is_err());
+        assert!(decode_artifact_pins(&format!(r#"{{"win":"{}"}}"#, "AB".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn reselection_must_match_the_pin_of_the_same_artifact() {
+        let mut pins = ArtifactPins::new();
+        pins.insert("win".into(), "ab".repeat(32));
+        pins.insert("linux".into(), "cd".repeat(32));
+        assert!(verify_reselected_artifact_pin(&pins, "win", &"ab".repeat(32)).is_ok());
+        assert!(verify_reselected_artifact_pin(&pins, "linux", &"ab".repeat(32)).is_err());
+        assert!(verify_reselected_artifact_pin(&pins, "mac", &"ab".repeat(32)).is_err());
+    }
+}
+
 /// No native capability or credential can be restored from a draft/operation.
 pub fn validate_durable_payload(value: &Value) -> Result<(), String> {
     if serde_json::to_vec(value)

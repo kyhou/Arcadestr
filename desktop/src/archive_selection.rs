@@ -192,7 +192,14 @@ impl PublicationLease {
         require_account(expected_publisher, &active).map_err(LeaseUploadError::Archive)?;
         let authorization = authorization.with_session(session.clone());
         let response = client
-            .upload_authorized_file_with_progress(authorization, listing, file, &filename, progress)
+            .upload_authorized_file_with_progress(
+                authorization,
+                listing,
+                &self.digest,
+                file,
+                &filename,
+                progress,
+            )
             .await
             .map_err(LeaseUploadError::Upload)?;
         arcadestr_core::adp_client::validate_upload_acknowledgement(

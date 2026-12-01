@@ -50,7 +50,12 @@ pub async fn publisher_interruption_recovery(
         .await
         .expect("checkpoint before side effect");
     let first = client
-        .upload(signer, sale, archive)
+        .upload(
+            signer,
+            sale,
+            &crate::fixtures::file_digest(archive),
+            archive,
+        )
         .await
         .expect("actual committed upload before simulated lost acknowledgement");
     repo.record_failure(
@@ -93,7 +98,12 @@ pub async fn publisher_interruption_recovery(
         "publisher commitment remains immutable"
     );
     let replay = client
-        .upload(signer, sale, archive)
+        .upload(
+            signer,
+            sale,
+            &crate::fixtures::file_digest(archive),
+            archive,
+        )
         .await
         .expect("explicit actual-server idempotent recovery");
     assert_eq!(first.file_hash, replay.file_hash);

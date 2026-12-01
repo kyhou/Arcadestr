@@ -101,7 +101,9 @@ async fn actual_nostr_store_page_claim_cancel_and_independent_grant_revocation()
         tags: vec!["game".into()],
         images: vec![],
         servers: vec![server.url.clone()],
-        file_hash: Some(hex::encode(Sha256::digest(bytes))),
+        artifacts: vec![crate::fixtures::host_artifact(hex::encode(Sha256::digest(
+            bytes,
+        )))],
         version: Some("1".into()),
         fulfillment_authorizations: vec![FulfillmentAuthorizationInput {
             root_event_id: authority.id.to_hex(),
@@ -165,7 +167,12 @@ async fn actual_nostr_store_page_claim_cancel_and_independent_grant_revocation()
     let artifact = dir.path().join("build.zip");
     tokio::fs::write(&artifact, bytes).await.expect("artifact");
     client
-        .upload(&developer_signer, &sale, &artifact)
+        .upload(
+            &developer_signer,
+            &sale,
+            &crate::fixtures::file_digest(&artifact),
+            &artifact,
+        )
         .await
         .expect("actual signed upload");
     let nostr = NostrClient::new(
@@ -189,7 +196,14 @@ async fn actual_nostr_store_page_claim_cancel_and_independent_grant_revocation()
         .iter()
         .find(|l| l.event_id == sale.id.to_hex())
         .expect("exact signed listing discovered");
-    assert_eq!(found.file_hash, Some(hex::encode(Sha256::digest(bytes))));
+    assert_eq!(
+        found
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.digest.clone())
+            .collect::<Vec<_>>(),
+        vec![hex::encode(Sha256::digest(bytes))]
+    );
     let shared = nostr.get_relay_manager().clone();
     let manager = { shared.lock().await.clone() };
     let authorization = discover_authorization(&manager, authority.id, developer.public_key())
@@ -269,6 +283,7 @@ async fn actual_nostr_store_page_claim_cancel_and_independent_grant_revocation()
     client
         .download(
             &coordinate,
+            &crate::fixtures::file_digest(&artifact),
             DownloadAuth::Nip98 {
                 signer: &buyer_signer,
             },
@@ -331,6 +346,7 @@ async fn actual_nostr_store_page_claim_cancel_and_independent_grant_revocation()
         client
             .download(
                 &coordinate,
+                &crate::fixtures::file_digest(&artifact),
                 DownloadAuth::Nip98 {
                     signer: &buyer_signer
                 },

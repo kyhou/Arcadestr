@@ -6,8 +6,9 @@ async fn gate5_committed_restart_and_atomic_rejection() {
     let id = "gate5-committed-restart";
     let coordinate = coordinate(&merchant, id);
     let url = format!(
-        "https://one.example/game/{}",
-        urlencoding::encode(&coordinate)
+        "https://one.example/game/{}/{}",
+        urlencoding::encode(&coordinate),
+        install_fixture_digest()
     );
     let http = MockHttpClient::new().with_download_response(&url, []);
     let state = app_state_with_http(
@@ -219,8 +220,8 @@ async fn gate5_fallback_transport_corruption_and_status_policy() {
         let id = "gate5-failover";
         let coordinate = coordinate(&merchant, id);
         let encoded = urlencoding::encode(&coordinate);
-        let first = format!("https://one.example/game/{encoded}");
-        let second = format!("https://two.example/game/{encoded}");
+        let first = format!("https://one.example/game/{encoded}/{}", install_fixture_digest());
+        let second = format!("https://two.example/game/{encoded}/{}", install_fixture_digest());
         let should_retry = matches!(
             failure,
             HttpClientError::Request(_) | HttpClientError::Status(503 | 500)
@@ -263,8 +264,8 @@ async fn gate5_fallback_transport_corruption_and_status_policy() {
     let id = "gate5-corrupt";
     let coordinate = coordinate(&merchant, id);
     let encoded = urlencoding::encode(&coordinate);
-    let first = format!("https://one.example/game/{encoded}");
-    let second = format!("https://two.example/game/{encoded}");
+    let first = format!("https://one.example/game/{encoded}/{}", install_fixture_digest());
+    let second = format!("https://two.example/game/{encoded}/{}", install_fixture_digest());
     let http = MockHttpClient::new()
         .with_exact_bytes(&first, vec![0; install_fixture_bytes().len() + 1000])
         .with_download_response(&second, []);
@@ -305,8 +306,8 @@ async fn gate5_token_preference_scope_expiry_and_no_eligibility_downgrade() {
         let id = "gate5-token";
         let coordinate = coordinate(&merchant, id);
         let encoded = urlencoding::encode(&coordinate);
-        let token_url = format!("https://two.example/game/{encoded}?token=host-two-secret");
-        let first = format!("https://one.example/game/{encoded}");
+        let token_url = format!("https://two.example/game/{encoded}/{}?token=host-two-secret", install_fixture_digest());
+        let first = format!("https://one.example/game/{encoded}/{}", install_fixture_digest());
         let http = MockHttpClient::new()
             .with_error(&token_url, HttpClientError::Status(503))
             .with_download_response(&first, []);
@@ -343,7 +344,8 @@ async fn gate5_token_preference_scope_expiry_and_no_eligibility_downgrade() {
         assert_eq!(http.call_count(&first), usize::from(success));
         assert_eq!(
             http.call_count(&format!(
-                "https://one.example/game/{encoded}?token=host-two-secret"
+                "https://one.example/game/{encoded}/{}?token=host-two-secret",
+ install_fixture_digest()
             )),
             0
         );
@@ -366,8 +368,9 @@ async fn gate5_update_success_failure_and_rollback() {
         let id = "gate5-update";
         let coordinate = coordinate(&merchant, id);
         let url = format!(
-            "https://one.example/game/{}",
-            urlencoding::encode(&coordinate)
+            "https://one.example/game/{}/{}",
+            urlencoding::encode(&coordinate),
+            install_fixture_digest()
         );
         let http = MockHttpClient::new().with_download_response(&url, []);
         let state = app_state_with_http(
@@ -465,8 +468,9 @@ async fn gate5_restart_rolls_back_candidate_and_serializes_recovery() {
         let id = "gate5-restart";
         let coordinate = coordinate(&merchant, id);
         let url = format!(
-            "https://one.example/game/{}",
-            urlencoding::encode(&coordinate)
+            "https://one.example/game/{}/{}",
+            urlencoding::encode(&coordinate),
+            install_fixture_digest()
         );
         let http = MockHttpClient::new().with_download_response(&url, []);
         let state =

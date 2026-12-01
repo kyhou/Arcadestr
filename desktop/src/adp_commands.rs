@@ -16,23 +16,26 @@ use arcadestr_core::adp_discovery::{
 };
 use arcadestr_core::adp_publish::{
     build_adp_listing_event_builder, build_fulfillment_authorization_event_builder,
-    decode_authoritative_launch_tier, validate_adp_listing_unsigned_event, AdpListingInput,
-    AdpListingPublishInput, FulfillmentAuthorizationInput,
+    decode_authoritative_launch_tier, validate_adp_listing_unsigned_event, AdpArtifactInput,
+    AdpListingInput, AdpListingPublishInput, FulfillmentAuthorizationInput,
 };
 use arcadestr_core::adp_publish_contract::{
-    AdpPublishValidationViolation, AuthoritativeAdpEditMetadata, AuthoritativeAdpEditTag,
-    LoadAuthoritativeAdpEditMetadataRequest, PublishAdpListingError,
-    PublishAdpListingRequestExtension,
+    ArtifactBuildSource, AuthoritativeAdpEditMetadata, AuthoritativeAdpEditTag,
+    ListingArtifactIntent, LoadAuthoritativeAdpEditMetadataRequest, PublishAdpListingError,
+    PublishAdpListingRequestExtension, PublisherLaunchProfile,
 };
 use arcadestr_core::adp_storage::{
     AdpProvisioning, AdpProvisioningRepository, DownloadToken, DownloadTokensRepository,
 };
+#[cfg(test)]
 use arcadestr_core::archive_inspection_contract::BuildSelectionRef;
 use arcadestr_core::auth::AuthState;
 use arcadestr_core::authorization::{
     AuthorizationTerms, CAPABILITY_ISSUE_GRANT, CAPABILITY_ISSUE_RECEIPT, CAPABILITY_UPLOAD_BUILD,
 };
-use arcadestr_core::distribution::{LaunchProfile, ProfileId, Sha256Digest};
+#[cfg(test)]
+use arcadestr_core::distribution::LaunchProfile;
+use arcadestr_core::distribution::{ArtifactId, ProfileId};
 use arcadestr_core::file_hash::{sha256_file, sha256_file_with_progress};
 use arcadestr_core::http_client::HttpClient;
 use arcadestr_core::is_replaceable_event_newer;
@@ -102,12 +105,13 @@ pub struct PublishAdpListingRequest {
     #[serde(default)]
     pub accepted_terms: Vec<arcadestr_core::adp_settlement::AcceptedTermsRef>,
     /// Legacy transport field retained for request compatibility. Publication
-    /// rejects it: only a backend-issued `selected_build` may supply bytes.
+    /// rejects it: only a backend-issued selected build may supply bytes.
     pub file_path: Option<String>,
-    /// Opaque backend-selected build. Every new artifact must use it.
+    /// Per-platform builds of this listing (ADP-01 §The `artifact` tag). A new
+    /// artifact must come from a backend-issued selected build; an unchanged one
+    /// may reuse the digest the authoritative listing already signed.
     #[serde(default)]
-    pub selected_build: Option<BuildSelectionRef>,
-    pub existing_file_hash: Option<String>,
+    pub artifacts: Vec<ListingArtifactIntent>,
     pub existing_fulfillment_pubkey: Option<String>,
     pub version: Option<String>,
     pub acquisition: arcadestr_core::marketplace::AcquisitionPolicy,
@@ -126,6 +130,9 @@ pub struct ResolveAdpOperatorRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishServerUploadResult {
     pub server_url: String,
+    /// Artifact this upload carried; one listing uploads every artifact to every server.
+    #[serde(default)]
+    pub artifact_id: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub upload: Option<UploadResponse>,
@@ -145,11 +152,20 @@ pub struct PublishAdpListingResult {
     pub game_coordinate: String,
     pub acceptance_event_id: Option<String>,
     pub fulfillment_pubkey: Option<String>,
-    pub file_hash: Option<String>,
+    /// Artifacts signed into the published listing.
+    #[serde(default)]
+    pub artifacts: Vec<PublishedArtifact>,
     pub uploads: Vec<PublishServerUploadResult>,
     /// Store Page published in the same operation, when one was bundled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_page: Option<BundledStorePageResult>,
+}
+
+/// One artifact as signed into the published listing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublishedArtifact {
+    pub id: String,
+    pub digest: String,
 }
 
 /// Outcome of the Store Page published together with a listing.
@@ -555,13 +571,13 @@ fn decode_verified_authoritative_edit_metadata(
         });
     }
 
-    Ok(decode_authoritative_launch_tier(event).into())
+    Ok(decode_authoritative_launch_tier(event))
 }
 
 /// Computes removals from the parser's valid IDs in signed-event order.
 fn removed_authoritative_profile_ids(
     metadata: &AuthoritativeAdpEditMetadata,
-    incoming_profiles: &[LaunchProfile],
+    incoming_profiles: &[PublisherLaunchProfile],
 ) -> Vec<ProfileId> {
     let AuthoritativeAdpEditMetadata::Present(metadata) = metadata else {
         return Vec::new();
@@ -574,14 +590,14 @@ fn removed_authoritative_profile_ids(
             AuthoritativeAdpEditTag::Launch {
                 valid_profile_id, ..
             } => valid_profile_id.as_ref(),
-            AuthoritativeAdpEditTag::Package { .. }
+            AuthoritativeAdpEditTag::Artifact { .. }
             | AuthoritativeAdpEditTag::Platform { .. }
             | AuthoritativeAdpEditTag::LaunchDefault { .. } => None,
         })
         .filter(|profile_id| {
             !incoming_profiles
                 .iter()
-                .any(|profile| &profile.id == *profile_id)
+                .any(|entry| &entry.profile.id == *profile_id)
         })
         .fold(Vec::new(), |mut removed, profile_id| {
             if !removed.iter().any(|existing| existing == profile_id) {
@@ -4194,11 +4210,13 @@ const FORM_MANAGED_LISTING_TAGS: &[&str] = &[
     "image",
     "acquisition",
     "server",
+    // ADP 0.3.0 single-archive tags: never carried into a 0.4.0 revision.
     "file_hash",
+    "package",
+    "artifact",
     "version",
     "fulfillment_pubkey",
     "lud16",
-    "package",
     "launch",
     "launch_default",
     "platform",
@@ -4365,7 +4383,7 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
     if request.existing_event_id.is_none() && request.pending_d_tag.is_none() {
         request.pending_d_tag = Some(Uuid::new_v4().to_string());
     }
-    validate_selected_build_requirement(&request, &extension)?;
+    validate_artifact_requirement(&request, &extension)?;
     for endpoint in request.servers.iter().chain(request.operator_url.iter()) {
         arcadestr_core::http_client::validate_publication_endpoint(endpoint).map_err(|_| {
             PublishAdpListingError::Upload {
@@ -4373,29 +4391,49 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
             }
         })?;
     }
-    let lease = if let Some(reference) = request.selected_build.as_ref() {
+    let mut leases = Vec::<LeasedArtifact>::new();
+    for artifact in &request.artifacts {
+        let ArtifactBuildSource::Selected { build } = &artifact.source else {
+            continue;
+        };
+        let account_error = |failure| PublishAdpListingError::Archive {
+            error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::Account {
+                failure,
+            },
+        };
         let auth = { state.auth.lock().await.clone() };
         let active_signer = resolve_active_signer(signer_state.inner(), &auth)
             .await
-            .map_err(|_| PublishAdpListingError::Archive { error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::Account { failure: arcadestr_core::archive_inspection_contract::ArchiveAccountFailure::NotAuthenticated } })?;
-        let active_npub = active_signer.get_public_key().await
-            .map_err(|_| PublishAdpListingError::Archive { error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::Account { failure: arcadestr_core::archive_inspection_contract::ArchiveAccountFailure::NotAuthenticated } })?
+            .map_err(|_| account_error(arcadestr_core::archive_inspection_contract::ArchiveAccountFailure::NotAuthenticated))?;
+        let active_npub = active_signer
+            .get_public_key()
+            .await
+            .map_err(|_| account_error(arcadestr_core::archive_inspection_contract::ArchiveAccountFailure::NotAuthenticated))?
             .to_bech32()
-            .map_err(|_| PublishAdpListingError::Archive { error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::Account { failure: arcadestr_core::archive_inspection_contract::ArchiveAccountFailure::InvalidHandle } })?;
+            .map_err(|_| account_error(arcadestr_core::archive_inspection_contract::ArchiveAccountFailure::InvalidHandle))?;
         let lease = archive_service
             .publication_lease(
-                reference,
+                build,
                 &request.expected_publisher_npub,
                 &active_npub,
                 crate::archive_commands::account_check(&state, &signer_state),
             )
             .await
             .map_err(|error| PublishAdpListingError::Archive { error })?;
-        request.existing_file_hash = Some(lease.digest.as_str().to_owned());
-        Some(lease)
-    } else {
-        None
-    };
+        leases.push(LeasedArtifact {
+            id: artifact.id.clone(),
+            lease,
+        });
+    }
+    let pins = leases
+        .iter()
+        .map(|leased| {
+            (
+                leased.id.as_str().to_owned(),
+                leased.lease.digest.as_str().to_owned(),
+            )
+        })
+        .collect::<arcadestr_core::publisher_recovery::ArtifactPins>();
     let repo = arcadestr_core::publisher_recovery::repository::PublisherRepository::new(
         state.database.pool().clone(),
     );
@@ -4407,17 +4445,21 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
         allow_uncertain,
     };
     if !resume {
+        let artifact_hash = (!pins.is_empty())
+            .then(|| arcadestr_core::publisher_recovery::encode_artifact_pins(&pins))
+            .transpose()?;
         repo.begin(&publisher, &arcadestr_core::publisher_recovery::PublisherOperation {
             operation_id: operation_id.to_string(), kind: "listing".into(),
             coordinate: format!("30402:{}:{}", publisher, request.existing_d_tag.as_deref().or(request.pending_d_tag.as_deref()).unwrap_or_default()),
-            intent: serde_json::json!({"request":crate::publisher_commands::durable_request(&request)?, "extension":&extension, "requires_archive":lease.is_some()}),
-            artifact_hash: lease.as_ref().map(|lease| lease.digest.as_str().to_owned()), state: "incomplete".into(), result: None,
+            intent: serde_json::json!({"request":crate::publisher_commands::durable_request(&request)?, "extension":&extension, "requires_archive":!leases.is_empty()}),
+            artifact_hash, state: "incomplete".into(), result: None,
         }).await?;
     } else {
         let original = repo
             .operation(&publisher, &operation_id.to_string())
             .await?;
-        if let Some(expected_hash) = &original.artifact_hash {
+        if let Some(pinned) = &original.artifact_hash {
+            let pinned = arcadestr_core::publisher_recovery::decode_artifact_pins(pinned)?;
             let retained_steps = repo.steps(&publisher, &operation_id.to_string()).await?;
             if let Some(saved) = retained_steps.iter().find(|step| {
                 step.kind == "signed_event" && step.step_id.starts_with("signed:30402:")
@@ -4427,34 +4469,44 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
                 signed
                     .verify()
                     .map_err(|_| "Invalid retained artifact signature".to_string())?;
-                let hashes = signed
-                    .tags
-                    .iter()
-                    .filter_map(|tag| match tag.as_slice() {
-                        [name, hash] if name == "file_hash" => Some(hash.as_str()),
-                        _ => None,
+                let signed_artifacts = arcadestr_core::distribution::ListingArtifacts::parse(
+                    signed.tags.iter().map(nostr::Tag::as_slice),
+                )
+                .map_err(|_| "Retained signed listing has no valid artifact set; no external recovery action was taken".to_string())?;
+                let pins_signed = pinned.iter().all(|(id, digest)| {
+                    signed_artifacts.artifacts.iter().any(|artifact| {
+                        artifact.id.as_str() == id && artifact.digest.as_str() == digest
                     })
-                    .collect::<Vec<_>>();
-                if signed.pubkey != expected || hashes.as_slice() != [expected_hash.as_str()] {
-                    return Err("Retained signed listing and original artifact pin disagree; no external recovery action was taken".to_string().into());
+                });
+                if signed.pubkey != expected || !pins_signed {
+                    return Err("Retained signed listing and original artifact pins disagree; no external recovery action was taken".to_string().into());
                 }
             }
-            if let Some(lease) = &lease {
-                arcadestr_core::publisher_recovery::verify_reselected_artifact(
-                    expected_hash,
-                    lease.digest.as_str(),
+            for leased in &leases {
+                arcadestr_core::publisher_recovery::verify_reselected_artifact_pin(
+                    &pinned,
+                    leased.id.as_str(),
+                    leased.lease.digest.as_str(),
                 )?;
-            } else {
-                let steps = repo.steps(&publisher, &operation_id.to_string()).await?;
+            }
+            let steps = repo.steps(&publisher, &operation_id.to_string()).await?;
+            for artifact_id in pinned.keys() {
+                if leases
+                    .iter()
+                    .any(|leased| leased.id.as_str() == artifact_id)
+                {
+                    continue;
+                }
                 if request.servers.iter().any(|server| {
                     !steps.iter().any(|step| {
-                        step.step_id == format!("upload:{server}") && step.state == "acknowledged"
+                        step.step_id == upload_step_id(artifact_id, server)
+                            && step.state == "acknowledged"
                     })
                 }) {
-                    return Err("Reselect the original archive before resuming; expired handles are never restored".to_string().into());
+                    return Err(format!("Reselect the original archive for build {artifact_id} before resuming; expired handles are never restored").into());
                 }
             }
-        } else if lease.is_some() {
+        } else if !leases.is_empty() {
             return Err(
                 "Recovery cannot introduce an archive into a metadata-only operation"
                     .to_string()
@@ -4474,7 +4526,7 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
                 app,
                 state,
                 signer_state,
-                lease.as_ref(),
+                &leases,
                 &session,
             )
             .await
@@ -4491,8 +4543,8 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
     session.ensure_current()?;
     match result {
         Ok(result) => {
-            if let Some(lease) = lease {
-                lease.finish().await;
+            for leased in leases {
+                leased.lease.finish().await;
             }
             session.ensure_current()?;
             Ok(result)
@@ -4501,52 +4553,52 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
     }
 }
 
-/// Recovery of a listing that was never published must re-establish its
-/// artifact only from the reselected archive, which the pipeline verifies
-/// against the operation's pinned hash. The retained intent still carries the
-/// lease-derived hash from the interrupted attempt; replaying it would be a
-/// claimed-hash bootstrap, which publication correctly refuses.
-pub(crate) fn clear_unpublished_listing_claimed_hash(request: &mut PublishAdpListingRequest) {
-    if request.existing_event_id.is_none() {
-        request.existing_file_hash = None;
-    }
+/// One selected archive leased for this publication, bound to its artifact.
+pub(crate) struct LeasedArtifact {
+    pub(crate) id: ArtifactId,
+    pub(crate) lease: PublicationLease,
 }
 
-fn validate_selected_build_requirement(
+/// Journal step for one artifact upload to one server.
+pub(crate) fn upload_step_id(artifact_id: &str, server_url: &str) -> String {
+    format!("upload:{artifact_id}:{server_url}")
+}
+
+fn validate_artifact_requirement(
     request: &PublishAdpListingRequest,
     extension: &PublishAdpListingRequestExtension,
 ) -> Result<(), PublishAdpListingError> {
-    if request.selected_build.is_some() && request.file_path.is_some() {
-        return Err(PublishAdpListingError::Other {
-            message: "selected_build and file_path are ambiguous; publish only the backend-selected build"
-                .to_string(),
-        });
-    }
     if request.file_path.is_some() {
         return Err(PublishAdpListingError::Other {
             message: "file_path is not a valid publication source; select the build through the archive workflow"
                 .to_string(),
         });
     }
-    if request.selected_build.is_some() && matches!(request.fulfillment_mode, FulfillmentMode::None)
-    {
+    let fulfills = !matches!(request.fulfillment_mode, FulfillmentMode::None);
+    if !fulfills && !request.artifacts.is_empty() {
         return Err(PublishAdpListingError::Other {
-            message: "a selected build requires direct or delegated fulfillment".to_string(),
+            message: "builds require direct or delegated fulfillment".to_string(),
         });
     }
-    if request.existing_event_id.is_none() && request.existing_file_hash.is_some() {
-        return Err(PublishAdpListingError::Other {
-            message: "a new listing cannot bootstrap an artifact from a claimed file hash"
-                .to_string(),
-        });
+    let mut selections = BTreeSet::new();
+    for artifact in &request.artifacts {
+        match &artifact.source {
+            ArtifactBuildSource::Selected { build } => {
+                if !selections.insert(build.selection_id.as_str().to_owned()) {
+                    return Err(PublishAdpListingError::Other {
+                        message: "one selected archive cannot back two builds".to_string(),
+                    });
+                }
+            }
+            ArtifactBuildSource::Existing { .. } if request.existing_event_id.is_none() => {
+                return Err(PublishAdpListingError::Archive {
+                    error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
+                });
+            }
+            ArtifactBuildSource::Existing { .. } => {}
+        }
     }
-
-    let creates_artifact = request.existing_event_id.is_none()
-        && !matches!(request.fulfillment_mode, FulfillmentMode::None);
-    if request.selected_build.is_none()
-        && (creates_artifact
-            || (request.existing_event_id.is_none() && extension.launch_tier.is_some()))
-    {
+    if (fulfills || extension.launch_tier.is_some()) && request.artifacts.is_empty() {
         return Err(PublishAdpListingError::Archive {
             error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
         });
@@ -4554,45 +4606,43 @@ fn validate_selected_build_requirement(
     Ok(())
 }
 
-fn authoritative_reused_file_hash(
+/// Every reused build must be exactly an artifact the authoritative listing
+/// already signed: same ID, digest, and format. Reuse uploads nothing, so it is
+/// only possible on servers that already carry the signed artifacts.
+fn verify_reused_artifacts(
     request: &PublishAdpListingRequest,
     authoritative: &nostr::Event,
-) -> Result<Option<String>, PublishAdpListingError> {
-    if request.selected_build.is_some() || matches!(request.fulfillment_mode, FulfillmentMode::None)
-    {
-        return Ok(None);
-    }
-
-    let file_hash_tags = authoritative
-        .tags
+) -> Result<(), PublishAdpListingError> {
+    let reused = request
+        .artifacts
         .iter()
-        .map(|tag| tag.as_slice())
-        .filter(|values| values.first().map(String::as_str) == Some("file_hash"))
+        .filter_map(|artifact| match &artifact.source {
+            ArtifactBuildSource::Existing { digest } => Some((artifact, digest)),
+            ArtifactBuildSource::Selected { .. } => None,
+        })
         .collect::<Vec<_>>();
-    let [values] = file_hash_tags.as_slice() else {
-        return Err(PublishAdpListingError::Other {
-            message: "the authoritative listing must contain exactly one file_hash tag; select a replacement build"
-                .to_string(),
-        });
-    };
-    let [_, signed_hash] = *values else {
-        return Err(PublishAdpListingError::Other {
-            message:
-                "the authoritative listing file_hash tag is malformed; select a replacement build"
-                    .to_string(),
-        });
-    };
-    if Sha256Digest::parse(signed_hash).is_err() {
-        return Err(PublishAdpListingError::Other {
-            message: "the authoritative listing file_hash is invalid; select a replacement build"
-                .to_string(),
-        });
+    if reused.is_empty() {
+        return Ok(());
     }
-    if request.existing_file_hash.as_deref() != Some(signed_hash.as_str()) {
-        return Err(PublishAdpListingError::Other {
-            message: "the requested file hash does not exactly match the signed authoritative listing; select a replacement build"
-                .to_string(),
+    let signed = arcadestr_core::distribution::ListingArtifacts::parse(
+        authoritative.tags.iter().map(nostr::Tag::as_slice),
+    )
+    .map_err(|_| PublishAdpListingError::Other {
+        message: "the authoritative listing has no valid artifact set; select replacement builds"
+            .to_string(),
+    })?;
+    for (artifact, digest) in reused {
+        let matches = signed.by_id(&artifact.id).is_some_and(|signed| {
+            signed.digest.as_str() == digest && signed.format.as_ref() == Some(&artifact.format)
         });
+        if !matches {
+            return Err(PublishAdpListingError::Other {
+                message: format!(
+                    "build {} does not exactly match the signed authoritative listing; select a replacement build",
+                    artifact.id.as_str()
+                ),
+            });
+        }
     }
 
     let authoritative_servers = authoritative
@@ -4614,21 +4664,39 @@ fn authoritative_reused_file_hash(
             error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
         });
     }
-
-    Ok(Some(signed_hash.clone()))
+    Ok(())
 }
 
-fn require_launch_tier_file_hash(
-    extension: &PublishAdpListingRequestExtension,
-    resolved_file_hash: Option<&str>,
-) -> Result<(), PublishAdpListingError> {
-    if extension.launch_tier.is_some() && resolved_file_hash.is_none() {
-        return Err(PublishAdpListingError::CoreValidation {
-            violation: AdpPublishValidationViolation::InvalidFileHash,
-            message: "a launch tier requires a resolved file_hash".to_string(),
-        });
-    }
-    Ok(())
+/// Resolves the digest of every requested artifact into core builder input.
+fn resolved_artifact_inputs(
+    request: &PublishAdpListingRequest,
+    leases: &[LeasedArtifact],
+) -> Result<Vec<AdpArtifactInput>, PublishAdpListingError> {
+    request
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            let digest = match &artifact.source {
+                ArtifactBuildSource::Existing { digest } => digest.clone(),
+                ArtifactBuildSource::Selected { .. } => leases
+                    .iter()
+                    .find(|leased| leased.id == artifact.id)
+                    .map(|leased| leased.lease.digest.as_str().to_owned())
+                    .ok_or_else(|| PublishAdpListingError::Other {
+                        message: format!(
+                            "selected build {} is no longer leased",
+                            artifact.id.as_str()
+                        ),
+                    })?,
+            };
+            Ok(AdpArtifactInput {
+                id: artifact.id.clone(),
+                digest,
+                format: artifact.format.clone(),
+                targets: artifact.targets.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Read-only capacity checks must complete for every server before publication side effects.
@@ -4707,7 +4775,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     signer_state: State<'_, Arc<tokio::sync::Mutex<AppSignerState>>>,
-    publication_lease: Option<&PublicationLease>,
+    leases: &[LeasedArtifact],
     session: &arcadestr_core::settlement_recovery::SessionFence,
 ) -> Result<PublishAdpListingResult, PublishAdpListingError> {
     session.ensure_current()?;
@@ -4739,10 +4807,9 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     } else {
         None
     };
-    let authoritative_reused_hash = match authoritative_edit.as_ref() {
-        Some((event, _)) => authoritative_reused_file_hash(&request, event)?,
-        None => None,
-    };
+    if let Some((event, _)) = authoritative_edit.as_ref() {
+        verify_reused_artifacts(&request, event)?;
+    }
     if let (Some(journal), Some((event, _))) = (
         crate::publisher_commands::journal(),
         authoritative_edit.as_ref(),
@@ -4784,16 +4851,14 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     )
     .await?;
     session.ensure_current()?;
-    let resolved_file_hash = publication_lease
-        .map(|lease| lease.digest.as_str().to_owned())
-        .or(authoritative_reused_hash);
-    require_launch_tier_file_hash(&extension, resolved_file_hash.as_deref())?;
+    let artifact_inputs = resolved_artifact_inputs(&request, leases)?;
     for server in &request.servers {
         arcadestr_core::http_client::validate_publication_endpoint(server)
             .map_err(|_| "Unsafe distribution endpoint".to_string())?;
     }
-    if let Some(lease) = publication_lease {
-        preflight_upload_capacity(&request.servers, lease.file_size, &state.http_client).await?;
+    for leased in leases {
+        preflight_upload_capacity(&request.servers, leased.lease.file_size, &state.http_client)
+            .await?;
     }
 
     // This authoritative Phase A check deliberately precedes every publication-
@@ -4967,10 +5032,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
             }
         }
     }
-    if publication_lease.is_some()
-        && !existing_authorizations.is_empty()
-        && !extension.authorize_operators
-    {
+    if !leases.is_empty() && !existing_authorizations.is_empty() && !extension.authorize_operators {
         let (listing, _) = authoritative_edit
             .as_ref()
             .ok_or_else(|| "Missing authoritative listing".to_string())?;
@@ -5009,7 +5071,6 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
         }
     }
 
-    let mut file_hash = None;
     let mut acceptance_event_id = None;
     let mut new_authorizations = Vec::new();
 
@@ -5031,26 +5092,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 return Err("version is required for fulfillment".to_string().into());
             }
 
-            let hash = if let Some(lease) = publication_lease {
-                lease
-                    .verify_digest()
-                    .await
-                    .map_err(|error| PublishAdpListingError::Archive { error })?;
-                resolved_file_hash.clone().ok_or_else(|| {
-                    PublishAdpListingError::CoreValidation {
-                        violation: AdpPublishValidationViolation::InvalidFileHash,
-                        message: "fulfillment requires a resolved file_hash".to_string(),
-                    }
-                })?
-            } else {
-                resolved_file_hash
-                    .clone()
-                    .ok_or_else(|| PublishAdpListingError::Other {
-                        message: "an authoritative file hash is required when no build is selected"
-                            .to_string(),
-                    })?
-            };
-            file_hash = Some(hash);
+            verify_leased_digests(leases).await?;
         }
         FulfillmentMode::Delegate => {
             if request.servers.is_empty() {
@@ -5068,26 +5110,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 return Err("version is required for fulfillment".to_string().into());
             }
 
-            let hash = if let Some(lease) = publication_lease {
-                lease
-                    .verify_digest()
-                    .await
-                    .map_err(|error| PublishAdpListingError::Archive { error })?;
-                resolved_file_hash.clone().ok_or_else(|| {
-                    PublishAdpListingError::CoreValidation {
-                        violation: AdpPublishValidationViolation::InvalidFileHash,
-                        message: "fulfillment requires a resolved file_hash".to_string(),
-                    }
-                })?
-            } else {
-                resolved_file_hash
-                    .clone()
-                    .ok_or_else(|| PublishAdpListingError::Other {
-                        message: "an authoritative file hash is required when no build is selected"
-                            .to_string(),
-                    })?
-            };
-            file_hash = Some(hash);
+            verify_leased_digests(leases).await?;
 
             if should_provision {
                 for plan in &operator_plans {
@@ -5321,7 +5344,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
         tags: request.tags.clone(),
         images: request.images.clone(),
         servers: request.servers.clone(),
-        file_hash: file_hash.clone(),
+        artifacts: artifact_inputs.clone(),
         version: request.version.clone(),
         fulfillment_authorizations,
         acquisition: request.acquisition.clone(),
@@ -5362,12 +5385,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     })
     .map_err(PublishAdpListingError::from)?;
     ensure_publish_account_current(&state, signer_state.inner(), developer_pubkey, session).await?;
-    if let Some(lease) = publication_lease {
-        lease
-            .verify_digest()
-            .await
-            .map_err(|error| PublishAdpListingError::Archive { error })?;
-    }
+    verify_leased_digests(leases).await?;
     let predecessor = authoritative_edit.as_ref().map(|(event, _)| event);
     ensure_listing_revision_current(&state, &game.to_coordinate_string(), predecessor).await?;
     session.ensure_current()?;
@@ -5459,10 +5477,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     emit_progress(&app, "confirm-propagation", "ok", Some(coordinate.clone()))?;
 
     let mut uploads: Vec<PublishServerUploadResult> = Vec::new();
-    if !matches!(request.fulfillment_mode, FulfillmentMode::None) && publication_lease.is_some() {
-        let lease = publication_lease.ok_or_else(|| PublishAdpListingError::Other {
-            message: "selected build lease disappeared before upload".to_string(),
-        })?;
+    if !matches!(request.fulfillment_mode, FulfillmentMode::None) && !leases.is_empty() {
         let mut upload_errors = Vec::new();
         for server_url in &request.servers {
             if matches!(request.fulfillment_mode, FulfillmentMode::Delegate)
@@ -5486,178 +5501,179 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 }
                 authority_check.map_err(|message| PublishAdpListingError::PartialPublication {
                     cause: Box::new(PublishAdpListingError::Authority { message }),
-                    successful_servers: uploads
-                        .iter()
-                        .filter(|upload| upload.status == "ok")
-                        .map(|upload| upload.server_url.clone())
-                        .collect(),
+                    successful_servers: fully_uploaded_servers(&uploads, leases),
                 })?;
             }
-            ensure_listing_revision_current(&state, &coordinate, Some(&listing_event))
-                .await
-                .map_err(|message| PublishAdpListingError::PartialPublication {
-                    cause: Box::new(PublishAdpListingError::Relay { message }),
-                    successful_servers: uploads
-                        .iter()
-                        .filter(|upload| upload.status == "ok")
-                        .map(|upload| upload.server_url.clone())
-                        .collect(),
-                })?;
-            session.ensure_current()?;
-            ensure_publish_account_current(&state, signer_state.inner(), developer_pubkey, session)
-                .await
-                .map_err(|message| PublishAdpListingError::PartialPublication {
-                    cause: Box::new(PublishAdpListingError::Authority { message }),
-                    successful_servers: uploads
-                        .iter()
-                        .filter(|upload| upload.status == "ok")
-                        .map(|upload| upload.server_url.clone())
-                        .collect(),
-                })?;
-            emit_server_progress(&app, "upload", "pending", Some(server_url.clone()), None)?;
-            let adp_client = AdpClient::new(server_url.clone(), Arc::clone(&state.http_client));
-            let progress_app = app.clone();
-            let progress_server_url = server_url.clone();
-            let last_reported_percent = Arc::new(AtomicU64::new(u64::MAX));
-            let progress = move |bytes_uploaded: u64, total_bytes: u64| {
-                let percent = if total_bytes == 0 {
-                    100
-                } else {
-                    bytes_uploaded.saturating_mul(100) / total_bytes
-                };
-                if last_reported_percent.swap(percent, Ordering::Relaxed) != percent {
-                    let _ = emit_upload_progress(
-                        &progress_app,
-                        &progress_server_url,
-                        bytes_uploaded,
-                        total_bytes,
-                    );
-                }
-            };
-            let upload_step = format!("upload:{server_url}");
-            let journal = crate::publisher_commands::journal();
-            let retained = if let Some(journal) = &journal {
-                journal.external_checkpoint(&upload_step, "upload", server_url, serde_json::json!({"event_id":listing_event.id,"file_hash":lease.digest.as_str(),"coordinate":coordinate})).await?
-            } else {
-                None
-            };
-            if let Some(outcome) = retained {
-                let upload: UploadResponse = serde_json::from_value(outcome)
-                    .map_err(|_| "Invalid retained upload acknowledgement".to_string())?;
-                arcadestr_core::adp_client::validate_upload_acknowledgement(
-                    &listing_event,
-                    &lease.digest,
-                    &upload,
-                )
-                .map_err(|_| "Retained upload does not match the pinned artifact".to_string())?;
-                uploads.push(PublishServerUploadResult {
-                    server_url: server_url.clone(),
-                    status: "ok".into(),
-                    error: None,
-                    upload: Some(upload),
-                });
-                continue;
-            }
-            let upload = lease
-                .upload_with_progress(
-                    &adp_client,
-                    signer.as_ref(),
-                    &listing_event,
-                    &request.expected_publisher_npub,
-                    crate::archive_commands::account_check(&state, &signer_state),
+            for leased in leases {
+                let lease = &leased.lease;
+                let artifact_id = leased.id.as_str();
+                ensure_listing_revision_current(&state, &coordinate, Some(&listing_event))
+                    .await
+                    .map_err(|message| PublishAdpListingError::PartialPublication {
+                        cause: Box::new(PublishAdpListingError::Relay { message }),
+                        successful_servers: fully_uploaded_servers(&uploads, leases),
+                    })?;
+                session.ensure_current()?;
+                ensure_publish_account_current(
+                    &state,
+                    signer_state.inner(),
+                    developer_pubkey,
                     session,
-                    progress,
                 )
-                .await;
-            if let Some(journal) = &journal {
-                if upload.is_err() {
-                    journal.failed(&upload_step, "Upload response failed or was interrupted; the remote outcome remains unacknowledged").await?;
-                }
-            }
-            if let (Some(journal), Ok(response)) = (&journal, &upload) {
-                journal
-                    .ack(
-                        &upload_step,
-                        serde_json::to_value(response)
-                            .map_err(|_| "Invalid upload acknowledgement".to_string())?,
-                    )
-                    .await?;
-            }
-            if let Err(message) = ensure_publish_account_current(
-                &state,
-                signer_state.inner(),
-                developer_pubkey,
-                session,
-            )
-            .await
-            {
-                let mut successful_servers = uploads
-                    .iter()
-                    .filter(|upload| upload.status == "ok")
-                    .map(|upload| upload.server_url.clone())
-                    .collect::<Vec<_>>();
-                if upload.is_ok() {
-                    successful_servers.push(server_url.clone());
-                }
-                return Err(PublishAdpListingError::PartialPublication {
+                .await
+                .map_err(|message| PublishAdpListingError::PartialPublication {
                     cause: Box::new(PublishAdpListingError::Authority { message }),
-                    successful_servers,
-                });
-            }
-            match upload {
-                Ok(upload) => {
-                    let download_url = upload.download_url.clone();
+                    successful_servers: fully_uploaded_servers(&uploads, leases),
+                })?;
+                emit_server_progress(
+                    &app,
+                    "upload",
+                    "pending",
+                    Some(server_url.clone()),
+                    Some(artifact_id.to_owned()),
+                )?;
+                let adp_client = AdpClient::new(server_url.clone(), Arc::clone(&state.http_client));
+                let progress_app = app.clone();
+                let progress_server_url = server_url.clone();
+                let last_reported_percent = Arc::new(AtomicU64::new(u64::MAX));
+                let progress = move |bytes_uploaded: u64, total_bytes: u64| {
+                    let percent = if total_bytes == 0 {
+                        100
+                    } else {
+                        bytes_uploaded.saturating_mul(100) / total_bytes
+                    };
+                    if last_reported_percent.swap(percent, Ordering::Relaxed) != percent {
+                        let _ = emit_upload_progress(
+                            &progress_app,
+                            &progress_server_url,
+                            bytes_uploaded,
+                            total_bytes,
+                        );
+                    }
+                };
+                let upload_step = upload_step_id(artifact_id, server_url);
+                let journal = crate::publisher_commands::journal();
+                let retained = if let Some(journal) = &journal {
+                    journal.external_checkpoint(&upload_step, "upload", server_url, serde_json::json!({"event_id":listing_event.id,"artifact_id":artifact_id,"file_hash":lease.digest.as_str(),"coordinate":coordinate})).await?
+                } else {
+                    None
+                };
+                if let Some(outcome) = retained {
+                    let upload: UploadResponse = serde_json::from_value(outcome)
+                        .map_err(|_| "Invalid retained upload acknowledgement".to_string())?;
+                    arcadestr_core::adp_client::validate_upload_acknowledgement(
+                        &listing_event,
+                        &lease.digest,
+                        &upload,
+                    )
+                    .map_err(|_| {
+                        "Retained upload does not match the pinned artifact".to_string()
+                    })?;
                     uploads.push(PublishServerUploadResult {
                         server_url: server_url.clone(),
-                        status: "ok".to_string(),
+                        artifact_id: Some(artifact_id.to_owned()),
+                        status: "ok".into(),
                         error: None,
                         upload: Some(upload),
                     });
-                    emit_server_progress(
-                        &app,
-                        "upload",
-                        "ok",
-                        Some(server_url.clone()),
-                        Some(download_url),
+                    continue;
+                }
+                let upload = lease
+                    .upload_with_progress(
+                        &adp_client,
+                        signer.as_ref(),
+                        &listing_event,
+                        &request.expected_publisher_npub,
+                        crate::archive_commands::account_check(&state, &signer_state),
+                        session,
+                        progress,
                     )
-                    .map_err(|message| {
-                        PublishAdpListingError::PartialPublication {
-                            cause: Box::new(PublishAdpListingError::Other { message }),
-                            successful_servers: uploads
-                                .iter()
-                                .filter(|upload| upload.status == "ok")
-                                .map(|upload| upload.server_url.clone())
-                                .collect(),
-                        }
-                    })?;
+                    .await;
+                if let Some(journal) = &journal {
+                    if upload.is_err() {
+                        journal.failed(&upload_step, "Upload response failed or was interrupted; the remote outcome remains unacknowledged").await?;
+                    }
                 }
-                Err(LeaseUploadError::Archive(error)) => {
-                    let error = PublishAdpListingError::Archive { error };
+                if let (Some(journal), Ok(response)) = (&journal, &upload) {
+                    journal
+                        .ack(
+                            &upload_step,
+                            serde_json::to_value(response)
+                                .map_err(|_| "Invalid upload acknowledgement".to_string())?,
+                        )
+                        .await?;
+                }
+                if let Err(message) = ensure_publish_account_current(
+                    &state,
+                    signer_state.inner(),
+                    developer_pubkey,
+                    session,
+                )
+                .await
+                {
+                    if let Ok(response) = &upload {
+                        uploads.push(PublishServerUploadResult {
+                            server_url: server_url.clone(),
+                            artifact_id: Some(artifact_id.to_owned()),
+                            status: "ok".into(),
+                            error: None,
+                            upload: Some(response.clone()),
+                        });
+                    }
                     return Err(PublishAdpListingError::PartialPublication {
-                        cause: Box::new(error),
-                        successful_servers: uploads
-                            .iter()
-                            .filter(|upload| upload.status == "ok")
-                            .map(|upload| upload.server_url.clone())
-                            .collect(),
+                        cause: Box::new(PublishAdpListingError::Authority { message }),
+                        successful_servers: fully_uploaded_servers(&uploads, leases),
                     });
                 }
-                Err(LeaseUploadError::Upload(err)) => {
-                    let message = err.to_string();
-                    emit_server_progress(
-                        &app,
-                        "upload",
-                        "error",
-                        Some(server_url.clone()),
-                        Some(message.clone()),
-                    )?;
-                    upload_errors.push(format!("{server_url}: {message}"));
-                    uploads.push(PublishServerUploadResult {
-                        server_url: server_url.clone(),
-                        status: "error".to_string(),
-                        error: Some(message),
-                        upload: None,
-                    });
+                match upload {
+                    Ok(upload) => {
+                        let download_url = upload.download_url.clone();
+                        uploads.push(PublishServerUploadResult {
+                            server_url: server_url.clone(),
+                            artifact_id: Some(artifact_id.to_owned()),
+                            status: "ok".to_string(),
+                            error: None,
+                            upload: Some(upload),
+                        });
+                        emit_server_progress(
+                            &app,
+                            "upload",
+                            "ok",
+                            Some(server_url.clone()),
+                            Some(download_url),
+                        )
+                        .map_err(|message| {
+                            PublishAdpListingError::PartialPublication {
+                                cause: Box::new(PublishAdpListingError::Other { message }),
+                                successful_servers: fully_uploaded_servers(&uploads, leases),
+                            }
+                        })?;
+                    }
+                    Err(LeaseUploadError::Archive(error)) => {
+                        let error = PublishAdpListingError::Archive { error };
+                        return Err(PublishAdpListingError::PartialPublication {
+                            cause: Box::new(error),
+                            successful_servers: fully_uploaded_servers(&uploads, leases),
+                        });
+                    }
+                    Err(LeaseUploadError::Upload(err)) => {
+                        let message = err.to_string();
+                        emit_server_progress(
+                            &app,
+                            "upload",
+                            "error",
+                            Some(server_url.clone()),
+                            Some(message.clone()),
+                        )?;
+                        upload_errors.push(format!("{server_url} ({artifact_id}): {message}"));
+                        uploads.push(PublishServerUploadResult {
+                            server_url: server_url.clone(),
+                            artifact_id: Some(artifact_id.to_owned()),
+                            status: "error".to_string(),
+                            error: Some(message),
+                            upload: None,
+                        });
+                    }
                 }
             }
         }
@@ -5667,48 +5683,53 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 cause: Box::new(PublishAdpListingError::Upload {
                     message: format!("upload failed for: {}", upload_errors.join("; ")),
                 }),
-                successful_servers: uploads
-                    .iter()
-                    .filter(|upload| upload.status == "ok")
-                    .map(|upload| upload.server_url.clone())
-                    .collect(),
+                successful_servers: fully_uploaded_servers(&uploads, leases),
             });
         }
     }
 
-    if publication_lease.is_none() {
-        if let Some(journal) = crate::publisher_commands::journal() {
-            for step in journal
-                .repo
-                .steps(&journal.publisher, &journal.operation_id)
-                .await?
-                .into_iter()
-                .filter(|step| step.kind == "upload" && step.state == "acknowledged")
-            {
-                let response: UploadResponse = serde_json::from_value(
-                    step.outcome
-                        .ok_or_else(|| "Missing retained upload acknowledgement".to_string())?,
-                )
-                .map_err(|_| "Invalid retained upload acknowledgement".to_string())?;
-                let digest = arcadestr_core::distribution::Sha256Digest::parse(
-                    file_hash
-                        .as_deref()
-                        .ok_or_else(|| "Missing pinned artifact hash".to_string())?,
-                )
-                .map_err(|_| "Invalid pinned artifact hash".to_string())?;
-                arcadestr_core::adp_client::validate_upload_acknowledgement(
-                    &listing_event,
-                    &digest,
-                    &response,
-                )
-                .map_err(|_| "Retained upload acknowledgement mismatch".to_string())?;
-                uploads.push(PublishServerUploadResult {
-                    server_url: step.target,
-                    status: "ok".into(),
-                    error: None,
-                    upload: Some(response),
-                });
+    // Artifacts reused without a lease were uploaded by an earlier attempt of
+    // this operation; report their retained acknowledgements, revalidated
+    // against the listing that was actually signed.
+    if let Some(journal) = crate::publisher_commands::journal() {
+        for step in journal
+            .repo
+            .steps(&journal.publisher, &journal.operation_id)
+            .await?
+            .into_iter()
+            .filter(|step| step.kind == "upload" && step.state == "acknowledged")
+        {
+            if uploads.iter().any(|upload| {
+                upload.artifact_id.as_deref().is_some_and(|artifact_id| {
+                    upload_step_id(artifact_id, &upload.server_url) == step.step_id
+                })
+            }) {
+                continue;
             }
+            let response: UploadResponse = serde_json::from_value(
+                step.outcome
+                    .ok_or_else(|| "Missing retained upload acknowledgement".to_string())?,
+            )
+            .map_err(|_| "Invalid retained upload acknowledgement".to_string())?;
+            let digest = arcadestr_core::distribution::Sha256Digest::parse(&response.file_hash)
+                .map_err(|_| "Invalid retained artifact digest".to_string())?;
+            arcadestr_core::adp_client::validate_upload_acknowledgement(
+                &listing_event,
+                &digest,
+                &response,
+            )
+            .map_err(|_| "Retained upload acknowledgement mismatch".to_string())?;
+            let artifact_id = artifact_inputs
+                .iter()
+                .find(|artifact| artifact.digest == response.file_hash)
+                .map(|artifact| artifact.id.as_str().to_owned());
+            uploads.push(PublishServerUploadResult {
+                server_url: step.target,
+                artifact_id,
+                status: "ok".into(),
+                error: None,
+                upload: Some(response),
+            });
         }
     }
     Ok(PublishAdpListingResult {
@@ -5719,10 +5740,51 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
         game_coordinate: coordinate,
         acceptance_event_id,
         fulfillment_pubkey,
-        file_hash,
+        artifacts: artifact_inputs
+            .iter()
+            .map(|artifact| PublishedArtifact {
+                id: artifact.id.as_str().to_owned(),
+                digest: artifact.digest.clone(),
+            })
+            .collect(),
         uploads,
         store_page: store_page_result,
     })
+}
+
+async fn verify_leased_digests(leases: &[LeasedArtifact]) -> Result<(), PublishAdpListingError> {
+    for leased in leases {
+        leased
+            .lease
+            .verify_digest()
+            .await
+            .map_err(|error| PublishAdpListingError::Archive { error })?;
+    }
+    Ok(())
+}
+
+/// Servers that acknowledged every leased artifact of this publication.
+fn fully_uploaded_servers(
+    uploads: &[PublishServerUploadResult],
+    leases: &[LeasedArtifact],
+) -> Vec<String> {
+    let mut servers = Vec::<String>::new();
+    for upload in uploads.iter().filter(|upload| upload.status == "ok") {
+        if servers.contains(&upload.server_url) {
+            continue;
+        }
+        let complete = leases.iter().all(|leased| {
+            uploads.iter().any(|other| {
+                other.status == "ok"
+                    && other.server_url == upload.server_url
+                    && other.artifact_id.as_deref() == Some(leased.id.as_str())
+            })
+        });
+        if complete {
+            servers.push(upload.server_url.clone());
+        }
+    }
+    servers
 }
 
 async fn validate_current_attestation(
@@ -6462,7 +6524,15 @@ mod tests {
     }
 
     fn valid_final_launch(profile_id: &'static str) -> Vec<&'static str> {
-        vec!["launch", profile_id, "bin/game", ".", "[]", "game", "Play"]
+        vec![
+            "launch", profile_id, "bin/game", ".", "[]", "game", "Play", "linux",
+        ]
+    }
+
+    const FINAL_DIGEST: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn final_artifact() -> Vec<&'static str> {
+        vec!["artifact", "linux", FINAL_DIGEST, "zip", "linux-x86_64"]
     }
 
     async fn assert_rejected_before_signing(
@@ -6486,28 +6556,32 @@ mod tests {
         use arcadestr_core::adp_publish_contract::AdpPublishValidationViolation as Violation;
 
         assert_rejected_before_signing(
-            vec![vec!["package", "zip"]],
+            vec![
+                vec!["platform", "linux-x86_64"],
+                final_artifact(),
+                vec!["launch_default", "play", "linux-x86_64"],
+            ],
             Violation::MissingGameLaunchProfile,
         )
         .await;
         assert_rejected_before_signing(
             vec![valid_final_launch("play")],
-            Violation::LaunchPackageCount { actual: 0 },
+            Violation::MissingArtifact,
         )
         .await;
         assert_rejected_before_signing(
             vec![
-                vec!["package", "zip"],
+                final_artifact(),
                 valid_final_launch("play"),
-                vec!["launch_default", "play"],
+                vec!["launch_default", "play", "linux-x86_64"],
             ],
             Violation::MissingLaunchPlatform,
         )
         .await;
         assert_rejected_before_signing(
             vec![
-                vec!["package", "zip"],
                 vec!["platform", "linux-x86_64"],
+                final_artifact(),
                 valid_final_launch("play"),
                 valid_final_launch("play"),
             ],
@@ -6524,12 +6598,12 @@ mod tests {
         let valid = final_listing_unsigned(
             &signer,
             vec![
-                vec!["package", "zip"],
                 vec!["platform", "linux-x86_64"],
+                final_artifact(),
                 valid_final_launch("play"),
                 valid_final_launch("safe"),
                 valid_final_launch("server"),
-                vec!["launch_default", "play"],
+                vec!["launch_default", "play", "linux-x86_64"],
             ],
         );
         validate_and_sign_adp_listing(&signer, valid)
@@ -7137,7 +7211,7 @@ mod tests {
             tags: vec!["roguelike".into()],
             images: vec!["https://example.com/cover.png".into()],
             servers: Vec::new(),
-            file_hash: None,
+            artifacts: Vec::new(),
             version: None,
             fulfillment_authorizations: Vec::new(),
             acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Public,
@@ -7307,7 +7381,12 @@ mod tests {
         let existing = published_listing_tags(&[]);
         let mut input = retry_listing_input(&existing, Vec::new());
         input.servers = vec!["https://dist.example.com".into()];
-        input.file_hash = Some(RETRY_TEST_SHA256.into());
+        input.artifacts = vec![arcadestr_core::adp_publish::AdpArtifactInput {
+            id: ArtifactId::parse("linux").expect("artifact ID"),
+            digest: RETRY_TEST_SHA256.into(),
+            format: PackageFormat::Zip,
+            targets: vec![linux_target()],
+        }];
         input.version = Some("1.2.3".into());
 
         let event = retry_listing_event(&input);
@@ -7325,9 +7404,16 @@ mod tests {
             ]]
         );
         assert_eq!(
-            listing_event_tags(&event, "file_hash"),
-            vec![vec!["file_hash".to_string(), RETRY_TEST_SHA256.to_string()]]
+            listing_event_tags(&event, "artifact"),
+            vec![vec![
+                "artifact".to_string(),
+                "linux".to_string(),
+                RETRY_TEST_SHA256.to_string(),
+                "zip".to_string(),
+                "linux-x86_64".to_string(),
+            ]]
         );
+        assert!(listing_event_tags(&event, "file_hash").is_empty());
         assert_eq!(
             listing_event_tags(&event, "version"),
             vec![vec!["version".to_string(), "1.2.3".to_string()]]
@@ -7470,6 +7556,7 @@ mod tests {
             "[]",
             "game",
             display_name,
+            "linux",
         ])
         .expect("launch tag should parse")
     }
@@ -7593,14 +7680,37 @@ mod tests {
             os: "windows".to_owned(),
             arch: "x86_64".to_owned(),
         };
+        listing.servers = vec!["https://dist.example.com".to_owned()];
+        listing.version = Some("1.0.0".to_owned());
+        listing.artifacts = vec![
+            arcadestr_core::adp_publish::AdpArtifactInput {
+                id: ArtifactId::parse("linux").expect("artifact ID"),
+                digest: RETRY_TEST_SHA256.to_owned(),
+                format: PackageFormat::TarZstd,
+                targets: vec![linux.clone()],
+            },
+            arcadestr_core::adp_publish::AdpArtifactInput {
+                id: ArtifactId::parse("win").expect("artifact ID"),
+                digest: "11".repeat(32),
+                format: PackageFormat::Zip,
+                targets: vec![windows.clone()],
+            },
+        ];
         let profiles = vec![
             launch_profile("linux-play", "bin/linux-game"),
             launch_profile("windows-play", "bin/windows-game.exe"),
         ];
         let tier = arcadestr_core::adp_publish_contract::AdpLaunchTierIntent {
-            package_format: PackageFormat::Zip,
-            platforms: vec![linux.clone(), windows.clone()],
-            launch_profiles: profiles.clone(),
+            launch_profiles: vec![
+                PublisherLaunchProfile {
+                    artifact_id: ArtifactId::parse("linux").expect("artifact ID"),
+                    profile: profiles[0].clone(),
+                },
+                PublisherLaunchProfile {
+                    artifact_id: ArtifactId::parse("win").expect("artifact ID"),
+                    profile: profiles[1].clone(),
+                },
+            ],
             publisher_defaults: vec![
                 arcadestr_core::adp_publish_contract::PublisherLaunchDefault {
                     profile_id: profiles[0].id.clone(),
@@ -7685,14 +7795,21 @@ mod tests {
             "managed-edit",
             vec![
                 Tag::parse(["server", "https://old.example.com"]).expect("server tag should parse"),
-                Tag::parse(["file_hash", RETRY_TEST_SHA256]).expect("file hash tag should parse"),
                 Tag::parse(["version", "old-version"]).expect("version tag should parse"),
                 Tag::parse(["platform", "linux-x86_64"]).expect("platform tag should parse"),
-                Tag::parse(["package", "tar.gz"]).expect("package tag should parse"),
+                Tag::parse([
+                    "artifact",
+                    "linux",
+                    RETRY_TEST_SHA256,
+                    "tar.gz",
+                    "linux-x86_64",
+                ])
+                .expect("artifact tag should parse"),
                 launch_tag("play", "bin/old-game", "play"),
                 launch_tag("safe", "bin/safe", "safe"),
                 launch_tag("server", "bin/server", "server"),
-                Tag::parse(["launch_default", "safe"]).expect("launch_default tag should parse"),
+                Tag::parse(["launch_default", "safe", "linux-x86_64"])
+                    .expect("launch_default tag should parse"),
                 Tag::parse(["x-preserve", "opaque", "bytes"]).expect("unmanaged tag should parse"),
             ],
         );
@@ -7734,7 +7851,12 @@ mod tests {
             tags: Vec::new(),
             images: Vec::new(),
             servers: vec!["https://dist.example.com".to_owned()],
-            file_hash: Some(RETRY_TEST_SHA256.to_owned()),
+            artifacts: vec![arcadestr_core::adp_publish::AdpArtifactInput {
+                id: ArtifactId::parse("linux").expect("artifact ID"),
+                digest: RETRY_TEST_SHA256.to_owned(),
+                format: PackageFormat::Zip,
+                targets: vec![linux_target()],
+            }],
             version: Some("current-version".to_owned()),
             fulfillment_authorizations: Vec::new(),
             acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Public,
@@ -7764,6 +7886,7 @@ mod tests {
                 "[]".to_owned(),
                 "game".to_owned(),
                 "play".to_owned(),
+                "linux".to_owned(),
             ],
             vec![
                 "launch".to_owned(),
@@ -7773,6 +7896,7 @@ mod tests {
                 "[]".to_owned(),
                 "game".to_owned(),
                 "safe".to_owned(),
+                "linux".to_owned(),
             ],
             vec![
                 "launch".to_owned(),
@@ -7782,18 +7906,30 @@ mod tests {
                 "[]".to_owned(),
                 "game".to_owned(),
                 "server".to_owned(),
+                "linux".to_owned(),
             ],
         ];
 
         assert_eq!(signer.calls(), 1);
+        assert!(listing_event_tags(&edited, "package").is_empty());
         assert_eq!(
-            listing_event_tags(&edited, "package"),
-            vec![vec!["package".to_owned(), "zip".to_owned()]]
+            listing_event_tags(&edited, "artifact"),
+            vec![vec![
+                "artifact".to_owned(),
+                "linux".to_owned(),
+                RETRY_TEST_SHA256.to_owned(),
+                "zip".to_owned(),
+                "linux-x86_64".to_owned(),
+            ]]
         );
         assert_eq!(listing_event_tags(&edited, "launch"), expected_launch_tags);
         assert_eq!(
             listing_event_tags(&edited, "launch_default"),
-            vec![vec!["launch_default".to_owned(), "play".to_owned()]]
+            vec![vec![
+                "launch_default".to_owned(),
+                "play".to_owned(),
+                "linux-x86_64".to_owned(),
+            ]]
         );
         assert_eq!(
             listing_event_tags(&edited, "x-preserve"),
@@ -7818,6 +7954,7 @@ mod tests {
                 "[]".to_owned(),
                 "game".to_owned(),
                 "play".to_owned(),
+                "linux".to_owned(),
             ]
         );
 
@@ -7846,7 +7983,9 @@ mod tests {
     fn authoritative_three_profile_event_is_present_without_loss() {
         let keys = Keys::generate();
         let raw_launch_tags = [
-            vec!["launch", "play", "bin/game", ".", "[]", "game", "Play"],
+            vec![
+                "launch", "play", "bin/game", ".", "[]", "game", "Play", "linux",
+            ],
             vec![
                 "launch",
                 "safe",
@@ -7855,6 +7994,7 @@ mod tests {
                 "[]",
                 "game",
                 "Safe mode",
+                "linux",
             ],
             vec![
                 "launch",
@@ -7864,6 +8004,7 @@ mod tests {
                 "[]",
                 "game",
                 "Server",
+                "linux",
             ],
         ];
         let event = authoritative_listing_event(
@@ -7871,12 +8012,14 @@ mod tests {
             Kind::Custom(30402),
             "game",
             vec![
-                Tag::parse(["package", "zip"]).expect("package tag should parse"),
                 Tag::parse(["platform", "linux-x86_64"]).expect("platform tag should parse"),
+                Tag::parse(["artifact", "linux", &"ab".repeat(32), "zip", "linux-x86_64"])
+                    .expect("artifact tag should parse"),
                 launch_tag("play", "bin/game", "Play"),
                 launch_tag("safe", "bin/game-safe", "Safe mode"),
                 launch_tag("server", "bin/server", "Server"),
-                Tag::parse(["launch_default", "play"]).expect("launch_default tag should parse"),
+                Tag::parse(["launch_default", "play", "linux-x86_64"])
+                    .expect("launch_default tag should parse"),
             ],
         );
         let request = authoritative_request(&keys, "game", event.id.to_hex());
@@ -7960,7 +8103,10 @@ mod tests {
             &keys,
             Kind::Custom(30402),
             "malformed",
-            vec![Tag::parse(["package", "unknown"]).expect("package tag should parse")],
+            vec![
+                Tag::parse(["artifact", "linux", "not-a-digest", "zip", "linux-x86_64"])
+                    .expect("artifact tag should parse"),
+            ],
         );
         let request = authoritative_request(&keys, "malformed", event.id.to_hex());
 
@@ -8084,6 +8230,13 @@ mod tests {
         );
     }
 
+    fn linux_target() -> arcadestr_core::distribution::PlatformTarget {
+        arcadestr_core::distribution::PlatformTarget {
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+        }
+    }
+
     fn publish_extension(
         incoming_profiles: Vec<LaunchProfile>,
         acknowledged: &[&str],
@@ -8100,19 +8253,17 @@ mod tests {
             commercial_intent: Default::default(),
             operation_id: None,
             launch_tier: Some(arcadestr_core::adp_publish_contract::AdpLaunchTierIntent {
-                package_format: arcadestr_core::distribution::PackageFormat::Zip,
-                platforms: vec![arcadestr_core::distribution::PlatformTarget {
-                    os: "linux".to_owned(),
-                    arch: "x86_64".to_owned(),
-                }],
-                launch_profiles: incoming_profiles,
+                launch_profiles: incoming_profiles
+                    .into_iter()
+                    .map(|profile| PublisherLaunchProfile {
+                        artifact_id: ArtifactId::parse("linux").expect("artifact ID"),
+                        profile,
+                    })
+                    .collect(),
                 publisher_defaults: vec![
                     arcadestr_core::adp_publish_contract::PublisherLaunchDefault {
                         profile_id: publisher_default_profile_id,
-                        targets: vec![arcadestr_core::distribution::PlatformTarget {
-                            os: "linux".to_owned(),
-                            arch: "x86_64".to_owned(),
-                        }],
+                        targets: vec![linux_target()],
                     },
                 ],
             }),
@@ -8123,61 +8274,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn interrupted_new_listing_recovery_drops_the_retained_claimed_hash() {
-        let mut request = PublishAdpListingRequest {
-            expected_publisher_npub: "npub1publisher".to_owned(),
-            existing_event_id: None,
-            existing_d_tag: None,
-            pending_d_tag: Some("game".to_owned()),
-            title: "Game".to_owned(),
-            description: "Description".to_owned(),
-            price_sats: 0,
-            lud16: None,
-            tags: Vec::new(),
-            images: Vec::new(),
-            fulfillment_mode: FulfillmentMode::Delegate,
-            operator_url: Some("http://127.0.0.1:19101".to_owned()),
-            servers: vec!["http://127.0.0.1:19101".to_owned()],
-            accepted_terms: Vec::new(),
-            file_path: None,
-            selected_build: None,
-            // Retained from the interrupted attempt's archive lease.
-            existing_file_hash: Some("ab".repeat(32)),
-            existing_fulfillment_pubkey: None,
-            version: Some("1.0.0".to_owned()),
-            acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Public,
-            platforms: Vec::new(),
-            campaigns: Vec::new(),
-            nip94_event_id: None,
-        };
-        let extension = PublishAdpListingRequestExtension::default();
-        // Replaying the retained intent is a claimed-hash bootstrap.
-        assert!(matches!(
-            validate_selected_build_requirement(&request, &extension),
-            Err(PublishAdpListingError::Other { .. })
-        ));
-        clear_unpublished_listing_claimed_hash(&mut request);
-        assert_eq!(request.existing_file_hash, None);
-        // Recovery now requires the reselected archive, verified downstream
-        // against the operation's pinned hash.
-        assert!(matches!(
-            validate_selected_build_requirement(&request, &extension),
-            Err(PublishAdpListingError::Archive {
-                error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
-            })
-        ));
-
-        // Edits of a published revision keep their authoritative hash.
-        request.existing_event_id = Some("cd".repeat(32));
-        request.existing_file_hash = Some("ab".repeat(32));
-        clear_unpublished_listing_claimed_hash(&mut request);
-        assert_eq!(request.existing_file_hash, Some("ab".repeat(32)));
+    fn selected_artifact(id: &str, selection: &str) -> ListingArtifactIntent {
+        ListingArtifactIntent {
+            id: ArtifactId::parse(id).expect("artifact ID"),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![linux_target()],
+            source: ArtifactBuildSource::Selected {
+                build: serde_json::from_value(json!({
+                    "selection_id": selection,
+                    "sha256": RETRY_TEST_SHA256,
+                }))
+                .expect("selected build fixture should deserialize"),
+            },
+        }
     }
 
-    #[test]
-    fn selected_build_preflight_enforces_artifact_source_boundaries() {
-        let mut request = PublishAdpListingRequest {
+    fn existing_artifact(id: &str, digest: &str) -> ListingArtifactIntent {
+        ListingArtifactIntent {
+            id: ArtifactId::parse(id).expect("artifact ID"),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![linux_target()],
+            source: ArtifactBuildSource::Existing {
+                digest: digest.to_owned(),
+            },
+        }
+    }
+
+    fn bare_request() -> PublishAdpListingRequest {
+        PublishAdpListingRequest {
             expected_publisher_npub: "npub1publisher".to_owned(),
             existing_event_id: None,
             existing_d_tag: None,
@@ -8193,117 +8317,107 @@ mod tests {
             servers: Vec::new(),
             accepted_terms: Vec::new(),
             file_path: None,
-            selected_build: None,
-            existing_file_hash: None,
+            artifacts: Vec::new(),
             existing_fulfillment_pubkey: None,
             version: None,
             acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Public,
             platforms: Vec::new(),
             campaigns: Vec::new(),
             nip94_event_id: None,
-        };
+        }
+    }
 
-        assert_eq!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
-            Ok(())
-        );
-
-        request.fulfillment_mode = FulfillmentMode::Direct;
-        assert!(matches!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
+    fn selected_build_required(result: Result<(), PublishAdpListingError>) -> bool {
+        matches!(
+            result,
             Err(PublishAdpListingError::Archive {
                 error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
             })
-        ));
+        )
+    }
 
+    #[test]
+    fn artifact_preflight_enforces_build_source_boundaries() {
+        let none = PublishAdpListingRequestExtension::default();
+        let mut request = bare_request();
+        assert_eq!(validate_artifact_requirement(&request, &none), Ok(()));
+
+        // Fulfillment or a launch tier needs at least one build.
+        request.fulfillment_mode = FulfillmentMode::Direct;
+        assert!(selected_build_required(validate_artifact_requirement(
+            &request, &none
+        )));
         request.fulfillment_mode = FulfillmentMode::None;
-        assert!(matches!(
-            validate_selected_build_requirement(&request, &publish_extension(Vec::new(), &[])),
-            Err(PublishAdpListingError::Archive {
-                error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
-            })
-        ));
+        assert!(selected_build_required(validate_artifact_requirement(
+            &request,
+            &publish_extension(Vec::new(), &[])
+        )));
 
-        request.existing_file_hash = Some(RETRY_TEST_SHA256.to_string());
+        // Builds without fulfillment are refused.
+        request.artifacts = vec![selected_artifact(
+            "linux",
+            "123e4567-e89b-42d3-a456-426614174000",
+        )];
         assert!(matches!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
+            validate_artifact_requirement(&request, &none),
             Err(PublishAdpListingError::Other { .. })
         ));
-        request.existing_file_hash = None;
-
-        request.selected_build = Some(
-            serde_json::from_value(json!({
-                "selection_id": "123e4567-e89b-42d3-a456-426614174000",
-                "sha256": RETRY_TEST_SHA256,
-            }))
-            .expect("selected build fixture should deserialize"),
-        );
-        assert!(matches!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
-            Err(PublishAdpListingError::Other { .. })
-        ));
-
         request.fulfillment_mode = FulfillmentMode::Direct;
-        assert_eq!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
-            Ok(())
-        );
+        assert_eq!(validate_artifact_requirement(&request, &none), Ok(()));
+
+        // One selected archive cannot back two builds.
+        let mut twice = request.clone();
+        twice.artifacts.push(selected_artifact(
+            "win",
+            "123e4567-e89b-42d3-a456-426614174000",
+        ));
+        assert!(matches!(
+            validate_artifact_requirement(&twice, &none),
+            Err(PublishAdpListingError::Other { message }) if message.contains("two builds")
+        ));
+
+        // A new listing cannot bootstrap a build from a claimed digest.
+        let mut claimed = request.clone();
+        claimed.artifacts = vec![existing_artifact("linux", RETRY_TEST_SHA256)];
+        assert!(selected_build_required(validate_artifact_requirement(
+            &claimed, &none
+        )));
+        claimed.existing_event_id = Some("cd".repeat(32));
+        assert_eq!(validate_artifact_requirement(&claimed, &none), Ok(()));
+
         request.file_path = Some("/caller/controlled.zip".to_string());
         assert!(matches!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
-            Err(PublishAdpListingError::Other { message })
-                if message.contains("ambiguous")
-        ));
-
-        request.selected_build = None;
-        assert!(matches!(
-            validate_selected_build_requirement(
-                &request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
-            Err(PublishAdpListingError::Other { message })
-                if message.contains("file_path")
+            validate_artifact_requirement(&request, &none),
+            Err(PublishAdpListingError::Other { message }) if message.contains("file_path")
         ));
     }
 
     #[test]
-    fn launch_tier_requires_a_resolved_file_hash_before_side_effects() {
-        let extension = publish_extension(Vec::new(), &[]);
+    fn interrupted_new_listing_recovery_requires_reselected_builds() {
+        // The durable intent records a selected build only by digest. Replaying
+        // it for a listing that was never published is a claimed-digest bootstrap.
+        let mut request = bare_request();
+        request.fulfillment_mode = FulfillmentMode::Delegate;
+        request.servers = vec!["http://127.0.0.1:19101".to_owned()];
+        request.artifacts = vec![selected_artifact(
+            "linux",
+            "123e4567-e89b-42d3-a456-426614174000",
+        )];
+        let durable = crate::publisher_commands::durable_request(&request).expect("durable intent");
+        assert_eq!(
+            durable["artifacts"][0]["source"],
+            json!({"kind": "existing", "digest": RETRY_TEST_SHA256})
+        );
+        let replayed: PublishAdpListingRequest =
+            serde_json::from_value(durable).expect("durable intent decodes");
+        assert!(selected_build_required(validate_artifact_requirement(
+            &replayed,
+            &PublishAdpListingRequestExtension::default()
+        )));
+    }
 
-        assert_eq!(
-            require_launch_tier_file_hash(&extension, None),
-            Err(PublishAdpListingError::CoreValidation {
-                violation: AdpPublishValidationViolation::InvalidFileHash,
-                message: "a launch tier requires a resolved file_hash".to_string(),
-            })
-        );
-        assert_eq!(
-            require_launch_tier_file_hash(&extension, Some(RETRY_TEST_SHA256)),
-            Ok(())
-        );
-        assert_eq!(
-            require_launch_tier_file_hash(&PublishAdpListingRequestExtension::default(), None,),
-            Ok(())
-        );
-
+    #[test]
+    fn launch_tier_and_builds_are_validated_before_side_effects() {
         let source = include_str!("adp_commands.rs");
         let pipeline = source
             .split("async fn publish_adp_listing_pipeline_inner")
@@ -8311,8 +8425,8 @@ mod tests {
             .and_then(|source| source.split("async fn validate_current_attestation").next())
             .expect("publication pipeline boundaries");
         let guard = pipeline
-            .find("require_launch_tier_file_hash(")
-            .expect("resolved file-hash invariant guard");
+            .find("resolved_artifact_inputs(")
+            .expect("resolved artifact invariant guard");
         for side_effect in [
             "resolve_active_signer(",
             ".get_public_key()",
@@ -8325,132 +8439,127 @@ mod tests {
                 .unwrap_or_else(|| panic!("pipeline should contain {side_effect}"));
             assert!(
                 guard < side_effect,
-                "file-hash guard must precede {side_effect}"
+                "artifact guard must precede {side_effect}"
             );
         }
     }
 
-    fn artifact_reuse_request(hash: Option<&str>, servers: &[&str]) -> PublishAdpListingRequest {
+    fn artifact_reuse_request(
+        artifacts: Vec<ListingArtifactIntent>,
+        servers: &[&str],
+    ) -> PublishAdpListingRequest {
         PublishAdpListingRequest {
-            expected_publisher_npub: "npub1publisher".to_owned(),
             existing_event_id: Some("event-id".to_owned()),
             existing_d_tag: Some("game".to_owned()),
-            pending_d_tag: None,
-            title: "Game".to_owned(),
-            description: "Description".to_owned(),
-            price_sats: 0,
-            lud16: None,
-            tags: Vec::new(),
-            images: Vec::new(),
             fulfillment_mode: FulfillmentMode::Direct,
-            operator_url: None,
             servers: servers.iter().map(|server| (*server).to_owned()).collect(),
-            accepted_terms: Vec::new(),
-            file_path: None,
-            selected_build: None,
-            existing_file_hash: hash.map(str::to_owned),
-            existing_fulfillment_pubkey: None,
+            artifacts,
             version: Some("1.0.0".to_owned()),
-            acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Public,
-            platforms: Vec::new(),
-            campaigns: Vec::new(),
-            nip94_event_id: None,
+            ..bare_request()
         }
     }
 
     #[test]
-    fn authoritative_artifact_reuse_requires_one_exact_hash_and_no_added_server() {
+    fn authoritative_artifact_reuse_requires_exact_signed_builds_and_no_added_server() {
         let keys = Keys::generate();
-        let reuse_request =
-            artifact_reuse_request(Some(RETRY_TEST_SHA256), &["https://one.example"]);
-        assert_eq!(
-            validate_selected_build_requirement(
-                &reuse_request,
-                &PublishAdpListingRequestExtension::default(),
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            validate_selected_build_requirement(
-                &reuse_request,
-                &publish_extension(Vec::new(), &[]),
-            ),
-            Ok(())
-        );
-
+        let other = "11".repeat(32);
         let authoritative = authoritative_listing_event(
             &keys,
             Kind::Custom(30402),
             "game",
             vec![
-                Tag::parse(["file_hash", RETRY_TEST_SHA256]).expect("file hash tag should parse"),
+                Tag::parse(["platform", "linux-x86_64"]).expect("platform"),
+                Tag::parse(["platform", "windows-x86_64"]).expect("platform"),
+                Tag::parse([
+                    "artifact",
+                    "linux",
+                    RETRY_TEST_SHA256,
+                    "zip",
+                    "linux-x86_64",
+                ])
+                .expect("artifact"),
+                Tag::parse(["artifact", "win", &other, "zip", "windows-x86_64"]).expect("artifact"),
                 Tag::parse(["server", "https://one.example"]).expect("server tag should parse"),
             ],
         );
+        let reuse = |artifacts, servers: &[&str]| {
+            verify_reused_artifacts(&artifact_reuse_request(artifacts, servers), &authoritative)
+        };
         assert_eq!(
-            authoritative_reused_file_hash(
-                &artifact_reuse_request(Some(RETRY_TEST_SHA256), &["https://one.example"]),
-                &authoritative,
+            reuse(
+                vec![existing_artifact("linux", RETRY_TEST_SHA256)],
+                &["https://one.example"]
             ),
-            Ok(Some(RETRY_TEST_SHA256.to_owned()))
-        );
-        let resolved = authoritative_reused_file_hash(
-            &artifact_reuse_request(Some(RETRY_TEST_SHA256), &["https://one.example"]),
-            &authoritative,
-        )
-        .expect("legitimate metadata-only edit should preserve artifact reuse");
-        assert_eq!(
-            require_launch_tier_file_hash(&publish_extension(Vec::new(), &[]), resolved.as_deref()),
             Ok(())
         );
+        // Replacing one build while reusing the other needs no reselection of the reused one.
         assert_eq!(
-            authoritative_reused_file_hash(
-                &artifact_reuse_request(Some(RETRY_TEST_SHA256), &[]),
-                &authoritative,
+            reuse(
+                vec![
+                    existing_artifact("linux", RETRY_TEST_SHA256),
+                    selected_artifact("win", "123e4567-e89b-42d3-a456-426614174000"),
+                ],
+                &["https://one.example"],
             ),
-            Ok(Some(RETRY_TEST_SHA256.to_owned()))
+            Ok(())
         );
-
-        let changed_hash = "11".repeat(32);
-        assert!(matches!(
-            authoritative_reused_file_hash(
-                &artifact_reuse_request(Some(&changed_hash), &["https://one.example"]),
-                &authoritative,
+        // Without any reused build the server set is free.
+        assert_eq!(
+            reuse(
+                vec![selected_artifact(
+                    "linux",
+                    "123e4567-e89b-42d3-a456-426614174000"
+                )],
+                &["https://two.example"],
             ),
+            Ok(())
+        );
+        // A reused build must match the signed digest under the same ID.
+        for artifacts in [
+            vec![existing_artifact("linux", &other)],
+            vec![existing_artifact("win", RETRY_TEST_SHA256)],
+            vec![existing_artifact("mac", RETRY_TEST_SHA256)],
+        ] {
+            assert!(matches!(
+                reuse(artifacts, &["https://one.example"]),
+                Err(PublishAdpListingError::Other { .. })
+            ));
+        }
+        let mut wrong_format = existing_artifact("linux", RETRY_TEST_SHA256);
+        wrong_format.format = arcadestr_core::distribution::PackageFormat::TarGz;
+        assert!(matches!(
+            reuse(vec![wrong_format], &["https://one.example"]),
             Err(PublishAdpListingError::Other { .. })
         ));
-        assert!(matches!(
-            authoritative_reused_file_hash(
-                &artifact_reuse_request(None, &["https://one.example"]),
-                &authoritative,
-            ),
-            Err(PublishAdpListingError::Other { .. })
-        ));
-        assert!(matches!(
-            authoritative_reused_file_hash(
-                &artifact_reuse_request(Some(RETRY_TEST_SHA256), &["https://two.example"]),
-                &authoritative,
-            ),
-            Err(PublishAdpListingError::Archive {
-                error: arcadestr_core::archive_inspection_contract::ArchiveSelectionError::SelectedBuildRequired,
-            })
-        ));
+        // Reuse uploads nothing, so it cannot reach a new server.
+        assert!(selected_build_required(reuse(
+            vec![existing_artifact("linux", RETRY_TEST_SHA256)],
+            &["https://two.example"],
+        )));
 
         for tags in [
             Vec::new(),
-            vec![Tag::parse(["file_hash"]).expect("short tag should parse")],
+            vec![Tag::parse(["file_hash", RETRY_TEST_SHA256]).expect("legacy tag should parse")],
             vec![
-                Tag::parse(["file_hash", RETRY_TEST_SHA256]).expect("file hash tag should parse"),
-                Tag::parse(["file_hash", RETRY_TEST_SHA256])
-                    .expect("duplicate file hash tag should parse"),
+                Tag::parse([
+                    "artifact",
+                    "linux",
+                    RETRY_TEST_SHA256,
+                    "zip",
+                    "linux-x86_64",
+                ])
+                .expect("artifact"),
+                Tag::parse(["artifact", "linux", &other, "zip", "linux-aarch64"])
+                    .expect("duplicate artifact ID"),
             ],
-            vec![Tag::parse(["file_hash", "not-a-digest"])
-                .expect("malformed digest tag should still parse")],
         ] {
             let malformed = authoritative_listing_event(&keys, Kind::Custom(30402), "game", tags);
             assert!(matches!(
-                authoritative_reused_file_hash(
-                    &artifact_reuse_request(Some(RETRY_TEST_SHA256), &["https://one.example"],),
+                verify_reused_artifacts(
+                    &artifact_reuse_request(
+                        vec![existing_artifact("linux", RETRY_TEST_SHA256)],
+                        &["https://one.example"],
+                    ),
                     &malformed,
                 ),
                 Err(PublishAdpListingError::Other { .. })
@@ -8463,8 +8572,9 @@ mod tests {
         launch_tags: Vec<Tag>,
     ) -> AuthoritativeAdpEditMetadata {
         let mut tags = vec![
-            Tag::parse(["package", "zip"]).expect("package tag should parse"),
             Tag::parse(["platform", "linux-x86_64"]).expect("platform tag should parse"),
+            Tag::parse(["artifact", "linux", &"ab".repeat(32), "zip", "linux-x86_64"])
+                .expect("artifact tag should parse"),
         ];
         tags.extend(launch_tags);
         let event = authoritative_listing_event(keys, Kind::Custom(30402), "game", tags);
@@ -8592,8 +8702,13 @@ mod tests {
             ],
         );
 
-        let removed =
-            removed_authoritative_profile_ids(&metadata, &[launch_profile("kept", "bin/new-kept")]);
+        let removed = removed_authoritative_profile_ids(
+            &metadata,
+            &[PublisherLaunchProfile {
+                artifact_id: ArtifactId::parse("linux").expect("artifact ID"),
+                profile: launch_profile("kept", "bin/new-kept"),
+            }],
+        );
 
         assert_eq!(
             removed,
@@ -9048,7 +9163,11 @@ mod tests {
         result: &PublishAdpListingResult,
         lud16: &str,
     ) {
-        let file_hash = result.file_hash.as_ref().expect("file hash should be set");
+        let file_hash = &result
+            .artifacts
+            .first()
+            .expect("an artifact should be published")
+            .digest;
         let fulfillment_pubkey = result
             .fulfillment_pubkey
             .as_ref()
@@ -9059,8 +9178,14 @@ mod tests {
             "missing server tag"
         );
         assert_eq!(
-            tag_values(event, "file_hash")[0],
-            vec!["file_hash", file_hash.as_str()]
+            tag_values(event, "artifact")[0],
+            vec![
+                "artifact",
+                "linux",
+                file_hash.as_str(),
+                "zip",
+                "linux-x86_64"
+            ]
         );
         assert_eq!(
             tag_values(event, "version")[0],
@@ -9945,15 +10070,21 @@ mod tests {
             servers: vec![server_url.clone()],
             accepted_terms: Vec::new(),
             file_path: None,
-            selected_build: Some(BuildSelectionRef {
-                selection_id: hashed.selection_id,
-                sha256: hashed.sha256,
-            }),
-            existing_file_hash: None,
+            artifacts: vec![ListingArtifactIntent {
+                id: ArtifactId::parse("linux").expect("artifact ID"),
+                format: PackageFormat::Zip,
+                targets: vec![linux_target()],
+                source: ArtifactBuildSource::Selected {
+                    build: BuildSelectionRef {
+                        selection_id: hashed.selection_id,
+                        sha256: hashed.sha256,
+                    },
+                },
+            }],
             existing_fulfillment_pubkey: None,
             version: Some("0.0.1-live".to_string()),
             acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Gated,
-            platforms: vec!["linux-x86_64".to_string()],
+            platforms: Vec::new(),
             campaigns: Vec::new(),
             nip94_event_id: None,
         };
@@ -9968,7 +10099,11 @@ mod tests {
         .await
         .expect("live ADP publish command should complete");
 
-        let file_hash = result.file_hash.as_ref().expect("file hash should be set");
+        let file_hash = &result
+            .artifacts
+            .first()
+            .expect("an artifact should be published")
+            .digest;
         let acceptance_event_id = result
             .acceptance_event_id
             .as_ref()

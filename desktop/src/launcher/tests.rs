@@ -161,10 +161,16 @@ impl Fixture {
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
         let tags = vec![
             Tag::parse(["d", "native-fixture"]).expect("d"),
-            Tag::parse(["file_hash", digest.as_str()]).expect("digest"),
             Tag::parse(["server", "http://localhost:9099"]).expect("server"),
-            Tag::parse(["package", "zip"]).expect("package"),
             Tag::parse(["platform", platform.as_str()]).expect("platform"),
+            Tag::parse([
+                "artifact",
+                "native",
+                digest.as_str(),
+                "zip",
+                platform.as_str(),
+            ])
+            .expect("artifact"),
             Tag::parse(vec![
                 "launch".to_string(),
                 "game".into(),
@@ -173,6 +179,7 @@ impl Fixture {
                 serde_json::to_string(&profile.arguments).expect("arguments"),
                 "game".into(),
                 profile.display_name.clone(),
+                "native".into(),
             ])
             .expect("launch"),
         ];
@@ -186,6 +193,8 @@ impl Fixture {
             id: id.clone(),
             game_coordinate: format!("30402:{}:native-fixture", keys.public_key().to_hex()),
             installation_root: root.clone(),
+            artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                .expect("artifact ID"),
             package_digest: digest,
             package_format: PackageFormat::Zip,
             resolved_target: PlatformTarget {

@@ -13,8 +13,8 @@ pub use updates::InstallationUpdate;
 use uuid::{Uuid, Version};
 
 use crate::distribution::{
-    resolve_install_plan, LaunchProfile, PackageFormat, PlatformTarget, ProfileId, RelativePath,
-    Sha256Digest,
+    resolve_install_plan, ArtifactId, LaunchProfile, PackageFormat, PlatformTarget, ProfileId,
+    RelativePath, Sha256Digest,
 };
 use thiserror::Error;
 
@@ -185,6 +185,8 @@ pub struct InstallationRecord {
     pub id: InstallationId,
     pub game_coordinate: String,
     pub installation_root: PathBuf,
+    /// The listing artifact selected for `resolved_target`.
+    pub artifact_id: ArtifactId,
     pub package_digest: Sha256Digest,
     pub package_format: PackageFormat,
     pub resolved_target: PlatformTarget,
@@ -227,6 +229,8 @@ pub struct RetainedPackage {
     pub game_coordinate: String,
     pub package_id: RetainedPackageId,
     pub package_path: PathBuf,
+    /// The listing artifact these package bytes belong to.
+    pub artifact_id: ArtifactId,
     pub package_digest: Sha256Digest,
     pub package_format: PackageFormat,
     pub reinstall: RetainedPackageReinstallSnapshot,
@@ -690,6 +694,7 @@ impl InstallationsRepository {
                 .collect::<Vec<_>>();
             if retained.as_ref().is_none_or(|package| {
                 package.package_digest != installation.package_digest
+                    || package.artifact_id != installation.artifact_id
                     || package.package_format != installation.package_format
                     || package.reinstall.raw_event_json != installation.raw_event_json
                     || package.reinstall.resolved_target != installation.resolved_target
@@ -707,8 +712,9 @@ impl InstallationsRepository {
             r#"INSERT INTO installations (
                 id, game_coordinate, installation_root, package_digest, package_format,
                 resolved_os, resolved_arch, raw_event_json, publisher_default_profile_id, state,
-                recovery_discriminator, retained_package_coordinate, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                recovery_discriminator, retained_package_coordinate, created_at, updated_at,
+                artifact_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(installation.id.as_str())
         .bind(&installation.game_coordinate)
@@ -736,6 +742,7 @@ impl InstallationsRepository {
         .bind(&installation.retained_package_coordinate)
         .bind(installation.created_at)
         .bind(installation.updated_at)
+        .bind(installation.artifact_id.as_str())
         .execute(&mut *transaction)
         .await?;
 
@@ -1254,12 +1261,13 @@ impl InstallationsRepository {
             r#"INSERT INTO retained_packages (
                 game_coordinate, package_id, package_path, package_digest, package_format,
                 raw_event_json, resolved_os, resolved_arch, profiles_json,
-                publisher_default_profile_id, size_bytes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                publisher_default_profile_id, size_bytes, created_at, updated_at, artifact_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(game_coordinate) DO UPDATE SET
                 package_id = excluded.package_id,
                 package_path = excluded.package_path,
                 package_digest = excluded.package_digest,
+                artifact_id = excluded.artifact_id,
                 package_format = excluded.package_format,
                 raw_event_json = excluded.raw_event_json,
                 resolved_os = excluded.resolved_os,
@@ -1288,6 +1296,7 @@ impl InstallationsRepository {
         .bind(size)
         .bind(package.created_at)
         .bind(package.updated_at)
+        .bind(package.artifact_id.as_str())
         .execute(&mut *transaction)
         .await?;
         transaction.commit().await?;
@@ -1369,8 +1378,8 @@ impl InstallationsRepository {
             r#"INSERT INTO retained_packages (
                 game_coordinate, package_id, package_path, package_digest, package_format,
                 raw_event_json, resolved_os, resolved_arch, profiles_json,
-                publisher_default_profile_id, size_bytes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                publisher_default_profile_id, size_bytes, created_at, updated_at, artifact_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )
         .bind(&package.game_coordinate)
         .bind(package.package_id.as_str())
@@ -1391,6 +1400,7 @@ impl InstallationsRepository {
         .bind(size)
         .bind(package.created_at)
         .bind(package.updated_at)
+        .bind(package.artifact_id.as_str())
         .execute(&mut *transaction)
         .await?;
         let result = sqlx::query(
@@ -1631,14 +1641,20 @@ impl InstallationsRepository {
     }
 }
 
-const INSTALLATION_SELECT: &str = r#"SELECT id, game_coordinate, installation_root,
-    package_digest, package_format, resolved_os, resolved_arch, raw_event_json, state,
+pub(crate) const INSTALLATION_SELECT: &str = r#"SELECT id, game_coordinate, installation_root,
+    artifact_id, package_digest, package_format, resolved_os, resolved_arch, raw_event_json, state,
     recovery_discriminator, retained_package_coordinate, publisher_default_profile_id,
     created_at, updated_at FROM installations"#;
-const RETAINED_PACKAGE_SELECT: &str = r#"SELECT game_coordinate, package_id, package_path,
-    package_digest, package_format, raw_event_json, resolved_os, resolved_arch, profiles_json,
-    publisher_default_profile_id, size_bytes, created_at, updated_at
+pub(crate) const RETAINED_PACKAGE_SELECT: &str = r#"SELECT game_coordinate, package_id, package_path,
+    artifact_id, package_digest, package_format, raw_event_json, resolved_os, resolved_arch,
+    profiles_json, publisher_default_profile_id, size_bytes, created_at, updated_at
     FROM retained_packages"#;
+
+fn parse_stored_artifact_id(value: &str) -> Result<ArtifactId, AdpStorageError> {
+    ArtifactId::parse(value).map_err(|error| {
+        AdpStorageError::InvalidData(format!("invalid stored artifact id: {error}"))
+    })
+}
 
 fn installation_from_row(
     row: sqlx::sqlite::SqliteRow,
@@ -1647,6 +1663,7 @@ fn installation_from_row(
     let game_coordinate: String = row.try_get("game_coordinate")?;
     let installation_root = PathBuf::from(row.try_get::<String, _>("installation_root")?);
     validate_absolute_path(&installation_root, "installation root")?;
+    let artifact_id = parse_stored_artifact_id(&row.try_get::<String, _>("artifact_id")?)?;
     let package_digest = Sha256Digest::parse(&row.try_get::<String, _>("package_digest")?)
         .map_err(|error| AdpStorageError::InvalidData(error.to_string()))?;
     let package_format = parse_package_format(&row.try_get::<String, _>("package_format")?)?;
@@ -1679,6 +1696,7 @@ fn installation_from_row(
         id,
         game_coordinate,
         installation_root,
+        artifact_id,
         package_digest,
         package_format,
         resolved_target,
@@ -1769,6 +1787,7 @@ fn retained_package_from_row(
         game_coordinate: row.try_get("game_coordinate")?,
         package_id,
         package_path,
+        artifact_id: parse_stored_artifact_id(&row.try_get::<String, _>("artifact_id")?)?,
         package_digest: Sha256Digest::parse(&row.try_get::<String, _>("package_digest")?)
             .map_err(|error| AdpStorageError::InvalidData(error.to_string()))?,
         package_format: parse_package_format(&row.try_get::<String, _>("package_format")?)?,
@@ -1848,6 +1867,7 @@ fn validate_resolved_snapshot(
         .map(|profile| &profile.profile)
         .collect::<Vec<_>>();
     if coordinate != installation.game_coordinate
+        || resolved.plan.artifact.id != installation.artifact_id
         || resolved.plan.artifact.digest != installation.package_digest
         || resolved.plan.artifact.package_format != installation.package_format
         || resolved.plan.launch_profiles.iter().collect::<Vec<_>>() != resolved_profiles
@@ -1877,6 +1897,7 @@ fn validate_retained_package(package: &RetainedPackage) -> Result<(), AdpStorage
         resolved.plan.game_coordinate.d_tag
     );
     if coordinate != package.game_coordinate
+        || resolved.plan.artifact.id != package.artifact_id
         || resolved.plan.artifact.digest != package.package_digest
         || resolved.plan.artifact.package_format != package.package_format
         || resolved.plan.launch_profiles != package.reinstall.launch_profiles
@@ -2204,11 +2225,18 @@ mod tests {
         let event = EventBuilder::new(Kind::Custom(30402), "listing")
             .tags([
                 Tag::parse(["d", d_tag]).expect("d tag"),
-                Tag::parse(["file_hash", &"ab".repeat(32)]).expect("file hash tag"),
                 Tag::parse(["server", "https://dist.example.com"]).expect("server tag"),
-                Tag::parse(["package", "tar.zst"]).expect("package tag"),
                 Tag::parse(["platform", "linux-x86_64"]).expect("platform tag"),
                 Tag::parse(["platform", "linux-aarch64"]).expect("alternate platform tag"),
+                Tag::parse([
+                    "artifact",
+                    "linux",
+                    &"ab".repeat(32),
+                    "tar.zst",
+                    "linux-x86_64",
+                    "linux-aarch64",
+                ])
+                .expect("artifact tag"),
                 Tag::parse([
                     "launch",
                     "play",
@@ -2217,6 +2245,7 @@ mod tests {
                     "[\"--fullscreen\"]",
                     "game",
                     "Play",
+                    "linux",
                 ])
                 .expect("game launch tag"),
                 Tag::parse([
@@ -2227,9 +2256,11 @@ mod tests {
                     "[]",
                     "editor",
                     "Editor",
+                    "linux",
                 ])
                 .expect("editor launch tag"),
-                Tag::parse(["launch_default", "play"]).expect("launch default tag"),
+                Tag::parse(["launch_default", "play", "linux-x86_64", "linux-aarch64"])
+                    .expect("launch default tag"),
             ])
             .sign_with_keys(&keys)
             .expect("signed listing");
@@ -2237,6 +2268,7 @@ mod tests {
             id: InstallationId::generate(),
             game_coordinate: format!("30402:{}:{d_tag}", keys.public_key().to_hex()),
             installation_root: PathBuf::from(format!("/games/{d_tag}")),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: digest(),
             package_format: PackageFormat::TarZstd,
             resolved_target: PlatformTarget {
@@ -3121,6 +3153,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/game.zip"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: digest(),
             package_format: PackageFormat::TarZstd,
             reinstall: reinstall_snapshot(&installation),
@@ -3183,6 +3216,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/attached.tar.zst"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: installation.package_digest.clone(),
             package_format: installation.package_format.clone(),
             reinstall: reinstall_snapshot(&installation),
@@ -3221,6 +3255,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/existing.tar.zst"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: installation.package_digest.clone(),
             package_format: installation.package_format.clone(),
             reinstall: reinstall_snapshot(&installation),
@@ -3277,6 +3312,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/legacy.tar.zst"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: installation.package_digest.clone(),
             package_format: installation.package_format.clone(),
             reinstall: reinstall_snapshot(&installation),
@@ -3318,6 +3354,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/attached-snapshot-mismatch.tar.zst"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: installation.package_digest.clone(),
             package_format: installation.package_format.clone(),
             reinstall: reinstall_snapshot(&installation),
@@ -3370,6 +3407,7 @@ mod tests {
                 package_path: PathBuf::from(format!(
                     "/immutable/packages/retained-hostile-{suffix}.tar.zst"
                 )),
+                artifact_id: installation.artifact_id.clone(),
                 package_digest: installation.package_digest.clone(),
                 package_format: installation.package_format.clone(),
                 reinstall: reinstall_snapshot(&installation),
@@ -3405,6 +3443,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/retained-pinned-read.tar.zst"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: installation.package_digest.clone(),
             package_format: installation.package_format.clone(),
             reinstall: reinstall_snapshot(&installation),
@@ -3437,6 +3476,7 @@ mod tests {
             game_coordinate: installation.game_coordinate.clone(),
             package_id: RetainedPackageId::generate(),
             package_path: PathBuf::from("/immutable/packages/restart.tar.zst"),
+            artifact_id: ArtifactId::parse("linux").expect("artifact id"),
             package_digest: installation.package_digest.clone(),
             package_format: installation.package_format.clone(),
             reinstall: reinstall_snapshot(&installation),

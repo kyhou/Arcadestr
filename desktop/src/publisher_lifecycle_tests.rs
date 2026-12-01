@@ -234,7 +234,10 @@ mod isolated_lifecycle {
             let digest = digest(bytes);
             let parsed =
                 arcadestr_core::marketplace::parse_listing(listing.clone()).expect("listing");
-            assert_eq!(parsed.file_hash.as_deref(), Some(digest.as_str()));
+            assert!(parsed
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.digest == digest));
             *operator.archive.lock().expect("registered bytes") = bytes.to_vec();
             operator
                 .pinned_events
@@ -249,7 +252,7 @@ mod isolated_lifecycle {
                 )
                     .into_response();
             }
-            return axum::Json(json!({"game_coordinate":format!("30402:{}:{}",listing.pubkey,parsed.id),"file_hash":digest,"download_url":format!("{}/artifact",operator.url)})).into_response();
+            return axum::Json(json!({"game_coordinate":format!("30402:{}:{}",listing.pubkey,parsed.id),"file_hash":digest,"download_url":format!("{}/game/30402:{}:{}/{}",operator.url,listing.pubkey,parsed.id,digest)})).into_response();
         }
         if path == "/entitlement/claim" {
             let body = axum::body::to_bytes(request.into_body(), 65536)
@@ -549,12 +552,21 @@ mod isolated_lifecycle {
             servers: vec![one.url.clone(), two.url.clone()],
             accepted_terms: Vec::new(),
             file_path: None,
-            selected_build: Some(build.clone()),
-            existing_file_hash: None,
+            artifacts: vec![arcadestr_core::adp_publish_contract::ListingArtifactIntent {
+                id: arcadestr_core::distribution::ArtifactId::parse("linux").expect("artifact ID"),
+                format: arcadestr_core::distribution::PackageFormat::Zip,
+                targets: vec![arcadestr_core::distribution::PlatformTarget {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                }],
+                source: arcadestr_core::adp_publish_contract::ArtifactBuildSource::Selected {
+                    build: build.clone(),
+                },
+            }],
             existing_fulfillment_pubkey: None,
             version: Some("1.0".into()),
             acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Gated,
-            platforms: vec!["linux-x86_64".into()],
+            platforms: Vec::new(),
             campaigns: vec![],
             nip94_event_id: None,
         };
@@ -660,13 +672,23 @@ mod isolated_lifecycle {
             .any(|op| op.operation_id == operation_id && op.state == "incomplete"));
         assert_eq!(one.upload_calls.load(Ordering::SeqCst), 1);
         assert_eq!(two.upload_calls.load(Ordering::SeqCst), 1);
-        let resume = |selected_build, confirm_uncertain_retry| {
+        let resume = |selected_build: Option<
+            arcadestr_core::archive_inspection_contract::BuildSelectionRef,
+        >,
+                      confirm_uncertain_retry| {
             crate::publisher_commands::ResumePublisherOperationRequest {
                 expected_publisher_npub: publisher.clone(),
                 operation_id: operation_id.clone(),
                 confirm_resume: true,
                 confirm_uncertain_retry,
-                selected_build,
+                selected_builds: selected_build
+                    .into_iter()
+                    .map(|build| crate::publisher_commands::ResumeArtifactBuild {
+                        artifact_id: arcadestr_core::distribution::ArtifactId::parse("linux")
+                            .expect("artifact ID"),
+                        build,
+                    })
+                    .collect(),
             }
         };
         assert!(
@@ -783,7 +805,7 @@ mod isolated_lifecycle {
                     operation_id: pending.operation_id,
                     confirm_resume: true,
                     confirm_uncertain_retry: false,
-                    selected_build: None,
+                    selected_builds: Vec::new(),
                 },
                 app.handle().clone(),
                 app.state(),
@@ -875,8 +897,11 @@ mod isolated_lifecycle {
         let mut edit = request;
         edit.existing_event_id = Some(before.id.to_hex());
         edit.existing_d_tag = Some(d.clone());
-        edit.selected_build = None;
-        edit.existing_file_hash = Some(digest(&bytes));
+        for artifact in &mut edit.artifacts {
+            artifact.source = arcadestr_core::adp_publish_contract::ArtifactBuildSource::Existing {
+                digest: digest(&bytes),
+            };
+        }
         edit.title = "Metadata updated from an older cache".into();
         edit.campaigns.clear();
         publish_adp_listing_with_contract(
@@ -953,6 +978,8 @@ mod isolated_lifecycle {
         AdpClient::new(one.url.clone(), app.state::<AppState>().http_client.clone())
             .download(
                 &coordinate,
+                &arcadestr_core::distribution::Sha256Digest::parse(&digest(&bytes))
+                    .expect("artifact digest"),
                 arcadestr_core::adp_client::DownloadAuth::Nip98 {
                     signer: &buyer_signer,
                 },

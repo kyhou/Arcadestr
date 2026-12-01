@@ -134,8 +134,9 @@ fn safe_error(error: AdpClientError) -> AdpClientError {
 }
 
 /// Each attempt starts at byte zero on the same private capability-owned file.
-/// Verification pins the same digest/format for every server. No redirects,
-/// permission downgrades or alternative-artifact selection are introduced.
+/// Every server is asked for the same artifact, selected by `digest`, and
+/// verification pins that digest/format. No redirects, permission downgrades
+/// or alternative-artifact selection are introduced.
 pub async fn download_verified(
     http: Arc<dyn HttpClient>,
     coordinate: &str,
@@ -184,6 +185,7 @@ pub async fn download_verified(
         let result = AdpClient::new(candidate.server_url, http.clone())
             .download_retained_to_open_file_with_preflight(
                 coordinate,
+                &digest,
                 auth,
                 file.try_clone().map_err(|_| {
                     AdpClientError::DownloadProtocol("Private download handle unavailable".into())

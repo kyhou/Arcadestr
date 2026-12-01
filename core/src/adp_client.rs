@@ -163,7 +163,23 @@ pub struct UploadResponse {
     pub download_url: String,
 }
 
+/// Server-relative path of one artifact: `/game/<url-encoded coordinate>/<digest>`.
+pub fn artifact_download_path(
+    game_coordinate: &str,
+    digest: &crate::distribution::Sha256Digest,
+) -> String {
+    format!(
+        "/game/{}/{}",
+        urlencoding::encode(game_coordinate),
+        digest.as_str()
+    )
+}
+
 /// Validate an acknowledgement, never a new source of distribution authority.
+///
+/// The acknowledged digest must be declared by a valid artifact of the signed
+/// listing, and the returned download URL must be that artifact's URL on a
+/// server the listing authorizes.
 pub fn validate_upload_acknowledgement(
     listing: &Event,
     digest: &crate::distribution::Sha256Digest,
@@ -179,27 +195,20 @@ pub fn validate_upload_acknowledgement(
         .iter()
         .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("d"))
         .collect::<Vec<_>>();
-    let hashes = listing
-        .tags
-        .iter()
-        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("file_hash"))
-        .collect::<Vec<_>>();
     let [identifier] = identifiers.as_slice() else {
-        return Err(invalid());
-    };
-    let [hash] = hashes.as_slice() else {
         return Err(invalid());
     };
     let [_, d] = identifier.as_slice() else {
         return Err(invalid());
     };
-    let [_, signed_hash] = hash.as_slice() else {
-        return Err(invalid());
-    };
+    let artifacts =
+        crate::distribution::ListingArtifacts::parse(listing.tags.iter().map(nostr::Tag::as_slice))
+            .map_err(|_| invalid())?;
+    let coordinate = format!("30402:{}:{d}", listing.pubkey.to_hex());
     if d.is_empty()
-        || signed_hash != digest.as_str()
+        || artifacts.by_digest(digest.as_str()).is_none()
         || response.file_hash != digest.as_str()
-        || response.game_coordinate != format!("30402:{}:{d}", listing.pubkey.to_hex())
+        || response.game_coordinate != coordinate
     {
         return Err(invalid());
     }
@@ -218,6 +227,11 @@ pub fn validate_upload_acknowledgement(
         })
         .any(|server| server.origin() == url.origin());
     if !signed_origin {
+        return Err(invalid());
+    }
+    let artifact_path = format!("/game/{coordinate}/{}", digest.as_str());
+    let encoded_artifact_path = artifact_download_path(&coordinate, digest);
+    if !(url.path().ends_with(&artifact_path) || url.path().ends_with(&encoded_artifact_path)) {
         return Err(invalid());
     }
     Ok(())
@@ -617,9 +631,10 @@ impl AdpClient {
         &self,
         signer: &dyn NostrSigner,
         listing_event: &Event,
+        digest: &crate::distribution::Sha256Digest,
         file_path: &Path,
     ) -> Result<UploadResponse, AdpClientError> {
-        self.upload_with_progress(signer, listing_event, file_path, |_, _| {})
+        self.upload_with_progress(signer, listing_event, digest, file_path, |_, _| {})
             .await
     }
 
@@ -631,6 +646,7 @@ impl AdpClient {
         &self,
         signer: &dyn NostrSigner,
         listing_event: &Event,
+        digest: &crate::distribution::Sha256Digest,
         file_path: &Path,
         on_progress: F,
     ) -> Result<UploadResponse, AdpClientError>
@@ -654,6 +670,7 @@ impl AdpClient {
         self.upload_file_with_progress(
             signer,
             listing_event,
+            digest,
             Arc::new(file),
             &safe_filename,
             on_progress,
@@ -670,11 +687,19 @@ impl AdpClient {
         &self,
         signer: &dyn NostrSigner,
         listing_event: &Event,
+        digest: &crate::distribution::Sha256Digest,
         file: Arc<File>,
         safe_filename: &SafeArchiveFilename,
     ) -> Result<UploadResponse, AdpClientError> {
-        self.upload_file_with_progress(signer, listing_event, file, safe_filename, |_, _| {})
-            .await
+        self.upload_file_with_progress(
+            signer,
+            listing_event,
+            digest,
+            file,
+            safe_filename,
+            |_, _| {},
+        )
+        .await
     }
 
     /// Uploads an open file with positional reads and reports streamed file bytes.
@@ -686,6 +711,7 @@ impl AdpClient {
         &self,
         signer: &dyn NostrSigner,
         listing_event: &Event,
+        digest: &crate::distribution::Sha256Digest,
         file: Arc<File>,
         safe_filename: &SafeArchiveFilename,
         on_progress: F,
@@ -697,6 +723,7 @@ impl AdpClient {
         self.upload_authorized_file_with_progress(
             authorization,
             listing_event,
+            digest,
             file,
             safe_filename,
             on_progress,
@@ -726,6 +753,7 @@ impl AdpClient {
         &self,
         authorization: UploadAuthorization,
         listing_event: &Event,
+        digest: &crate::distribution::Sha256Digest,
         file: Arc<File>,
         safe_filename: &SafeArchiveFilename,
         on_progress: F,
@@ -770,17 +798,7 @@ impl AdpClient {
                 "invalid upload response schema".into(),
             ))
         })?;
-        let hash = listing_event
-            .tags
-            .iter()
-            .find_map(|tag| match tag.as_slice() {
-                [name, hash] if name == "file_hash" => Some(hash.as_str()),
-                _ => None,
-            })
-            .ok_or(AdpClientError::UploadAcknowledgement)?;
-        let digest = crate::distribution::Sha256Digest::parse(hash)
-            .map_err(|_| AdpClientError::UploadAcknowledgement)?;
-        validate_upload_acknowledgement(listing_event, &digest, &response)?;
+        validate_upload_acknowledgement(listing_event, digest, &response)?;
         Ok(response)
     }
 
@@ -1011,24 +1029,12 @@ impl AdpClient {
     pub async fn download(
         &self,
         game_coordinate: &str,
+        digest: &crate::distribution::Sha256Digest,
         auth: DownloadAuth<'_>,
         dest: &Path,
         mut on_progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<DownloadOutcome, AdpClientError> {
-        let encoded_coordinate = urlencoding::encode(game_coordinate);
-        let endpoint = self.checked_url(&format!("/game/{encoded_coordinate}"))?;
-        let (url, headers) = match auth {
-            DownloadAuth::Token(token) => {
-                let encoded_token = urlencoding::encode(&token);
-                (format!("{endpoint}?token={encoded_token}"), Vec::new())
-            }
-            DownloadAuth::Nip98 { signer } => {
-                let url = endpoint;
-                let auth_header = build_nip98_auth_header(signer, &url, "GET").await?;
-                (url, vec![("Authorization".to_string(), auth_header)])
-            }
-            DownloadAuth::Anonymous => (endpoint, Vec::new()),
-        };
+        let (url, headers) = self.download_request(game_coordinate, digest, auth).await?;
 
         let outcome = self
             .http
@@ -1046,12 +1052,14 @@ impl AdpClient {
     pub async fn download_retained(
         &self,
         game_coordinate: &str,
+        digest: &crate::distribution::Sha256Digest,
         auth: DownloadAuth<'_>,
         candidate: &Path,
         on_progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<RetainedDownloadOutcome, AdpClientError> {
         self.download_retained_with_preflight(
             game_coordinate,
+            digest,
             auth,
             candidate,
             |_| Ok(()),
@@ -1066,25 +1074,13 @@ impl AdpClient {
     pub async fn download_retained_with_preflight(
         &self,
         game_coordinate: &str,
+        digest: &crate::distribution::Sha256Digest,
         auth: DownloadAuth<'_>,
         candidate: &Path,
         mut on_preflight: impl FnMut(Option<u64>) -> Result<(), HttpClientError> + Send,
         mut on_progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<RetainedDownloadOutcome, AdpClientError> {
-        let encoded_coordinate = urlencoding::encode(game_coordinate);
-        let endpoint = self.checked_url(&format!("/game/{encoded_coordinate}"))?;
-        let (url, headers) = match auth {
-            DownloadAuth::Token(token) => {
-                let encoded_token = urlencoding::encode(&token);
-                (format!("{endpoint}?token={encoded_token}"), Vec::new())
-            }
-            DownloadAuth::Nip98 { signer } => {
-                let url = endpoint;
-                let auth_header = build_nip98_auth_header(signer, &url, "GET").await?;
-                (url, vec![("Authorization".to_string(), auth_header)])
-            }
-            DownloadAuth::Anonymous => (endpoint, Vec::new()),
-        };
+        let (url, headers) = self.download_request(game_coordinate, digest, auth).await?;
 
         self.http
             .download_to_retained_file_with_preflight(
@@ -1103,25 +1099,13 @@ impl AdpClient {
     pub async fn download_retained_to_open_file_with_preflight(
         &self,
         game_coordinate: &str,
+        digest: &crate::distribution::Sha256Digest,
         auth: DownloadAuth<'_>,
         candidate: File,
         mut on_preflight: impl FnMut(Option<u64>) -> Result<(), HttpClientError> + Send,
         mut on_progress: impl FnMut(u64, Option<u64>) + Send,
     ) -> Result<RetainedDownloadOutcome, AdpClientError> {
-        let encoded_coordinate = urlencoding::encode(game_coordinate);
-        let endpoint = self.checked_url(&format!("/game/{encoded_coordinate}"))?;
-        let (url, headers) = match auth {
-            DownloadAuth::Token(token) => {
-                let encoded_token = urlencoding::encode(&token);
-                (format!("{endpoint}?token={encoded_token}"), Vec::new())
-            }
-            DownloadAuth::Nip98 { signer } => {
-                let url = endpoint;
-                let auth_header = build_nip98_auth_header(signer, &url, "GET").await?;
-                (url, vec![("Authorization".to_string(), auth_header)])
-            }
-            DownloadAuth::Anonymous => (endpoint, Vec::new()),
-        };
+        let (url, headers) = self.download_request(game_coordinate, digest, auth).await?;
         self.http
             .download_to_open_retained_file_with_preflight(
                 &url,
@@ -1133,6 +1117,31 @@ impl AdpClient {
             .await
             .map(RetainedDownloadOutcome::from)
             .map_err(map_download_error)
+    }
+
+    /// Builds the per-artifact download URL and authentication for one request.
+    ///
+    /// ADP 0.4.0 selects an artifact by digest:
+    /// `GET /game/<url-encoded coordinate>/<digest>`. A NIP-98 token signs the
+    /// exact artifact URL, so it is never valid for another artifact.
+    async fn download_request(
+        &self,
+        game_coordinate: &str,
+        digest: &crate::distribution::Sha256Digest,
+        auth: DownloadAuth<'_>,
+    ) -> Result<(String, Vec<(String, String)>), AdpClientError> {
+        let endpoint = self.checked_url(&artifact_download_path(game_coordinate, digest))?;
+        Ok(match auth {
+            DownloadAuth::Token(token) => {
+                let encoded_token = urlencoding::encode(&token);
+                (format!("{endpoint}?token={encoded_token}"), Vec::new())
+            }
+            DownloadAuth::Nip98 { signer } => {
+                let auth_header = build_nip98_auth_header(signer, &endpoint, "GET").await?;
+                (endpoint, vec![("Authorization".to_string(), auth_header)])
+            }
+            DownloadAuth::Anonymous => (endpoint, Vec::new()),
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -1233,6 +1242,10 @@ fn normalize_base_url(mut base_url: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn test_artifact_digest() -> crate::distribution::Sha256Digest {
+        crate::distribution::Sha256Digest::parse(&"ab".repeat(32)).expect("valid digest")
+    }
+
     use super::*;
 
     #[test]
@@ -1240,19 +1253,49 @@ mod tests {
         let keys = nostr::Keys::generate();
         let hash = "ab".repeat(32);
         let digest = crate::distribution::Sha256Digest::parse(&hash).expect("digest");
+        let other_hash = "cd".repeat(32);
         let listing = nostr::EventBuilder::new(nostr::Kind::Custom(30402), "build")
             .tags([
                 nostr::Tag::parse(["d", "game"]).expect("d"),
-                nostr::Tag::parse(["file_hash", &hash]).expect("hash"),
+                nostr::Tag::parse(["platform", "linux-x86_64"]).expect("platform"),
+                nostr::Tag::parse(["platform", "windows-x86_64"]).expect("platform"),
+                nostr::Tag::parse(["artifact", "linux", &hash, "zip", "linux-x86_64"])
+                    .expect("artifact"),
+                nostr::Tag::parse(["artifact", "win", &other_hash, "zip", "windows-x86_64"])
+                    .expect("artifact"),
                 nostr::Tag::parse(["server", "https://dist.example"]).expect("server"),
             ])
             .sign_with_keys(&keys)
             .expect("listing");
+        let coordinate = format!("30402:{}:game", keys.public_key().to_hex());
         let valid = UploadResponse {
-            game_coordinate: format!("30402:{}:game", keys.public_key().to_hex()),
+            game_coordinate: coordinate.clone(),
             file_hash: hash.clone(),
-            download_url: "https://dist.example/game/build".into(),
+            download_url: format!("https://dist.example/game/{coordinate}/{hash}"),
         };
+        let encoded = UploadResponse {
+            download_url: format!(
+                "https://dist.example{}",
+                artifact_download_path(&coordinate, &digest)
+            ),
+            ..valid.clone()
+        };
+        validate_upload_acknowledgement(&listing, &digest, &encoded)
+            .expect("percent-encoded coordinate is the same artifact URL");
+        let second_digest = crate::distribution::Sha256Digest::parse(&other_hash).expect("digest");
+        let second = UploadResponse {
+            file_hash: other_hash.clone(),
+            download_url: format!("https://dist.example/game/{coordinate}/{other_hash}"),
+            ..valid.clone()
+        };
+        validate_upload_acknowledgement(&listing, &second_digest, &second)
+            .expect("each declared artifact is acknowledged independently");
+        let mut crossed = valid.clone();
+        crossed.download_url = second.download_url.clone();
+        assert!(
+            validate_upload_acknowledgement(&listing, &digest, &crossed).is_err(),
+            "download URL must name the acknowledged artifact"
+        );
         for _ in 0..2 {
             validate_upload_acknowledgement(&listing, &digest, &valid)
                 .expect("idempotent acknowledgement");
@@ -1287,11 +1330,23 @@ mod tests {
                 "unsafe/advisory URL {url}"
             );
         }
-        let other_digest =
+        let undeclared_digest =
             crate::distribution::Sha256Digest::parse(&"ff".repeat(32)).expect("digest");
         assert!(
-            validate_upload_acknowledgement(&listing, &other_digest, &valid).is_err(),
+            validate_upload_acknowledgement(&listing, &undeclared_digest, &valid).is_err(),
             "lease digest is independently pinned"
+        );
+        let legacy = nostr::EventBuilder::new(nostr::Kind::Custom(30402), "build")
+            .tags([
+                nostr::Tag::parse(["d", "game"]).expect("d"),
+                nostr::Tag::parse(["file_hash", &hash]).expect("hash"),
+                nostr::Tag::parse(["server", "https://dist.example"]).expect("server"),
+            ])
+            .sign_with_keys(&keys)
+            .expect("listing");
+        assert!(
+            validate_upload_acknowledgement(&legacy, &digest, &valid).is_err(),
+            "a legacy file_hash listing declares no artifact"
         );
     }
 
@@ -1491,11 +1546,13 @@ mod tests {
                 DownloadAuth::Token("private-token".into()),
                 DownloadAuth::Nip98 { signer: &signer },
             ] {
-                rejected!(
-                    client.download("30402:fixture:game", auth, &path, |_, _| panic!(
-                        "no progress"
-                    ))
-                );
+                rejected!(client.download(
+                    "30402:fixture:game",
+                    &test_artifact_digest(),
+                    auth,
+                    &path,
+                    |_, _| panic!("no progress")
+                ));
             }
             for auth in [
                 DownloadAuth::Token("private-token".into()),
@@ -1503,6 +1560,7 @@ mod tests {
             ] {
                 rejected!(client.download_retained(
                     "30402:fixture:game",
+                    &test_artifact_digest(),
                     auth,
                     &path,
                     |_, _| panic!("no progress")
@@ -1514,6 +1572,7 @@ mod tests {
             ] {
                 rejected!(client.download_retained_with_preflight(
                     "30402:fixture:game",
+                    &test_artifact_digest(),
                     auth,
                     &path,
                     |_| panic!("no preflight"),
@@ -1531,6 +1590,7 @@ mod tests {
                     .expect("owned candidate");
                 rejected!(client.download_retained_to_open_file_with_preflight(
                     "30402:fixture:game",
+                    &test_artifact_digest(),
                     auth,
                     file,
                     |_| panic!("no preflight"),
@@ -1634,6 +1694,7 @@ mod tests {
                 client
                     .download(
                         "30402:fixture:game",
+                        &test_artifact_digest(),
                         DownloadAuth::Token("private-token".into()),
                         &candidate,
                         |_, _| {},
@@ -1688,6 +1749,7 @@ mod tests {
             .upload_authorized_file_with_progress(
                 authorization,
                 &listing,
+                &test_artifact_digest(),
                 file,
                 &SafeArchiveFilename::parse("game.zip").expect("filename"),
                 move |_, _| coordinator.activate(None),
@@ -1764,7 +1826,7 @@ mod tests {
         let token = "download-token";
         let coordinate = "30406:publisher:test-game";
         let http = Arc::new(MockHttpClient::new().with_download_response(
-            "https://dist.example.com/game/30406%3Apublisher%3Atest-game?token=download-token",
+            "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab?token=download-token",
             expected_bytes.as_slice(),
         ));
         let client = AdpClient::new("https://dist.example.com", http);
@@ -1774,6 +1836,7 @@ mod tests {
         let outcome = client
             .download(
                 coordinate,
+                &test_artifact_digest(),
                 DownloadAuth::Token(token.to_string()),
                 &dest,
                 |bytes, total| progress_events.push((bytes, total)),
@@ -1800,7 +1863,7 @@ mod tests {
 
         let expected_bytes = b"retained artifact bytes";
         let url =
-            "https://dist.example.com/game/30406%3Apublisher%3Atest-game?token=download-token";
+            "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab?token=download-token";
         let http = Arc::new(MockHttpClient::new().with_download_response(url, expected_bytes));
         let client = AdpClient::new("https://dist.example.com", http.clone());
         let candidate = temp_download_path("retained-token");
@@ -1810,6 +1873,7 @@ mod tests {
         let outcome = client
             .download_retained(
                 "30406:publisher:test-game",
+                &test_artifact_digest(),
                 DownloadAuth::Token("download-token".to_string()),
                 &candidate,
                 |bytes, total| progress_events.push((bytes, total)),
@@ -1841,7 +1905,7 @@ mod tests {
     #[tokio::test]
     async fn retained_mock_download_preserves_an_existing_candidate() {
         let url =
-            "https://dist.example.com/game/30406%3Apublisher%3Atest-game?token=download-token";
+            "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab?token=download-token";
         let http = Arc::new(MockHttpClient::new().with_download_response(url, b"new bytes"));
         let client = AdpClient::new("https://dist.example.com", http.clone());
         let candidate = temp_download_path("retained-existing");
@@ -1850,6 +1914,7 @@ mod tests {
         client
             .download_retained(
                 "30406:publisher:test-game",
+                &test_artifact_digest(),
                 DownloadAuth::Token("download-token".to_string()),
                 &candidate,
                 |_bytes, _total| {},
@@ -1869,7 +1934,7 @@ mod tests {
     #[tokio::test]
     async fn retained_preflight_rejection_creates_no_candidate_or_body_write() {
         let url =
-            "https://dist.example.com/game/30406%3Apublisher%3Atest-game?token=download-token";
+            "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab?token=download-token";
         let expected = b"body must not be written";
         let http = Arc::new(MockHttpClient::new().with_download_response(url, expected));
         let client = AdpClient::new("https://dist.example.com", http.clone());
@@ -1880,6 +1945,7 @@ mod tests {
         let error = client
             .download_retained_with_preflight(
                 "30406:publisher:test-game",
+                &test_artifact_digest(),
                 DownloadAuth::Token("download-token".to_string()),
                 &candidate,
                 |length| {
@@ -1908,7 +1974,7 @@ mod tests {
     async fn download_percent_encodes_coordinate_and_token() {
         let coordinate = "30406:publisher/game name";
         let token = "token with spaces&scope=bad";
-        let expected_url = "https://dist.example.com/game/30406%3Apublisher%2Fgame%20name?token=token%20with%20spaces%26scope%3Dbad";
+        let expected_url = "https://dist.example.com/game/30406%3Apublisher%2Fgame%20name/abababababababababababababababababababababababababababababababab?token=token%20with%20spaces%26scope%3Dbad";
         let http = Arc::new(
             MockHttpClient::new().with_download_response(expected_url, b"encoded download"),
         );
@@ -1918,6 +1984,7 @@ mod tests {
         client
             .download(
                 coordinate,
+                &test_artifact_digest(),
                 DownloadAuth::Token(token.to_string()),
                 &dest,
                 |_bytes, _total| {},
@@ -1934,7 +2001,7 @@ mod tests {
     #[tokio::test]
     async fn download_with_nip98_sets_authorization_header() {
         let coordinate = "30406:publisher:test-game";
-        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game";
+        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab";
         let http = Arc::new(MockHttpClient::new().with_download_response(url, b"nip98 bytes"));
         let client = AdpClient::new("https://dist.example.com", http.clone());
         let signer = LocalSigner::from_hex(
@@ -1946,6 +2013,7 @@ mod tests {
         let _outcome = client
             .download(
                 coordinate,
+                &test_artifact_digest(),
                 DownloadAuth::Nip98 { signer: &signer },
                 &dest,
                 |_bytes, _total| {},
@@ -1974,7 +2042,7 @@ mod tests {
             json!([
                 [
                     "u",
-                    "https://dist.example.com/game/30406%3Apublisher%3Atest-game"
+                    "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab"
                 ],
                 ["method", "GET"]
             ])
@@ -1988,7 +2056,7 @@ mod tests {
     #[tokio::test]
     async fn retained_download_with_nip98_sets_authorization_header() {
         let coordinate = "30406:publisher:test-game";
-        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game";
+        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab";
         let http = Arc::new(MockHttpClient::new().with_download_response(url, b"retained nip98"));
         let client = AdpClient::new("https://dist.example.com", http.clone());
         let signer = LocalSigner::from_hex(
@@ -2000,6 +2068,7 @@ mod tests {
         let outcome = client
             .download_retained(
                 coordinate,
+                &test_artifact_digest(),
                 DownloadAuth::Nip98 { signer: &signer },
                 &candidate,
                 |_bytes, _total| {},
@@ -2027,7 +2096,7 @@ mod tests {
             json!([
                 [
                     "u",
-                    "https://dist.example.com/game/30406%3Apublisher%3Atest-game"
+                    "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab"
                 ],
                 ["method", "GET"]
             ])
@@ -2068,7 +2137,7 @@ mod tests {
     #[tokio::test]
     async fn download_403_returns_ownership_error() {
         let coordinate = "30406:publisher:test-game";
-        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game?token=expired-token";
+        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab?token=expired-token";
         let http = Arc::new(MockHttpClient::new().with_download_error(
             url,
             HttpClientError::StatusWithBody {
@@ -2082,6 +2151,7 @@ mod tests {
         let err = client
             .download(
                 coordinate,
+                &test_artifact_digest(),
                 DownloadAuth::Token("expired-token".to_string()),
                 &dest,
                 |_bytes, _total| {},
@@ -2096,7 +2166,7 @@ mod tests {
     #[tokio::test]
     async fn download_451_returns_distribution_error() {
         let coordinate = "30406:publisher:test-game";
-        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game?token=valid-token";
+        let url = "https://dist.example.com/game/30406%3Apublisher%3Atest-game/abababababababababababababababababababababababababababababababab?token=valid-token";
         let http = Arc::new(MockHttpClient::new().with_download_error(
             url,
             HttpClientError::StatusWithBody {
@@ -2110,6 +2180,7 @@ mod tests {
         let err = client
             .download(
                 coordinate,
+                &test_artifact_digest(),
                 DownloadAuth::Token("valid-token".to_string()),
                 &dest,
                 |_bytes, _total| {},
@@ -2475,7 +2546,7 @@ mod tests {
         let missing = std::path::PathBuf::from("/tmp/arcadestr-missing-upload-file.zip");
 
         let err = client
-            .upload(&signer, &listing, &missing)
+            .upload(&signer, &listing, &test_artifact_digest(), &missing)
             .await
             .expect_err("missing file should fail before upload succeeds");
 

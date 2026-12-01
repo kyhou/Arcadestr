@@ -361,6 +361,8 @@ pub struct FulfillmentAuthorizationReference {
     pub relay_hint: Option<String>,
 }
 
+pub use crate::marketplace_discovery::ListingArtifactSummary;
+
 /// A NIP-99 listing (kind 30402/30403) enriched with event-level metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nip99Listing {
@@ -397,9 +399,9 @@ pub struct Nip99Listing {
     pub accepted_terms: Vec<crate::adp_settlement::AcceptedTermsRef>,
     #[serde(default)]
     pub malformed_accepted_terms_tags: Vec<Vec<String>>,
-    /// SHA-256 artifact hash advertised by ADP fulfillment.
+    /// Downloadable artifacts, present only when the signed artifact set is valid.
     #[serde(default)]
-    pub file_hash: Option<String>,
+    pub artifacts: Vec<ListingArtifactSummary>,
     /// Published artifact version.
     #[serde(default)]
     pub version: Option<String>,
@@ -967,7 +969,7 @@ pub fn parse_listing(event: Event) -> Result<Nip99Listing, String> {
     let mut servers = Vec::new();
     let mut accepted_terms = Vec::new();
     let mut malformed_accepted_terms_tags = Vec::new();
-    let mut file_hash = None;
+    let artifacts = ListingArtifactSummary::from_tags(event.tags.iter().map(|tag| tag.as_slice()));
     let mut version = None;
     let mut fulfillment_authorizations = Vec::new();
     let mut malformed_fulfillment_authorization_tags = Vec::new();
@@ -1069,16 +1071,6 @@ pub fn parse_listing(event: Event) -> Result<Nip99Listing, String> {
                 }
                 _ => malformed_accepted_terms_tags.push(v),
             },
-            Some("file_hash") => {
-                // ADP-01 §Canonical Hex Encoding: only a canonical digest is
-                // accepted; an uppercase or malformed value is not normalized.
-                if file_hash.is_none() {
-                    file_hash = v
-                        .get(1)
-                        .filter(|hash| crate::canonical_hex::is_canonical_sha256(hash))
-                        .cloned();
-                }
-            }
             Some("version") => {
                 if version.is_none() {
                     version = v.get(1).filter(|value| !value.is_empty()).cloned();
@@ -1161,7 +1153,7 @@ pub fn parse_listing(event: Event) -> Result<Nip99Listing, String> {
         servers,
         accepted_terms,
         malformed_accepted_terms_tags,
-        file_hash,
+        artifacts,
         version,
         fulfillment_authorizations,
         malformed_fulfillment_authorization_tags,
@@ -1552,7 +1544,7 @@ mod tests {
             servers: Vec::new(),
             accepted_terms: Vec::new(),
             malformed_accepted_terms_tags: Vec::new(),
-            file_hash: None,
+            artifacts: Vec::new(),
             version: None,
             fulfillment_authorizations: Vec::new(),
             malformed_fulfillment_authorization_tags: Vec::new(),
@@ -1814,7 +1806,16 @@ mod tests {
                 vec!["d", "managed-game"],
                 vec!["title", "Managed Game"],
                 vec!["server", "http://localhost:9099"],
-                vec!["file_hash", &"ab".repeat(32)],
+                vec!["platform", "windows-x86_64"],
+                vec!["platform", "linux-x86_64"],
+                vec!["artifact", "win", &"ab".repeat(32), "zip", "windows-x86_64"],
+                vec![
+                    "artifact",
+                    "linux",
+                    &"cd".repeat(32),
+                    "tar.zst",
+                    "linux-x64",
+                ],
                 vec!["version", "1.4.2"],
                 vec!["fulfillment_pubkey", "delegate-key", "1700000000", ""],
             ],
@@ -1825,10 +1826,48 @@ mod tests {
 
         assert_eq!(listing.event_id, event_id);
         assert_eq!(listing.servers, vec!["http://localhost:9099"]);
-        assert_eq!(listing.file_hash, Some("ab".repeat(32)));
+        assert_eq!(
+            listing.artifacts,
+            vec![
+                ListingArtifactSummary {
+                    id: "win".into(),
+                    digest: "ab".repeat(32),
+                    format: "zip".into(),
+                    targets: vec!["windows-x86_64".into()],
+                },
+                ListingArtifactSummary {
+                    id: "linux".into(),
+                    digest: "cd".repeat(32),
+                    format: "tar.zst".into(),
+                    targets: vec!["linux-x86_64".into()],
+                },
+            ]
+        );
         assert_eq!(listing.version.as_deref(), Some("1.4.2"));
         assert!(listing.fulfillment_authorizations.is_empty());
         assert!(listing.malformed_fulfillment_authorization_tags.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_artifact_sets_and_legacy_file_hash_project_no_artifacts() {
+        for tags in [
+            vec![
+                vec!["d", "game"],
+                vec!["title", "Game"],
+                vec!["artifact", "win", &"ab".repeat(32), "zip", "windows-x86_64"],
+                vec!["artifact", "win", &"cd".repeat(32), "zip", "linux-x86_64"],
+            ],
+            vec![
+                vec!["d", "game"],
+                vec!["title", "Game"],
+                vec!["file_hash", &"ab".repeat(32)],
+                vec!["package", "zip"],
+            ],
+        ] {
+            let listing = parse_listing(make_nip99_event(30402, "ADP listing", tags))
+                .expect("listing parses");
+            assert!(listing.artifacts.is_empty());
+        }
     }
 
     #[test]

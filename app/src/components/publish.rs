@@ -17,10 +17,10 @@ use arcadestr_core::store_page::StorePageDraft;
 use crate::campaign_management::datetime_local_to_unix;
 use crate::models::{AcquisitionPolicy, CampaignPointer, ListingSource, StorePageListingRef};
 use crate::publish_state::{
-    partial_retry_payload, prepare_publish, preserve_edited_platforms, ArchiveSelectionState,
-    AuthoritativeEditModel, AuthoritativeEditState, DefectReviewState, LaunchMode, PreparedPublish,
-    ProviderBuildFields, PublishAttempt, PublishDirtySnapshot, PublishIdentityOverlay,
-    PublishState, Transition,
+    partial_retry_payload, prepare_publish, ArchiveSelectionState, ArtifactDraftError,
+    AuthoritativeEditModel, AuthoritativeEditState, BuildDraft, DefectReviewState, LaunchMode,
+    PreparedPublish, ProviderBuildFields, PublishAttempt, PublishDirtySnapshot,
+    PublishIdentityOverlay, PublishState, Transition,
 };
 use crate::tauri_bridge::{
     invoke_check_adp_server, invoke_discard_archive_selection, invoke_discover_adp_servers,
@@ -550,7 +550,10 @@ struct DurableListingDraft {
     servers: Vec<String>,
     mode: FulfillmentMode,
     acquisition: AcquisitionKind,
-    artifact_hash: Option<String>,
+    /// Build slots (artifact IDs, targets, signed digests). Freshly selected
+    /// archives are never persisted; they must be selected again.
+    #[serde(default)]
+    builds: Vec<BuildDraft>,
     commercial_intent: String,
     commercial_review: Option<PublisherTermsReview>,
     #[serde(default)]
@@ -1281,6 +1284,26 @@ pub(super) fn archive_request_id() -> Result<ArchiveRequestId, ArchiveSelectionE
         .map_err(|_| ArchiveSelectionError::ContractMismatch)
 }
 
+/// Releases backend archive handles that no build slot references anymore.
+pub(super) fn discard_selections(
+    selections: Vec<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>,
+    expected_publisher_npub: String,
+) {
+    for selection in selections {
+        let expected_publisher_npub = expected_publisher_npub.clone();
+        spawn_local(async move {
+            if let Ok(request_id) = archive_request_id() {
+                let _ = invoke_discard_archive_selection(DiscardArchiveSelectionRequest {
+                    request_id,
+                    selection_id: selection.selection_id,
+                    expected_publisher_npub,
+                })
+                .await;
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 fn file_selection_changed(new_path: Option<String>) -> (Option<String>, Option<String>) {
     match new_path {
@@ -1379,7 +1402,7 @@ fn validate_listing(
     fulfillment_enabled: bool,
     servers: &[ServerEntry],
     _file_path: &Option<String>,
-    file_hash: &Option<String>,
+    builds_ready: bool,
     version: &str,
     fulfillment_mode: &FulfillmentMode,
     operator_url: &str,
@@ -1421,17 +1444,8 @@ fn validate_listing(
                 "Server URL must start with http:// or https://: {bad_url}"
             ));
         }
-        match file_hash.as_deref() {
-            None => {
-                return Err("Choose your build file and wait for it to be checked.".to_string());
-            }
-            Some(hash) if !is_sha256_hex(hash) => {
-                return Err(
-                    "Existing SHA-256 metadata is invalid; select a replacement build file"
-                        .to_string(),
-                );
-            }
-            Some(_) => {}
+        if !builds_ready {
+            return Err("Choose a file for every build and wait for it to be checked.".to_string());
         }
         if version.trim().is_empty() {
             return Err("Enter a version for your build.".to_string());
@@ -1603,7 +1617,7 @@ fn readiness_checklist(
     platforms_input: &str,
     fulfillment_enabled: bool,
     servers: &[ServerEntry],
-    file_hash: Option<&str>,
+    builds_ready: bool,
     version: &str,
     fulfillment_mode: &FulfillmentMode,
     operator_url: &str,
@@ -1616,7 +1630,7 @@ fn readiness_checklist(
         false,
         &[],
         &None,
-        &None,
+        true,
         "",
         &FulfillmentMode::None,
         "",
@@ -1629,7 +1643,7 @@ fn readiness_checklist(
     let distribution = platforms_ok
         && (!fulfillment_enabled
             || (!servers.is_empty()
-                && file_hash.is_some_and(is_sha256_hex)
+                && builds_ready
                 && !version.trim().is_empty()
                 && !matches!(fulfillment_mode, FulfillmentMode::None)));
     let authorization = !fulfillment_enabled
@@ -1666,8 +1680,9 @@ fn listing_spec(listing: &GameListing, key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
-fn captured_file_hash(listing: &GameListing) -> Option<String> {
-    listing_spec(listing, "file_hash").map(|hash| hash.to_ascii_lowercase())
+/// Whether the listing publishes at least one downloadable build.
+fn listing_has_artifacts(listing: &GameListing) -> bool {
+    !arcadestr_core::marketplace_discovery::artifacts_from_specs(&listing.specs).is_empty()
 }
 
 fn listing_servers(listing: &GameListing) -> Vec<String> {
@@ -1699,7 +1714,7 @@ fn listing_authorizations(listing: &GameListing) -> Vec<(nostr::EventId, String)
 fn listing_fulfillment_mode(listing: &GameListing) -> FulfillmentMode {
     if !listing_authorizations(listing).is_empty() {
         FulfillmentMode::Delegate
-    } else if !listing_servers(listing).is_empty() && listing_spec(listing, "file_hash").is_some() {
+    } else if !listing_servers(listing).is_empty() && listing_has_artifacts(listing) {
         FulfillmentMode::Direct
     } else {
         FulfillmentMode::None
@@ -1747,12 +1762,27 @@ fn published_listing(
             )
         }));
     }
-    if let Some(file_hash) = result
-        .file_hash
-        .clone()
-        .or_else(|| request.existing_file_hash.clone())
-    {
-        specs.push(("file_hash".into(), file_hash));
+    for published in &result.artifacts {
+        let Some(declared) = request
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.id.as_str() == published.id)
+        else {
+            continue;
+        };
+        let summary = arcadestr_core::marketplace_discovery::ListingArtifactSummary {
+            id: published.id.clone(),
+            digest: published.digest.clone(),
+            format: arcadestr_core::distribution::package_format_token(&declared.format).into(),
+            targets: declared
+                .targets
+                .iter()
+                .map(arcadestr_core::distribution::canonical_target)
+                .collect(),
+        };
+        if let Ok(value) = serde_json::to_string(&summary) {
+            specs.push(("artifact".into(), value));
+        }
     }
     if let Some(version) = request.version.clone() {
         specs.push(("version".into(), version));
@@ -1866,7 +1896,6 @@ struct PublishFormInput {
     operator_url: String,
     server_roles: Vec<arcadestr_core::publisher_management::ServerRoleIntent>,
     authorize_operators: bool,
-    file_hash: Option<String>,
     version: String,
     platforms: String,
     publish_state: PublishState,
@@ -1880,7 +1909,6 @@ struct PublishFormInput {
     existing_fulfillment_pubkey: Option<String>,
     existing_campaigns: Vec<CampaignPointerInput>,
     existing_nip94_event_id: Option<String>,
-    authoritative_file_hash: Option<String>,
 }
 
 /// Why Publish was refused before anything was sent.
@@ -1917,13 +1945,18 @@ fn build_publish_request(input: PublishFormInput) -> Result<PreparedPublish, Pub
         input.fulfillment_enabled,
         &input.servers,
         &None,
-        &input.file_hash,
+        !input.fulfillment_enabled || input.publish_state.all_builds_ready(),
         &input.version,
         &fulfillment_mode,
         &input.operator_url,
     )
     .map_err(Message)?;
-    let platforms = parse_platform_tags(&input.platforms).map_err(Message)?;
+    let platforms = if input.fulfillment_enabled {
+        // With builds, the listing's platforms are exactly the builds' targets.
+        Vec::new()
+    } else {
+        parse_platform_tags(&input.platforms).map_err(Message)?
+    };
     let publisher_hex = publisher_hex(&input.initiating_npub)
         .ok_or_else(|| Message("The active publisher key is invalid.".into()))?;
     if !input.store_page_loaded {
@@ -1942,21 +1975,30 @@ fn build_publish_request(input: PublishFormInput) -> Result<PreparedPublish, Pub
     let images =
         arcadestr_core::store_page_seed::listing_images_from_media(&store_page.content.media);
 
-    let selected_build = input
-        .fulfillment_enabled
-        .then(|| input.publish_state.archive.selected_build.clone())
-        .flatten();
-    let selection_id = selected_build.as_ref().map(|build| &build.selection_id);
-    let launch_tier = input
-        .publish_state
-        .launch
-        .to_wire_result(selection_id)
-        .map_err(|violation| {
-            Attempt(PublishAdpListingError::CoreValidation {
-                violation,
-                message: "Finish the launch settings before publishing.".into(),
-            })
-        })?;
+    let artifacts = if input.fulfillment_enabled {
+        input
+            .publish_state
+            .artifacts()
+            .map_err(|error| match error {
+                ArtifactDraftError::Violation(violation) => {
+                    Attempt(PublishAdpListingError::CoreValidation {
+                        violation,
+                        message: "Finish the builds before publishing.".into(),
+                    })
+                }
+                ArtifactDraftError::Archive(error) => {
+                    Attempt(PublishAdpListingError::Archive { error })
+                }
+            })?
+    } else {
+        Vec::new()
+    };
+    let launch_tier = input.publish_state.launch_intent().map_err(|violation| {
+        Attempt(PublishAdpListingError::CoreValidation {
+            violation,
+            message: "Finish the launch settings before publishing.".into(),
+        })
+    })?;
     let commercial_intent = reviewed_commercial_intent(
         &input.commercial_mode,
         &PublisherTermsContext {
@@ -2028,10 +2070,7 @@ fn build_publish_request(input: PublishFormInput) -> Result<PreparedPublish, Pub
         .unwrap_or_default(),
         accepted_terms: Vec::new(),
         file_path: None,
-        selected_build: selected_build.clone(),
-        existing_file_hash: (enabled && selected_build.is_none())
-            .then_some(input.file_hash)
-            .flatten(),
+        artifacts,
         existing_fulfillment_pubkey: when_fulfillment_enabled(
             enabled,
             input.existing_fulfillment_pubkey,
@@ -2044,14 +2083,8 @@ fn build_publish_request(input: PublishFormInput) -> Result<PreparedPublish, Pub
         campaigns: input.existing_campaigns,
         nip94_event_id: input.existing_nip94_event_id,
     };
-    prepare_publish(
-        request,
-        extension,
-        selected_build,
-        enabled,
-        input.authoritative_file_hash.as_deref(),
-    )
-    .map_err(|error| Attempt(PublishAdpListingError::Archive { error }))
+    prepare_publish(request, extension, enabled)
+        .map_err(|error| Attempt(PublishAdpListingError::Archive { error }))
 }
 
 #[cfg(test)]
@@ -2195,8 +2228,7 @@ mod tests {
                 servers: Vec::new(),
                 accepted_terms: Vec::new(),
                 file_path: None,
-                selected_build: None,
-                existing_file_hash: None,
+                artifacts: Vec::new(),
                 existing_fulfillment_pubkey: None,
                 version: None,
                 acquisition: AcquisitionPolicy::Public,
@@ -2231,8 +2263,7 @@ mod tests {
     fn removal_confirmation_freshness_covers_form_dirty_identity_and_generation() {
         let form = FormSnapshot::default();
         let dirty = PublishDirtySnapshot::capture(
-            &ArchiveSelectionState::new("npub-test".into()),
-            &LaunchMode::DownloadOnly,
+            &PublishState::new("npub-test".into(), LaunchMode::DownloadOnly),
             ProviderBuildFields::default(),
             Vec::new(),
             DefectReviewState::default(),
@@ -2366,7 +2397,16 @@ mod tests {
             specs: vec![
                 ("server".into(), "http://localhost:9099".into()),
                 ("version".into(), "1.4.2".into()),
-                ("file_hash".into(), VALID_SHA256.into()),
+                (
+                    "artifact".into(),
+                    serde_json::json!({
+                        "id": "linux",
+                        "digest": VALID_SHA256,
+                        "format": "zip",
+                        "targets": ["linux-x86_64"],
+                    })
+                    .to_string(),
+                ),
                 (
                     "fulfillment_authorization".into(),
                     serde_json::json!({
@@ -2394,17 +2434,16 @@ mod tests {
     }
 
     #[test]
-    fn prior_revision_file_hash_is_lowercased_at_capture() {
-        let mut listing = managed_listing("publisher".to_owned(), "fulfillment".to_owned());
-        let uppercase = VALID_SHA256.to_ascii_uppercase();
-        listing
-            .specs
-            .iter_mut()
-            .find(|(name, _)| name == "file_hash")
-            .expect("file_hash fixture exists")
-            .1 = uppercase;
-
-        assert_eq!(captured_file_hash(&listing), Some(VALID_SHA256.to_owned()));
+    fn listing_artifacts_are_recognized_from_projected_specs() {
+        let listing = managed_listing("publisher".to_owned(), "fulfillment".to_owned());
+        assert!(listing_has_artifacts(&listing));
+        let mut legacy = listing.clone();
+        legacy.specs.retain(|(name, _)| name != "artifact");
+        legacy.specs.push(("file_hash".into(), VALID_SHA256.into()));
+        assert!(
+            !listing_has_artifacts(&legacy),
+            "ADP 0.3.0 file_hash is not a build"
+        );
     }
 
     #[test]
@@ -2486,7 +2525,7 @@ mod tests {
                 auto_operator: false,
             }],
             &None,
-            &Some(VALID_SHA256.into()),
+            true,
             "1.4.2",
             &FulfillmentMode::Delegate,
             "http://localhost:9099",
@@ -2511,7 +2550,7 @@ mod tests {
                 auto_operator: false,
             }],
             &None,
-            &Some("abc123".into()),
+            false,
             "1.4.2",
             &FulfillmentMode::Delegate,
             "http://localhost:9099",
@@ -2519,7 +2558,7 @@ mod tests {
 
         assert_eq!(
             result,
-            Err("Existing SHA-256 metadata is invalid; select a replacement build file".into())
+            Err("Choose a file for every build and wait for it to be checked.".into())
         );
     }
 
@@ -2540,8 +2579,11 @@ mod tests {
         assert_eq!(listing_servers(&listing), vec!["http://localhost:9099"]);
         assert_eq!(listing_spec(&listing, "version").as_deref(), Some("1.4.2"));
         assert_eq!(
-            listing_spec(&listing, "file_hash").as_deref(),
-            Some(VALID_SHA256)
+            arcadestr_core::marketplace_discovery::artifacts_from_specs(&listing.specs)
+                .iter()
+                .map(|artifact| artifact.digest.as_str())
+                .collect::<Vec<_>>(),
+            vec![VALID_SHA256]
         );
         assert_eq!(
             listing_fulfillment_mode(&listing),
@@ -2622,7 +2664,7 @@ mod tests {
             game_coordinate: "coordinate".into(),
             acceptance_event_id: None,
             fulfillment_pubkey: None,
-            file_hash: None,
+            artifacts: Vec::new(),
             uploads: Vec::new(),
             store_page: None,
         };
@@ -2795,7 +2837,7 @@ mod tests {
             "linux-x86_64",
             true,
             &servers,
-            Some(VALID_SHA256),
+            true,
             "1.0.0",
             &FulfillmentMode::Direct,
             "",
@@ -3207,7 +3249,7 @@ mod tests {
             "linux-x86_64",
             false,
             &[],
-            None,
+            true,
             "",
             &FulfillmentMode::None,
             "",
@@ -3226,7 +3268,7 @@ mod tests {
                 false,
                 &[],
                 &None,
-                &None,
+                true,
                 "",
                 &FulfillmentMode::None,
                 "",
@@ -3809,12 +3851,13 @@ mod publish_request_tests {
             operator_url: String::new(),
             server_roles: Vec::new(),
             authorize_operators: false,
-            file_hash: None,
             version: String::new(),
             platforms: "linux-x86_64".into(),
-            publish_state: PublishState {
-                archive: ArchiveSelectionState::new(npub),
-                launch: LaunchMode::DownloadOnly,
+            publish_state: {
+                let mut state = PublishState::new(npub, LaunchMode::DownloadOnly);
+                let row = state.active_build;
+                state.set_build_targets(row, vec!["linux-x86_64".into()]);
+                state
             },
             store_page_loaded: true,
             store_page: StorePageDraft::new(String::new(), Vec::new()),
@@ -3826,7 +3869,6 @@ mod publish_request_tests {
             existing_fulfillment_pubkey: None,
             existing_campaigns: Vec::new(),
             existing_nip94_event_id: None,
-            authoritative_file_hash: None,
         }
     }
 
@@ -3837,8 +3879,18 @@ mod publish_request_tests {
         input.fulfillment_mode = FulfillmentMode::Delegate;
         input.servers = vec![server(SERVICE)];
         input.operator_url = SERVICE.into();
-        input.file_hash = Some(OLD_BUILD.into());
-        input.authoritative_file_hash = Some(OLD_BUILD.into());
+        input.publish_state.apply_authoritative(
+            vec![crate::publish_state::BuildDraft {
+                row_id: crate::publish_state::DraftRowId::from_raw(1),
+                artifact_id: "linux".into(),
+                targets: vec!["linux-x86_64".into()],
+                existing: Some(crate::publish_state::ExistingArtifactDraft {
+                    digest: OLD_BUILD.into(),
+                    format: arcadestr_core::distribution::PackageFormat::Zip,
+                }),
+            }],
+            LaunchMode::DownloadOnly,
+        );
         input.version = "1.0".into();
         input.existing_fulfillment_pubkey = Some("22".repeat(32));
         input.existing_campaigns = vec![CampaignPointerInput {
@@ -3867,11 +3919,11 @@ mod publish_request_tests {
 
     /// Launch settings that are complete, using paths already published.
     fn complete_launch(input: &mut PublishFormInput) {
+        let build_row = input.publish_state.active_build;
         let LaunchMode::Launchable(tier) = &mut input.publish_state.launch else {
             panic!("launch options expected");
         };
-        tier.package_format.text = "zip".into();
-        let row = tier.add_profile();
+        let row = tier.add_profile(build_row);
         let profile = tier
             .profiles
             .iter_mut()
@@ -3886,12 +3938,65 @@ mod publish_request_tests {
     }
 
     fn select_new_build(input: &mut PublishFormInput) {
-        input.publish_state.archive.selected_build = Some(BuildSelectionRef {
-            selection_id: ArchiveSelectionId::parse("2f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b")
-                .expect("selection"),
+        use arcadestr_core::archive_inspection_contract::{
+            ArchiveFileSelection, ArchiveHazardCounts, ArchiveInspectionCounts,
+            ArchiveSelectionSummary, ArchiveWarningCounts, SafeArchiveFilename,
+        };
+        let selection_id =
+            ArchiveSelectionId::parse("2f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b").expect("selection");
+        let selection = ArchiveFileSelection {
+            selection_id: selection_id.clone(),
+            safe_filename: SafeArchiveFilename::parse("game.zip").expect("filename"),
+            file_size: 42,
+            expires_at_unix: 1,
+        };
+        let archive = input.publish_state.archive_mut();
+        archive.summary = Some(ArchiveSelectionSummary {
+            selection: selection.clone(),
+            detected_format: arcadestr_core::distribution::PackageFormat::Zip,
+            extension_format: None,
+            extension_mismatch_warning: None,
+            counts: ArchiveInspectionCounts {
+                logical_entries: 1,
+                indexed_entries: 1,
+                undecodable_entries: 0,
+                files: 1,
+                directory_entries: 0,
+                symlinks: 0,
+                hardlinks: 0,
+                other_entry_kinds: 0,
+                working_directories: 1,
+                hazards: ArchiveHazardCounts {
+                    path_rule: 0,
+                    symlink: 0,
+                    hardlink: 0,
+                    collision: 0,
+                    other: 0,
+                    undecodable: 0,
+                    type_conflict: 0,
+                    zip_count_mismatch: 0,
+                },
+                warnings: ArchiveWarningCounts {
+                    efs_divergence: 0,
+                    extension_mismatch: 0,
+                },
+            },
+            blocking_hazards: false,
+        });
+        archive.selection = Some(selection);
+        archive.selected_build = Some(BuildSelectionRef {
+            selection_id,
             sha256: Sha256Digest::parse(NEW_BUILD).expect("digest"),
         });
-        input.file_hash = Some(NEW_BUILD.into());
+    }
+
+    fn only_artifact(
+        request: &PublishAdpListingRequest,
+    ) -> &arcadestr_core::adp_publish_contract::ListingArtifactIntent {
+        let [artifact] = request.artifacts.as_slice() else {
+            panic!("exactly one build expected: {:?}", request.artifacts);
+        };
+        artifact
     }
 
     fn built(input: PublishFormInput) -> PreparedPublish {
@@ -3911,8 +4016,7 @@ mod publish_request_tests {
         assert!(request.servers.is_empty());
         assert_eq!(request.operator_url, None);
         assert_eq!(request.version, None);
-        assert_eq!(request.selected_build, None);
-        assert_eq!(request.existing_file_hash, None);
+        assert!(request.artifacts.is_empty());
         assert_eq!(request.existing_fulfillment_pubkey, None);
         assert_eq!(extension.launch_tier, None);
         // Everything unrelated to delivery is kept.
@@ -3930,8 +4034,12 @@ mod publish_request_tests {
         assert_eq!(request.servers, vec![SERVICE.to_string()]);
         assert_eq!(request.operator_url.as_deref(), Some(SERVICE));
         assert_eq!(request.version.as_deref(), Some("1.0"));
-        assert_eq!(request.selected_build, None);
-        assert_eq!(request.existing_file_hash.as_deref(), Some(OLD_BUILD));
+        assert_eq!(
+            only_artifact(&request).source,
+            arcadestr_core::adp_publish_contract::ArtifactBuildSource::Existing {
+                digest: OLD_BUILD.into()
+            }
+        );
         assert_eq!(request.existing_fulfillment_pubkey, Some("22".repeat(32)));
         assert_eq!(extension.launch_tier, None);
     }
@@ -3964,7 +4072,7 @@ mod publish_request_tests {
             input.operator_url = SERVICE.into();
             input.version = "1.0".into();
             assert!(
-                matches!(build_publish_request(input), Err(PublishBlocked::Message(message)) if message.contains("build file")),
+                matches!(build_publish_request(input), Err(PublishBlocked::Message(message)) if message.contains("file for every build")),
                 "{choice:?}"
             );
         }
@@ -3989,9 +4097,18 @@ mod publish_request_tests {
         complete_launch(&mut input);
         let PreparedPublish { request, extension } = built(input);
         let tier = extension.launch_tier.expect("launch settings published");
-        assert_eq!(tier.launch_profiles[0].id.as_str(), "default");
-        assert_eq!(tier.launch_profiles[0].executable.as_str(), "bin/game");
-        assert_eq!(request.existing_file_hash.as_deref(), Some(OLD_BUILD));
+        assert_eq!(tier.launch_profiles[0].profile.id.as_str(), "default");
+        assert_eq!(
+            tier.launch_profiles[0].profile.executable.as_str(),
+            "bin/game"
+        );
+        assert_eq!(tier.launch_profiles[0].artifact_id.as_str(), "linux");
+        assert_eq!(
+            only_artifact(&request).source,
+            arcadestr_core::adp_publish_contract::ArtifactBuildSource::Existing {
+                digest: OLD_BUILD.into()
+            }
+        );
         assert_eq!(request.fulfillment_mode, FulfillmentMode::Delegate);
     }
 
@@ -4001,31 +4118,30 @@ mod publish_request_tests {
         choose(&mut input, DeliveryChoice::DownloadOnly);
         select_new_build(&mut input);
         let PreparedPublish { request, .. } = built(input);
-        assert_eq!(
-            request
-                .selected_build
-                .as_ref()
-                .map(|build| build.sha256.as_str()),
-            Some(NEW_BUILD)
-        );
-        assert_eq!(request.existing_file_hash, None);
+        assert!(matches!(
+            &only_artifact(&request).source,
+            arcadestr_core::adp_publish_contract::ArtifactBuildSource::Selected { build }
+                if build.sha256.as_str() == NEW_BUILD
+        ));
         assert_eq!(request.file_path, None);
     }
 
     #[test]
     fn a_restored_draft_with_a_new_build_must_reselect_the_file() {
-        // Restoring keeps the new build's fingerprint but not the file itself
-        // (`consume_success` drops the selection), so publishing must refuse
-        // rather than publish the old build under the new fingerprint.
-        let mut input = live_game();
+        // Drafts persist build slots, never archive handles: a slot whose file
+        // was freshly selected comes back empty and must be selected again
+        // rather than publishing nothing for that build.
+        let mut input = new_game();
         choose(&mut input, DeliveryChoice::DownloadOnly);
-        input.file_hash = Some(NEW_BUILD.into());
-        input.publish_state.archive.consume_success();
+        input.servers = vec![server(SERVICE)];
+        input.operator_url = SERVICE.into();
+        input.version = "1.0".into();
+        select_new_build(&mut input);
+        assert!(build_publish_request(input.clone()).is_ok());
+        input.publish_state.archive_mut().consume_success();
         assert!(matches!(
             build_publish_request(input),
-            Err(PublishBlocked::Attempt(PublishAdpListingError::Archive {
-                error: ArchiveSelectionError::SelectedBuildRequired
-            }))
+            Err(PublishBlocked::Message(message)) if message.contains("file for every build")
         ));
     }
 
@@ -4064,7 +4180,12 @@ mod publish_request_tests {
                 .collect(),
             mode: input.fulfillment_mode,
             acquisition: input.acquisition,
-            artifact_hash: input.file_hash.clone(),
+            builds: input
+                .publish_state
+                .builds
+                .iter()
+                .map(|build| build.draft.clone())
+                .collect(),
             commercial_intent: input.commercial_mode.clone(),
             commercial_review: None,
             accepted_terms: Vec::new(),
@@ -4089,12 +4210,12 @@ mod publish_request_tests {
         from_draft.fulfillment_mode = restored.mode;
         from_draft.servers = restored.servers.iter().map(|url| server(url)).collect();
         from_draft.identity = restored.identity;
-        from_draft.publish_state.launch = restored.launch;
-        from_draft.file_hash = restored.artifact_hash;
+        from_draft
+            .publish_state
+            .apply_authoritative(restored.builds, restored.launch);
         from_draft.store_page = restored.store_page.expect("store page saved");
         from_draft.commercial_mode = restored.commercial_intent;
         // Values that come from the published game, not the draft.
-        from_draft.authoritative_file_hash = input.authoritative_file_hash.clone();
         from_draft.existing_fulfillment_pubkey = input.existing_fulfillment_pubkey.clone();
         from_draft.existing_campaigns = input.existing_campaigns.clone();
         from_draft.existing_nip94_event_id = input.existing_nip94_event_id.clone();
@@ -4196,11 +4317,6 @@ pub fn PublishView(
     let editing_delegated_listing =
         editing && matches!(published_fulfillment_mode, FulfillmentMode::Delegate);
     let use_default_provider = !has_published_fulfillment;
-    let existing_file_hash = listing.as_ref().and_then(captured_file_hash);
-    let authoritative_file_hash = existing_file_hash.clone();
-    let authoritative_file_hash_for_account = authoritative_file_hash.clone();
-    let authoritative_file_hash_for_submit = authoritative_file_hash.clone();
-    let authoritative_file_hash_for_restore = authoritative_file_hash.clone();
     let existing_fulfillment_pubkey = listing.as_ref().and_then(listing_fulfillment_pubkey);
     let operator_resolution = listing.as_ref().and_then(operator_resolution_request);
     let initial_acquisition = listing
@@ -4227,7 +4343,6 @@ pub fn PublishView(
     let draft_revision = RwSignal::new(None::<u64>);
     let draft_message = RwSignal::new(None::<String>);
     let draft_busy = RwSignal::new(false);
-    let restored_artifact_hash = RwSignal::new(None::<String>);
     let durable_draft_id = StoredValue::new(game_draft_id(
         listing.as_ref().map(|listing| listing.id.as_str()),
         draft_id.as_deref(),
@@ -4498,7 +4613,6 @@ pub fn PublishView(
     let operator_auto_added = RwSignal::new(
         (use_default_provider && !initial_operator_url.is_empty()).then_some(initial_operator_url),
     );
-    let file_hash = RwSignal::new(existing_file_hash);
     let version = RwSignal::new(
         listing
             .as_ref()
@@ -4534,10 +4648,13 @@ pub fn PublishView(
     let publication_view_alive =
         StoredValue::new_local(std::rc::Rc::new(std::cell::Cell::new(true)));
     on_cleanup(move || publication_view_alive.with_value(|alive| alive.set(false)));
-    let publish_draft = RwSignal::new(PublishState {
-        archive: ArchiveSelectionState::new(auth.npub.get_untracked().unwrap_or_default()),
-        launch: LaunchMode::DownloadOnly,
-    });
+    let publish_draft = RwSignal::new(PublishState::new(
+        auth.npub.get_untracked().unwrap_or_default(),
+        LaunchMode::DownloadOnly,
+    ));
+    // Digest of the active build and whether every build has a checked file.
+    let file_hash = Signal::derive(move || publish_draft.with(PublishState::active_build_digest));
+    let builds_ready = Signal::derive(move || publish_draft.with(PublishState::all_builds_ready));
     let authoritative_edit = RwSignal::new(None::<AuthoritativeEditModel>);
     let publish_attempt = RwSignal::new(PublishAttempt::default());
     let acknowledged_removed_profile_ids = RwSignal::new(Vec::<ProfileId>::new());
@@ -4560,17 +4677,17 @@ pub fn PublishView(
 
     Effect::new(move |_| {
         let next_owner = auth.npub.get().unwrap_or_default();
-        let previous_owner = publish_draft.get_untracked().archive.owner_npub;
+        let previous_owner = publish_draft.get_untracked().archive().owner_npub.clone();
         if previous_owner != next_owner {
             publish_draft.update(|state| {
                 state
                     .invalidate_account(next_owner.clone(), ArchiveAccountFailure::AccountMismatch);
             });
-            file_hash.set(authoritative_file_hash_for_account.clone());
         }
     });
 
     if let Some(edit_listing) = listing.clone() {
+        let edit_listing_publisher = edit_listing.publisher_npub.clone();
         let mut model = AuthoritativeEditModel::new(
             edit_listing.publisher_npub.clone(),
             LaunchMode::DownloadOnly,
@@ -4593,17 +4710,19 @@ pub fn PublishView(
                         model.apply_response(&operation, response),
                         Transition::Applied(())
                     ) {
-                        let projected = preserve_edited_platforms(
-                            model.draft.clone(),
-                            parse_csv_values(&platforms_input.get_untracked()),
-                            platform_user_revision.get_untracked(),
-                        );
-                        if platform_user_revision.get_untracked() == 0 {
-                            if let LaunchMode::Launchable(tier) = &projected {
-                                platforms_input.set(tier.platforms.join(", "));
+                        let builds = model.builds.clone();
+                        let projected = model.draft.clone();
+                        let mut discarded = Vec::new();
+                        publish_draft.update(|state| {
+                            if platform_user_revision.get_untracked() == 0 {
+                                discarded = state.apply_authoritative(builds, projected);
+                                platforms_input.set(state.declared_targets().join(", "));
+                            } else {
+                                // Keep the publisher's build edits; only learn the signed digests.
+                                state.merge_existing_artifacts(&builds);
                             }
-                        }
-                        publish_draft.update(|state| state.launch = projected);
+                        });
+                        discard_selections(discarded, edit_listing_publisher.clone());
                     }
                 });
             });
@@ -4730,8 +4849,14 @@ pub fn PublishView(
                 return;
             }
         };
+        let build_row = publish_draft.with_untracked(|state| state.active_build);
         let operation = publish_draft
-            .try_update(|state| state.archive.begin_picker(request_id.clone()))
+            .try_update(|state| {
+                state
+                    .archive_of_mut(build_row)
+                    .map(|archive| archive.begin_picker(request_id.clone()))
+            })
+            .flatten()
             .unwrap_or_else(|| {
                 let mut fallback = ArchiveSelectionState::new(expected_publisher_npub.clone());
                 fallback.begin_picker(request_id.clone())
@@ -4762,7 +4887,13 @@ pub fn PublishView(
                 return;
             }
             let transition = publish_draft
-                .try_update(|state| state.apply_picker(&operation, selected))
+                .try_update(|state| {
+                    // The picker result belongs to the build that opened it.
+                    if state.active_build != build_row {
+                        return Transition::Stale;
+                    }
+                    state.apply_picker(&operation, selected)
+                })
                 .unwrap_or(Transition::Stale);
             let replaced = match transition {
                 Transition::Applied(replaced) => replaced,
@@ -4795,16 +4926,15 @@ pub fn PublishView(
                     .await;
                 }
             }
-            let Some(selection_id) = publish_draft
-                .get_untracked()
-                .archive
-                .selection
-                .map(|selection| selection.selection_id)
-            else {
+            let Some(selection_id) = publish_draft.with_untracked(|state| {
+                state
+                    .build(build_row)
+                    .and_then(|build| build.archive.selection.as_ref())
+                    .map(|selection| selection.selection_id.clone())
+            }) else {
                 is_hashing.set(false);
                 return;
             };
-            file_hash.set(None);
 
             let inspect_request_id = match archive_request_id() {
                 Ok(request_id) => request_id,
@@ -4816,9 +4946,9 @@ pub fn PublishView(
             };
             let Some(inspect_operation) = publish_draft
                 .try_update(|state| {
-                    state
-                        .archive
-                        .begin_selection_operation(inspect_request_id.clone())
+                    state.archive_of_mut(build_row).and_then(|archive| {
+                        archive.begin_selection_operation(inspect_request_id.clone())
+                    })
                 })
                 .flatten()
             else {
@@ -4833,32 +4963,21 @@ pub fn PublishView(
             })
             .await
             .map(|response| response.summary);
-            let detected_package = inspection
-                .as_ref()
-                .ok()
-                .map(|summary| match &summary.detected_format {
-                    arcadestr_core::distribution::PackageFormat::Zip => "zip",
-                    arcadestr_core::distribution::PackageFormat::TarZstd => "tar.zst",
-                    arcadestr_core::distribution::PackageFormat::TarGz => "tar.gz",
-                })
-                .map(str::to_string);
             let safe_to_hash = inspection
                 .as_ref()
                 .is_ok_and(|summary| !summary.blocking_hazards);
             let inspection_error = inspection.as_ref().err().cloned();
             let summary_transition = publish_draft
-                .try_update(|state| state.archive.apply_summary(&inspect_operation, inspection))
+                .try_update(|state| {
+                    state
+                        .archive_of_mut(build_row)
+                        .map(|archive| archive.apply_summary(&inspect_operation, inspection))
+                })
+                .flatten()
                 .unwrap_or(Transition::Stale);
             if matches!(summary_transition, Transition::Stale) {
                 is_hashing.set(false);
                 return;
-            }
-            if let Some(package_format) = detected_package {
-                publish_draft.update(|state| {
-                    if let LaunchMode::Launchable(tier) = &mut state.launch {
-                        tier.package_format.text = package_format;
-                    }
-                });
             }
             if let Some(error) = inspection_error {
                 error_message.set(Some(archive_error_message(&error)));
@@ -4878,9 +4997,9 @@ pub fn PublishView(
             };
             let Some(hash_operation) = publish_draft
                 .try_update(|state| {
-                    state
-                        .archive
-                        .begin_selection_operation(hash_request_id.clone())
+                    state.archive_of_mut(build_row).and_then(|archive| {
+                        archive.begin_selection_operation(hash_request_id.clone())
+                    })
                 })
                 .flatten()
             else {
@@ -4897,35 +5016,16 @@ pub fn PublishView(
                 selection_id: response.selection_id,
                 sha256: response.sha256,
             });
-            let hash_for_display = hashed
-                .as_ref()
-                .ok()
-                .map(|build| build.sha256.as_str().to_string());
-            if restored_artifact_hash
-                .get_untracked()
-                .as_ref()
-                .is_some_and(|expected| {
-                    hash_for_display
-                        .as_ref()
-                        .is_some_and(|actual| actual != expected)
-                })
-            {
-                publish_draft.update(|state| {
-                    state.archive.consume_success();
-                    state.launch.mark_bindings_stale();
-                });
-                error_message.set(Some("This isn't the same build file you chose before. Select the original file, or remove the build and choose a new one.".into()));
-                is_hashing.set(false);
-                return;
-            }
             let hash_error = hashed.as_ref().err().cloned();
             let transition = publish_draft
-                .try_update(|state| state.archive.apply_hash(&hash_operation, hashed))
+                .try_update(|state| {
+                    state
+                        .archive_of_mut(build_row)
+                        .map(|archive| archive.apply_hash(&hash_operation, hashed))
+                })
+                .flatten()
                 .unwrap_or(Transition::Stale);
             if matches!(transition, Transition::Applied(())) {
-                if let Some(hash) = hash_for_display {
-                    file_hash.set(Some(hash));
-                }
                 if let Some(error) = hash_error {
                     error_message.set(Some(archive_error_message(&error)));
                 }
@@ -4979,7 +5079,7 @@ pub fn PublishView(
                 false,
                 &[],
                 &None,
-                &None,
+                true,
                 "",
                 &FulfillmentMode::None,
                 "",
@@ -5012,14 +5112,8 @@ pub fn PublishView(
                             .to_string(),
                     );
                 }
-                let selection_id = draft
-                    .archive
-                    .selected_build
-                    .as_ref()
-                    .map(|build| &build.selection_id);
                 draft
-                    .launch
-                    .to_wire_result(selection_id)
+                    .launch_intent()
                     .map(|_| ())
                     .map_err(|_| {
                         "Finish the launch settings: every launch option needs a name and a program to run."
@@ -5038,7 +5132,7 @@ pub fn PublishView(
                             true,
                             &servers.get(),
                             &None,
-                            &file_hash.get(),
+                            builds_ready.get(),
                             &version.get(),
                             &fulfillment_mode.get(),
                             &operator_url.get(),
@@ -5191,7 +5285,13 @@ pub fn PublishView(
         servers: servers.get().into_iter().map(|server| server.url).collect(),
         mode: fulfillment_mode.get(),
         acquisition: acquisition_kind.get(),
-        artifact_hash: file_hash.get(),
+        builds: publish_draft.with(|state| {
+            state
+                .builds
+                .iter()
+                .map(|build| build.draft.clone())
+                .collect()
+        }),
         commercial_intent: commercial_mode.get(),
         commercial_review: commercial_review.get(),
         accepted_terms: durable_accepted_terms.get_value(),
@@ -5285,7 +5385,6 @@ pub fn PublishView(
         let epoch = restore_auth.current_auth_flow();
         let response_auth = restore_auth.clone();
         let restore_build = restore_build.clone();
-        let published_build = authoritative_file_hash_for_restore.clone();
         draft_busy.set(true);
         spawn_local(async move {
             let result = crate::tauri_bridge::invoke_publisher_recovery_state(publisher).await;
@@ -5322,8 +5421,12 @@ pub fn PublishView(
                     return;
                 }
             };
-            let had_build =
-                snapshot.artifact_hash.is_some() && snapshot.artifact_hash != published_build;
+            // A freshly selected archive is never persisted: builds without a
+            // signed file must be selected again.
+            let had_build = snapshot
+                .builds
+                .iter()
+                .any(|build| build.existing.is_none() && !build.targets.is_empty());
             title.set(snapshot.form.title);
             description.set(snapshot.form.description);
             tag_input.set(snapshot.form.tags);
@@ -5356,13 +5459,19 @@ pub fn PublishView(
                     .collect(),
             );
             published_identity.set(snapshot.identity);
-            restored_artifact_hash.set(snapshot.artifact_hash.clone());
-            file_hash.set(snapshot.artifact_hash);
+            let mut discarded = Vec::new();
             publish_draft.update(|state| {
-                state.archive.consume_success();
-                state.launch = snapshot.launch;
-                state.launch.mark_bindings_stale();
+                if snapshot.builds.is_empty() {
+                    state.launch = snapshot.launch;
+                    state.sync_launch_targets();
+                } else {
+                    discarded = state.apply_authoritative(snapshot.builds, snapshot.launch);
+                }
             });
+            discard_selections(
+                discarded,
+                publish_draft.with_untracked(|state| state.archive().owner_npub.clone()),
+            );
             commercial_mode.set(snapshot.commercial_intent);
             commercial_review.set(snapshot.commercial_review);
             commercial_approved.set(false);
@@ -5399,18 +5508,11 @@ pub fn PublishView(
     let distribution_snapshot = move || {
         let draft = publish_draft.get();
         PublishDirtySnapshot::capture(
-            &draft.archive,
-            &draft.launch,
+            &draft,
             ProviderBuildFields {
                 fulfillment_mode: format!("{:?}", fulfillment_mode.get()),
                 operator_url: (!operator_url.get().trim().is_empty()).then(|| operator_url.get()),
                 servers: servers.get().into_iter().map(|server| server.url).collect(),
-                existing_file_hash: draft
-                    .archive
-                    .selected_build
-                    .is_none()
-                    .then(|| file_hash.get())
-                    .flatten(),
                 existing_fulfillment_pubkey: fulfillment_key_for_snapshot.clone(),
                 version: (!version.get().trim().is_empty()).then(|| version.get()),
                 nip94_event_id: nip94_for_snapshot.clone(),
@@ -5787,7 +5889,6 @@ pub fn PublishView(
             operator_url: operator_url.get_untracked(),
             server_roles: server_roles.get_untracked(),
             authorize_operators: authorize_operators.get_untracked(),
-            file_hash: file_hash.get_untracked(),
             version: version.get_untracked(),
             platforms: platforms_input.get_untracked(),
             publish_state: publish_draft.get_untracked(),
@@ -5801,7 +5902,6 @@ pub fn PublishView(
             existing_fulfillment_pubkey: existing_fulfillment_key_for_submit.clone(),
             existing_campaigns: existing_campaigns_for_submit.clone(),
             existing_nip94_event_id: existing_nip94_for_submit.clone(),
-            authoritative_file_hash: authoritative_file_hash_for_submit.clone(),
         };
         let PreparedPublish { request, extension } = match build_publish_request(input) {
             Ok(prepared) => prepared,
@@ -5948,19 +6048,17 @@ pub fn PublishView(
     });
 
     on_cleanup(move || {
-        if let Some(selection) = publish_draft.get_untracked().archive.selection {
-            let expected_publisher_npub = publish_draft.get_untracked().archive.owner_npub;
-            spawn_local(async move {
-                if let Ok(request_id) = archive_request_id() {
-                    let _ = invoke_discard_archive_selection(DiscardArchiveSelectionRequest {
-                        request_id,
-                        selection_id: selection.selection_id,
-                        expected_publisher_npub,
-                    })
-                    .await;
-                }
-            });
-        }
+        let (selections, expected_publisher_npub) = publish_draft.with_untracked(|state| {
+            (
+                state
+                    .builds
+                    .iter()
+                    .filter_map(|build| build.archive.selection.clone())
+                    .collect::<Vec<_>>(),
+                state.archive().owner_npub.clone(),
+            )
+        });
+        discard_selections(selections, expected_publisher_npub);
     });
 
     let checklist = move || {
@@ -5982,7 +6080,7 @@ pub fn PublishView(
             &platforms_input.get(),
             fulfillment_enabled.get(),
             &servers.get(),
-            file_hash.get().as_deref(),
+            builds_ready.get(),
             &version.get(),
             &fulfillment_mode.get(),
             &operator_url.get(),
@@ -6271,7 +6369,7 @@ pub fn PublishView(
                 None => "Not chosen yet".to_string(),
                 Some(choice) if choice.uses_build() => {
                     let version = version.get();
-                    let build = if publish_draft.get().archive.selection.is_some() {
+                    let build = if publish_draft.get().archive().selection.is_some() {
                         "new build selected"
                     } else if file_hash.get().is_some() {
                         "current build"
@@ -6645,7 +6743,7 @@ pub fn PublishView(
                     identity.d_tag.or(identity.pending_d_tag)
                 })
                 refresh_key=Signal::derive(move || recovery_refresh.get())
-                current_build=Signal::derive(move || publish_draft.get().archive.selected_build)
+                current_build=Signal::derive(move || publish_draft.get().archive().selected_build.clone())
                 on_finished=Callback::new(move |()| {
                     publication_state.set(PublicationState::default());
                     error_message.set(None);
@@ -6949,14 +7047,25 @@ pub fn PublishView(
 
                         <Show when=move || fulfillment_enabled.get() && delivery_chosen.get()>
                             <div class="v2-create-fields">
-                                <h3 class="v2-create-subsection-title">"Your build"</h3>
+                                <h3 class="v2-create-subsection-title">"Your builds"</h3>
+                                <super::publish_launch::BuildTabs
+                                    state=publish_draft
+                                    platforms_input=platforms_input
+                                    distribution_revision=distribution_user_revision
+                                    on_remove=Callback::new(move |selection: Option<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>| {
+                                        let owner = publish_draft.with_untracked(|state| state.archive().owner_npub.clone());
+                                        discard_selections(selection.into_iter().collect(), owner);
+                                        platform_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                    })
+                                    disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
+                                />
                                 <div class="v2-create-field-pair">
                                     <div>
-                                        <span id="publish-build-label" class="v2-create-field-label">"Build file (required)"</span>
+                                        <span id="publish-build-label" class="v2-create-field-label">"File for this build (required)"</span>
                                         <button type="button" aria-labelledby="publish-build-label" aria-describedby="publish-hash-status" class="v2-create-file-button" on:click={on_select_file} disabled={move || is_hashing.get() || is_publishing.get()}>
-                                            {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive.selection.map(|selection| selection.safe_filename.as_str().to_string()).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose file (ZIP, tar.gz or tar.zst)".to_string() }) }}
+                                            {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive().selection.clone().map(|selection| selection.safe_filename.as_str().to_string()).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose file (ZIP, tar.gz or tar.zst)".to_string() }) }}
                                         </button>
-                                        <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the archive's contents and fingerprint…".to_string() } else if file_hash.get().is_some() { "Build checked.".to_string() } else { "Choose the archive players will receive.".to_string() }}</p>
+                                        <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the archive's contents and fingerprint…".to_string() } else if file_hash.get().is_some() { "Build checked.".to_string() } else { "Choose the archive players on this build's platforms will receive.".to_string() }}</p>
                                     </div>
                                     <div>
                                         <label for="publish-version" class="v2-create-field-label">"Version (required)"</label>
@@ -7276,16 +7385,23 @@ pub fn PublishView(
                             <div><dt>"Platforms / version"</dt><dd>{move || format!("{} / {}", platform_summary(&platforms_input.get()), if version.get().trim().is_empty() { "none".to_string() } else { version.get() })}</dd></div>
                             <div><dt>"Distribution"</dt><dd class="v2-create-mono-value">{move || if fulfillment_enabled.get() { format!("{} upload server(s) · service {}", servers.get().len(), if operator_url.get().trim().is_empty() { "none".to_string() } else { operator_url.get() }) } else { "None (store page only)".to_string() }}</dd></div>
                             <div><dt>"Access signed by"</dt><dd>{move || match fulfillment_mode.get() { FulfillmentMode::None => "Nobody (no build)", FulfillmentMode::Direct => "Your account", FulfillmentMode::Delegate => "Distribution service" }}</dd></div>
-                            <div><dt>"Build fingerprint (SHA-256)"</dt><dd class="v2-create-mono-value">{move || file_hash.get().map(|hash| format_sha256(&hash)).unwrap_or_else(|| "none".into())}</dd></div>
+                            <div><dt>"Build fingerprints (SHA-256)"</dt><dd class="v2-create-mono-value">{move || {
+                                let snapshot = publish_draft.get();
+                                let lines = snapshot.builds.iter().map(|build| {
+                                    let digest = crate::publish_state::BuildState::clone(build);
+                                    let label = super::publish_launch::build_label(&digest);
+                                    let mut single = snapshot.clone();
+                                    single.select_build(build.draft.row_id);
+                                    format!("{label}: {}", single.active_build_digest().map(|hash| format_sha256(&hash)).unwrap_or_else(|| "none".into()))
+                                }).collect::<Vec<_>>();
+                                if lines.is_empty() { "none".to_string() } else { lines.join(" · ") }
+                            }}</dd></div>
                             <div><dt>"Distribution key"</dt><dd class="v2-create-mono-value">{existing_fulfillment_pubkey.clone().unwrap_or_else(|| "Created when you publish, if needed".into())}</dd></div>
                             <div><dt>"Promotion links kept"</dt><dd>{existing_campaigns.len()}</dd></div>
                         </dl>
                         <super::publish_launch::PublishLaunchReview
                             state=publish_draft
                             artifact_enabled=Signal::derive(move || fulfillment_enabled.get())
-                            existing_artifact_digest=Signal::derive(move || {
-                                fulfillment_enabled.get().then(|| file_hash.get()).flatten()
-                            })
                             surfaced_warnings=surfaced_archive_warnings
                         />
                     </details>

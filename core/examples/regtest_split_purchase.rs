@@ -391,7 +391,15 @@ async fn prepare() -> Result<()> {
         tags: vec!["regtest".into()],
         images: vec![],
         servers: vec![BASE.into()],
-        file_hash: Some(file_hash.clone()),
+        artifacts: vec![arcadestr_core::adp_publish::AdpArtifactInput {
+            id: arcadestr_core::distribution::ArtifactId::parse("linux").expect("artifact ID"),
+            digest: file_hash.clone(),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![arcadestr_core::distribution::PlatformTarget {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            }],
+        }],
         version: Some("regtest-e2e-v1".into()),
         fulfillment_authorizations: vec![FulfillmentAuthorizationInput {
             root_event_id: authorization.id.to_hex(),
@@ -413,7 +421,13 @@ async fn prepare() -> Result<()> {
         .sign_with_keys(&developer)?;
     publish(&publisher, &listing).await?;
     let upload = adp
-        .upload(&signer(&developer)?, &listing, &payload)
+        .upload(
+            &signer(&developer)?,
+            &listing,
+            &arcadestr_core::distribution::Sha256Digest::parse(&file_hash)
+                .map_err(|_| anyhow!("fixture digest is not canonical"))?,
+            &payload,
+        )
         .await
         .map_err(safe_adp)?;
     ensure!(
@@ -966,6 +980,8 @@ async fn finish_purchase(
     let download = adp
         .download(
             &manifest.coordinate,
+            &arcadestr_core::distribution::Sha256Digest::parse(&manifest.file_hash)
+                .map_err(|_| anyhow!("fixture digest is not canonical"))?,
             DownloadAuth::Token(token.clone()),
             &destination,
             |_, _| {},

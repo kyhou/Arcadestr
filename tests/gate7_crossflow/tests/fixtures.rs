@@ -184,3 +184,21 @@ pub fn http() -> Arc<dyn arcadestr_core::http_client::HttpClient> {
             .expect("actual HTTP transport"),
     )
 }
+
+/// Digest of the archive file a listing's single artifact declares.
+pub fn file_digest(path: &std::path::Path) -> arcadestr_core::distribution::Sha256Digest {
+    use sha2::Digest;
+    let bytes = std::fs::read(path).expect("archive bytes");
+    arcadestr_core::distribution::Sha256Digest::parse(&hex::encode(sha2::Sha256::digest(bytes)))
+        .expect("canonical digest")
+}
+
+/// The single host-targeted artifact a fixture listing declares.
+pub fn host_artifact(digest: String) -> arcadestr_core::adp_publish::AdpArtifactInput {
+    arcadestr_core::adp_publish::AdpArtifactInput {
+        id: arcadestr_core::distribution::ArtifactId::parse("native").expect("artifact ID"),
+        digest,
+        format: arcadestr_core::distribution::PackageFormat::Zip,
+        targets: vec![arcadestr_core::distribution::host_platform()],
+    }
+}

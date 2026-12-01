@@ -776,7 +776,16 @@ fn has_more_after_page(before_count: usize, after_count: usize) -> bool {
 fn debug_mock_listings() -> Vec<GameListing> {
     let distribution_specs = || {
         vec![
-            ("file_hash".to_string(), "ab".repeat(32)),
+            (
+                "artifact".to_string(),
+                serde_json::json!({
+                    "id": "windows",
+                    "digest": "ab".repeat(32),
+                    "format": "zip",
+                    "targets": ["windows-x86_64"],
+                })
+                .to_string(),
+            ),
             ("server".to_string(), "https://example.com".to_string()),
         ]
     };

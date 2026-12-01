@@ -312,6 +312,15 @@ pub(crate) struct Case {
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
 
+/// Digest of the single artifact a fixture listing declares.
+fn listing_digest(listing: &Event) -> Result<arcadestr_core::distribution::Sha256Digest> {
+    arcadestr_core::distribution::ListingArtifacts::parse(listing.tags.iter().map(Tag::as_slice))
+        .ok()
+        .and_then(|artifacts| artifacts.artifacts.into_iter().next())
+        .map(|artifact| artifact.digest)
+        .ok_or_else(|| anyhow!("fixture listing declares no artifact"))
+}
+
 async fn setup(
     root: PathBuf,
     name: &str,
@@ -722,7 +731,15 @@ async fn setup_case(
         tags: vec![],
         images: vec![],
         servers: vec![base.clone()],
-        file_hash: Some(hash),
+        artifacts: vec![arcadestr_core::adp_publish::AdpArtifactInput {
+            id: arcadestr_core::distribution::ArtifactId::parse("linux")?,
+            digest: hash.clone(),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![arcadestr_core::distribution::PlatformTarget {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            }],
+        }],
         version: Some("refund-tests-v1".into()),
         fulfillment_authorizations: vec![FulfillmentAuthorizationInput {
             root_event_id: authorization.id.to_hex(),
@@ -730,11 +747,8 @@ async fn setup_case(
             relay_hint: None,
         }],
         acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Gated,
-        platforms: if name == "nip46-nwc-recovery" {
-            vec!["linux-x86_64".into()]
-        } else {
-            vec![]
-        },
+        // The artifact's target already declares linux-x86_64 for every case.
+        platforms: vec![],
         campaigns: vec![],
         nip94_event_id: None,
         preserved_tags: vec![],
@@ -750,7 +764,12 @@ async fn setup_case(
         .await
         .map_err(|_| anyhow!("fixture listing publication failed"))?;
     client
-        .upload(&common::signer(bob)?, &listing, &payload)
+        .upload(
+            &common::signer(bob)?,
+            &listing,
+            &arcadestr_core::distribution::Sha256Digest::parse(&hash)?,
+            &payload,
+        )
         .await
         .map_err(common::safe_adp)?;
     common::write_private(&root.join("terms.json"), &terms)?;
@@ -1224,6 +1243,7 @@ async fn run_case(mut case: Case, name: &str) -> Result<Value> {
         case.client
             .download(
                 &quote.listing_coordinate,
+                &listing_digest(&case.listing)?,
                 DownloadAuth::Nip98 { signer: &buyer },
                 &case.root.join("must-not-download.bin"),
                 |_, _| {}

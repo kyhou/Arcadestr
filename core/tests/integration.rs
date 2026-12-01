@@ -1118,7 +1118,7 @@ fn test_nip99_listing(id: &str, merchant_npub: &str, created_at: u64) -> Nip99Li
         servers: Vec::new(),
         accepted_terms: Vec::new(),
         malformed_accepted_terms_tags: Vec::new(),
-        file_hash: None,
+        artifacts: Vec::new(),
         version: None,
         fulfillment_authorizations: Vec::new(),
         malformed_fulfillment_authorization_tags: Vec::new(),

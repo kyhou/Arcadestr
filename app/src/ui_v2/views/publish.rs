@@ -1,4 +1,3 @@
-use arcadestr_core::distribution::Sha256Digest;
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
@@ -213,10 +212,6 @@ enum ListingValidityState {
     Invalid(Vec<String>),
 }
 
-fn is_valid_sha256(value: &str) -> bool {
-    Sha256Digest::parse(value).is_ok()
-}
-
 fn listing_validity(listing: &GameListing) -> ListingValidityState {
     let mut reasons = Vec::new();
     let id = listing.id.trim();
@@ -286,17 +281,18 @@ fn release_summary_state(listing: &GameListing) -> ReleaseSummaryState {
         .find(|(key, _)| key == "version")
         .map(|(_, value)| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let file_hash = listing
+    let artifacts = arcadestr_core::marketplace_discovery::artifacts_from_specs(&listing.specs);
+    let malformed_artifacts = listing
         .specs
         .iter()
-        .find(|(key, _)| key == "file_hash")
-        .map(|(_, value)| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        .filter(|(key, _)| key == "artifact")
+        .count()
+        > artifacts.len();
     let has_distribution = listing.nip94_event_id.is_some()
         || listing.specs.iter().any(|(key, _)| {
             matches!(
                 key.as_str(),
-                "server" | "fulfillment_authorization" | "file_hash" | "version"
+                "server" | "fulfillment_authorization" | "artifact" | "version"
             )
         });
     if !has_distribution {
@@ -306,12 +302,10 @@ fn release_summary_state(listing: &GameListing) -> ReleaseSummaryState {
     if version.is_none() {
         reasons.push("Managed distribution is missing a current version.".to_string());
     }
-    match file_hash.as_deref() {
-        Some(value) if is_valid_sha256(value) => {}
-        Some(_) => reasons.push("The current build SHA-256 is invalid.".to_string()),
-        None => {
-            reasons.push("Managed distribution is missing a current build SHA-256.".to_string())
-        }
+    if malformed_artifacts {
+        reasons.push("A current build has an invalid SHA-256.".to_string());
+    } else if artifacts.is_empty() {
+        reasons.push("Managed distribution has no current build.".to_string());
     }
     if reasons.is_empty() {
         ReleaseSummaryState::Current {
@@ -3074,6 +3068,16 @@ mod tests {
         );
     }
 
+    fn artifact_spec(digest: &str) -> String {
+        serde_json::json!({
+            "id": "linux",
+            "digest": digest,
+            "format": "zip",
+            "targets": ["linux-x86_64"],
+        })
+        .to_string()
+    }
+
     #[test]
     fn release_state_requires_version_and_valid_hash_only_when_configured() {
         assert_eq!(
@@ -3084,7 +3088,7 @@ mod tests {
         configured.specs = vec![
             ("server".into(), "https://distribution.example".into()),
             ("version".into(), "1.2.3".into()),
-            ("file_hash".into(), "a".repeat(64)),
+            ("artifact".into(), artifact_spec(&"a".repeat(64))),
         ];
         assert_eq!(
             release_summary_state(&configured),
@@ -3095,14 +3099,14 @@ mod tests {
         configured
             .specs
             .iter_mut()
-            .find(|(key, _)| key == "file_hash")
-            .expect("file_hash fixture exists")
-            .1 = "A".repeat(64);
+            .find(|(key, _)| key == "artifact")
+            .expect("artifact fixture exists")
+            .1 = artifact_spec(&"A".repeat(64));
         assert!(matches!(
             release_summary_state(&configured),
             ReleaseSummaryState::Invalid(_)
         ));
-        configured.specs.retain(|(key, _)| key != "file_hash");
+        configured.specs.retain(|(key, _)| key != "artifact");
         assert!(matches!(
             release_summary_state(&configured),
             ReleaseSummaryState::Invalid(_)

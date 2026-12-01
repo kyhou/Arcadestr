@@ -561,13 +561,13 @@ impl GameListing {
             .iter()
             .map(|server| ("server".to_string(), server.clone()))
             .collect::<Vec<_>>();
-        for (key, value) in [
-            ("file_hash", listing.file_hash.clone()),
-            ("version", listing.version.clone()),
-        ] {
-            if let Some(value) = value {
-                specs.push((key.to_string(), value));
+        for artifact in &listing.artifacts {
+            if let Ok(value) = serde_json::to_string(artifact) {
+                specs.push(("artifact".to_string(), value));
             }
+        }
+        if let Some(version) = listing.version.clone() {
+            specs.push(("version".to_string(), version));
         }
         for authorization in &listing.fulfillment_authorizations {
             let value = serde_json::json!({

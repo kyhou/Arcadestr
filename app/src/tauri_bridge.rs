@@ -1237,10 +1237,9 @@ pub struct PublishAdpListingRequest {
     #[serde(default)]
     pub accepted_terms: Vec<arcadestr_core::adp_settlement::AcceptedTermsRef>,
     pub file_path: Option<String>,
-    /// Opaque backend-selected build reference for the native publication path.
+    /// Per-platform builds (ADP artifacts): freshly selected or reused unchanged.
     #[serde(default)]
-    pub selected_build: Option<BuildSelectionRef>,
-    pub existing_file_hash: Option<String>,
+    pub artifacts: Vec<arcadestr_core::adp_publish_contract::ListingArtifactIntent>,
     pub existing_fulfillment_pubkey: Option<String>,
     pub version: Option<String>,
     pub acquisition: crate::models::AcquisitionPolicy,
@@ -1269,9 +1268,18 @@ pub struct UploadResponse {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct PublishServerUploadResult {
     pub server_url: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub upload: Option<UploadResponse>,
+}
+
+/// One artifact as signed into the published listing.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PublishedArtifact {
+    pub id: String,
+    pub digest: String,
 }
 
 /// Result returned by the ADP publish command.
@@ -1286,7 +1294,9 @@ pub struct PublishAdpListingResult {
     pub game_coordinate: String,
     pub acceptance_event_id: Option<String>,
     pub fulfillment_pubkey: Option<String>,
-    pub file_hash: Option<String>,
+    /// Artifacts signed into the published listing.
+    #[serde(default)]
+    pub artifacts: Vec<PublishedArtifact>,
     pub uploads: Vec<PublishServerUploadResult>,
     /// Store Page published in the same operation, when one was bundled.
     #[serde(default)]
@@ -1749,16 +1759,20 @@ pub async fn invoke_resume_publisher_operation(
     publisher: String,
     operation_id: String,
     confirm_uncertain_retry: bool,
-    selected_build: Option<BuildSelectionRef>,
+    selected_builds: Vec<(String, BuildSelectionRef)>,
 ) -> Result<serde_json::Value, PublishAdpListingError> {
-    crate::tauri_invoke::invoke_typed("resume_publisher_operation", serde_json::json!({"request":{"expected_publisher_npub":publisher,"operation_id":operation_id,"confirm_resume":true,"confirm_uncertain_retry":confirm_uncertain_retry,"selected_build":selected_build}})).await
+    let selected_builds = selected_builds
+        .into_iter()
+        .map(|(artifact_id, build)| serde_json::json!({"artifact_id": artifact_id, "build": build}))
+        .collect::<Vec<_>>();
+    crate::tauri_invoke::invoke_typed("resume_publisher_operation", serde_json::json!({"request":{"expected_publisher_npub":publisher,"operation_id":operation_id,"confirm_resume":true,"confirm_uncertain_retry":confirm_uncertain_retry,"selected_builds":selected_builds}})).await
 }
 #[cfg(feature = "web")]
 pub async fn invoke_resume_publisher_operation(
     _: String,
     _: String,
     _: bool,
-    _: Option<BuildSelectionRef>,
+    _: Vec<(String, BuildSelectionRef)>,
 ) -> Result<serde_json::Value, PublishAdpListingError> {
     Err(PublishAdpListingError::UnsupportedPlatform)
 }
@@ -3077,8 +3091,7 @@ mod tests {
             servers: vec!["https://dist.example.com".to_string()],
             accepted_terms: Vec::new(),
             file_path: None,
-            selected_build: None,
-            existing_file_hash: Some("hash".to_string()),
+            artifacts: Vec::new(),
             existing_fulfillment_pubkey: Some("delegated-key".to_string()),
             version: Some("1.0.0".to_string()),
             acquisition: crate::models::AcquisitionPolicy::TimedAccess {

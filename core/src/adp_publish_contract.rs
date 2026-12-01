@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::distribution::{LaunchProfile, PackageFormat, PlatformTarget, ProfileId};
+use crate::distribution::{ArtifactId, LaunchProfile, PackageFormat, PlatformTarget, ProfileId};
 
 /// One publisher-selected game profile and the listing targets where it is the default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,13 +13,41 @@ pub struct PublisherLaunchDefault {
     pub targets: Vec<PlatformTarget>,
 }
 
+/// One launch profile and the artifact that contains its executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublisherLaunchProfile {
+    pub artifact_id: ArtifactId,
+    pub profile: LaunchProfile,
+}
+
 /// Publisher-selected launch metadata for a listing revision.
+///
+/// Package formats and targets belong to artifacts; see [`ListingArtifactIntent`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdpLaunchTierIntent {
-    pub package_format: PackageFormat,
-    pub platforms: Vec<PlatformTarget>,
-    pub launch_profiles: Vec<LaunchProfile>,
+    pub launch_profiles: Vec<PublisherLaunchProfile>,
     pub publisher_defaults: Vec<PublisherLaunchDefault>,
+}
+
+/// Where the bytes of one published artifact come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArtifactBuildSource {
+    /// A freshly selected and hashed archive that will be uploaded.
+    Selected {
+        build: crate::archive_inspection_contract::BuildSelectionRef,
+    },
+    /// The digest already signed by the authoritative listing for this artifact.
+    Existing { digest: String },
+}
+
+/// One publisher-declared artifact of a listing revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingArtifactIntent {
+    pub id: ArtifactId,
+    pub format: PackageFormat,
+    pub targets: Vec<PlatformTarget>,
+    pub source: ArtifactBuildSource,
 }
 
 /// Additive publication fields reserved for the typed publish command.
@@ -83,12 +111,41 @@ pub enum AdpPublishValidationViolation {
     LaunchArgumentsSerialization {
         profile_id: String,
     },
-    LaunchPackageCount {
-        actual: usize,
+    MissingArtifact,
+    MalformedArtifact {
+        artifact_id: String,
+        rejection: AuthoritativeArtifactRejection,
     },
-    MalformedPackageTag,
-    UnsupportedPackageFormat {
+    UnsupportedArtifactFormat {
+        artifact_id: String,
         format: String,
+    },
+    DuplicateArtifactId {
+        artifact_id: ArtifactId,
+    },
+    DuplicateArtifactDigest {
+        digest: String,
+    },
+    EmptyArtifactTargets {
+        artifact_id: ArtifactId,
+    },
+    InvalidArtifactTarget {
+        artifact_id: String,
+        target: String,
+    },
+    NonCanonicalArtifactTarget {
+        artifact_id: String,
+        target: String,
+        canonical: String,
+    },
+    OverlappingArtifactTarget {
+        target: PlatformTarget,
+    },
+    UndeclaredArtifactTarget {
+        target: PlatformTarget,
+    },
+    UncoveredPlatformTarget {
+        target: PlatformTarget,
     },
     InvalidLaunchTagLength {
         profile_id: String,
@@ -104,6 +161,13 @@ pub enum AdpPublishValidationViolation {
     },
     DuplicateLaunchProfileId {
         profile_id: ProfileId,
+    },
+    UnknownLaunchArtifact {
+        profile_id: ProfileId,
+        artifact_id: String,
+    },
+    ArtifactWithoutGameProfile {
+        artifact_id: ArtifactId,
     },
     InvalidLaunchPlatform {
         platform: String,
@@ -138,15 +202,16 @@ pub enum AdpPublishValidationViolation {
     UncoveredLaunchDefaultTarget {
         target: PlatformTarget,
     },
-    MixedLaunchDefaultScopes,
-    LegacyLaunchDefaultForMultiplePlatforms,
+    LaunchDefaultOutsideArtifact {
+        profile_id: ProfileId,
+        target: PlatformTarget,
+    },
     DanglingLaunchDefault {
         profile_id: ProfileId,
     },
     NonGameLaunchDefault {
         profile_id: ProfileId,
     },
-    InvalidFileHash,
     InvalidCampaignPointer,
     InvalidNip94EventId,
     InvalidFulfillmentAuthorization,
@@ -160,7 +225,7 @@ pub struct LoadAuthoritativeAdpEditMetadataRequest {
     pub expected_event_id: String,
 }
 
-/// Authoritative launch metadata loaded for a listing edit.
+/// Authoritative artifact and launch metadata loaded for a listing edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "metadata", rename_all = "snake_case")]
 pub enum AuthoritativeAdpEditMetadata {
@@ -168,23 +233,40 @@ pub enum AuthoritativeAdpEditMetadata {
     Present(AuthoritativeAdpEditMetadataPresent),
 }
 
-/// Raw authoritative tags and all structured defects for a present tier.
+/// Raw authoritative tags and all structured defects for present metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthoritativeAdpEditMetadataPresent {
     pub tags: Vec<AuthoritativeAdpEditTag>,
     pub defects: Vec<AuthoritativeAdpEditDefect>,
+    /// Valid profile-to-target mappings recovered from the signed tags.
     #[serde(default)]
     pub publisher_defaults: Vec<PublisherLaunchDefault>,
+}
+
+/// A valid artifact decoded from a signed `artifact` tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthoritativeArtifact {
+    pub id: ArtifactId,
+    pub digest: String,
+    pub raw_format: String,
+    /// `None` when the signed format token is not a supported package format.
+    pub format: Option<PackageFormat>,
+    pub raw_targets: Vec<String>,
+    /// Recognized targets, normalized and deduplicated.
+    pub targets: Vec<PlatformTarget>,
 }
 
 /// One decoded tag at its original signed-event index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AuthoritativeAdpEditTag {
-    Package {
+    Artifact {
         event_tag_index: usize,
         raw: Vec<String>,
-        package_format: Option<PackageFormat>,
+        raw_artifact_id: Option<String>,
+        valid_artifact_id: Option<ArtifactId>,
+        artifact: Option<AuthoritativeArtifact>,
+        rejection: Option<AuthoritativeArtifactRejection>,
     },
     Platform {
         event_tag_index: usize,
@@ -197,6 +279,8 @@ pub enum AuthoritativeAdpEditTag {
         raw: Vec<String>,
         raw_profile_id: Option<String>,
         valid_profile_id: Option<ProfileId>,
+        raw_artifact_id: Option<String>,
+        valid_artifact_id: Option<ArtifactId>,
         profile: Option<LaunchProfile>,
         rejection: Option<AuthoritativeProfileRejection>,
     },
@@ -207,24 +291,79 @@ pub enum AuthoritativeAdpEditTag {
         valid_profile_id: Option<ProfileId>,
         raw_targets: Vec<String>,
         targets: Vec<PlatformTarget>,
-        legacy: bool,
     },
 }
 
-/// A structured parse or launch-tier policy defect.
+impl AuthoritativeAdpEditTag {
+    /// The tag's position in the signed event.
+    pub fn event_tag_index(&self) -> usize {
+        match self {
+            Self::Artifact {
+                event_tag_index, ..
+            }
+            | Self::Platform {
+                event_tag_index, ..
+            }
+            | Self::Launch {
+                event_tag_index, ..
+            }
+            | Self::LaunchDefault {
+                event_tag_index, ..
+            } => *event_tag_index,
+        }
+    }
+
+    /// The tag exactly as signed.
+    pub fn raw(&self) -> &[String] {
+        match self {
+            Self::Artifact { raw, .. }
+            | Self::Platform { raw, .. }
+            | Self::Launch { raw, .. }
+            | Self::LaunchDefault { raw, .. } => raw,
+        }
+    }
+}
+
+/// A structured parse or artifact/launch-tier policy defect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "defect", content = "details", rename_all = "snake_case")]
 pub enum AuthoritativeAdpEditDefect {
-    PackageCount {
-        actual: usize,
-        event_tag_indices: Vec<usize>,
-    },
-    MalformedPackage {
+    MissingArtifact,
+    MalformedArtifact {
         event_tag_index: usize,
+        rejection: AuthoritativeArtifactRejection,
     },
-    UnsupportedPackage {
+    UnsupportedArtifactFormat {
         event_tag_index: usize,
         raw_format: String,
+    },
+    InvalidArtifactTarget {
+        event_tag_index: usize,
+        raw_target: String,
+    },
+    NonCanonicalArtifactTarget {
+        event_tag_index: usize,
+        raw_target: String,
+        canonical: String,
+    },
+    DuplicateArtifactId {
+        artifact_id: ArtifactId,
+        event_tag_indices: Vec<usize>,
+    },
+    DuplicateArtifactDigest {
+        digest: String,
+        event_tag_indices: Vec<usize>,
+    },
+    OverlappingArtifactTarget {
+        target: PlatformTarget,
+        event_tag_indices: Vec<usize>,
+    },
+    UndeclaredArtifactTarget {
+        event_tag_index: usize,
+        target: PlatformTarget,
+    },
+    UncoveredPlatformTarget {
+        target: PlatformTarget,
     },
     MissingPlatform,
     MalformedPlatform {
@@ -251,7 +390,13 @@ pub enum AuthoritativeAdpEditDefect {
         event_tag_index: usize,
         raw_launch_type: String,
     },
-    NoValidGameProfile,
+    UnknownLaunchArtifact {
+        event_tag_index: usize,
+        artifact_id: String,
+    },
+    ArtifactWithoutGameProfile {
+        artifact_id: ArtifactId,
+    },
     MalformedLaunchDefault {
         event_tag_index: usize,
         raw_profile_id: Option<String>,
@@ -280,8 +425,10 @@ pub enum AuthoritativeAdpEditDefect {
     UncoveredLaunchDefaultTarget {
         target: PlatformTarget,
     },
-    MixedLaunchDefaultScopes {
-        event_tag_indices: Vec<usize>,
+    LaunchDefaultOutsideArtifact {
+        event_tag_index: usize,
+        profile_id: ProfileId,
+        target: PlatformTarget,
     },
     DanglingLaunchDefault {
         event_tag_index: usize,
@@ -291,6 +438,15 @@ pub enum AuthoritativeAdpEditDefect {
         event_tag_index: usize,
         profile_id: ProfileId,
     },
+}
+
+/// Exact structured reason an authoritative artifact tag was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "field", content = "reason", rename_all = "snake_case")]
+pub enum AuthoritativeArtifactRejection {
+    MissingRequiredElement,
+    ArtifactId(ProfileIdRejection),
+    Digest,
 }
 
 /// Exact structured reason an authoritative launch tag was rejected.
@@ -303,6 +459,8 @@ pub enum AuthoritativeProfileRejection {
     WorkingDir(PathRejection),
     Arguments(ArgumentRejection),
     DisplayName(DisplayNameRejection),
+    ArtifactId(ProfileIdRejection),
+    UnknownArtifact { artifact_id: String },
 }
 
 /// Structured profile-ID rejection reasons.
@@ -515,12 +673,10 @@ mod tests {
             commercial_intent: Default::default(),
             operation_id: None,
             launch_tier: Some(AdpLaunchTierIntent {
-                package_format: PackageFormat::Zip,
-                platforms: vec![PlatformTarget {
-                    os: "linux".to_owned(),
-                    arch: "x86_64".to_owned(),
+                launch_profiles: vec![PublisherLaunchProfile {
+                    artifact_id: ArtifactId::parse("linux").expect("valid artifact ID"),
+                    profile: profile(),
                 }],
-                launch_profiles: vec![profile()],
                 publisher_defaults: vec![PublisherLaunchDefault {
                     profile_id: ProfileId::parse("play").expect("valid default profile ID"),
                     targets: vec![PlatformTarget {
@@ -544,15 +700,16 @@ mod tests {
             value,
             json!({
                 "launch_tier": {
-                    "package_format": "Zip",
-                    "platforms": [{ "os": "linux", "arch": "x86_64" }],
                     "launch_profiles": [{
-                        "id": "play",
-                        "display_name": "Play",
-                        "executable": "bin/game",
-                        "working_dir": ".",
-                        "arguments": ["--safe"],
-                        "launch_type": "Game"
+                        "artifact_id": "linux",
+                        "profile": {
+                            "id": "play",
+                            "display_name": "Play",
+                            "executable": "bin/game",
+                            "working_dir": ".",
+                            "arguments": ["--safe"],
+                            "launch_type": "Game"
+                        }
                     }],
                     "publisher_defaults": [{
                         "profile_id": "play",
@@ -597,7 +754,7 @@ mod tests {
     fn hostile_executables_fail_intent_deserialization_through_a2_types() {
         for executable in ["../escape", "."] {
             let mut value = serde_json::to_value(extension()).expect("intent serializes");
-            value["launch_tier"]["launch_profiles"][0]["executable"] = json!(executable);
+            value["launch_tier"]["launch_profiles"][0]["profile"]["executable"] = json!(executable);
 
             assert!(
                 serde_json::from_value::<PublishAdpListingRequestExtension>(value).is_err(),
@@ -617,7 +774,12 @@ mod tests {
         );
 
         let mut hostile = value;
-        hostile["launch_tier"]["launch_profiles"][0]["id"] = json!("Play");
+        hostile["launch_tier"]["launch_profiles"][0]["profile"]["id"] = json!("Play");
+        assert!(
+            serde_json::from_value::<PublishAdpListingRequestExtension>(hostile.clone()).is_err()
+        );
+        hostile["launch_tier"]["launch_profiles"][0]["profile"]["id"] = json!("play");
+        hostile["launch_tier"]["launch_profiles"][0]["artifact_id"] = json!("Linux");
         assert!(serde_json::from_value::<PublishAdpListingRequestExtension>(hostile).is_err());
     }
 
@@ -746,201 +908,32 @@ mod tests {
         assert_eq!(categories.len(), errors.len());
     }
 
-    #[cfg(feature = "native")]
     #[test]
-    fn authoritative_metadata_conversion_preserves_raw_order_and_typed_profile() {
-        use crate::adp_publish::{
-            AuthoritativeLaunchMetadata, AuthoritativeLaunchTag, AuthoritativeLaunchTier,
-            DecodedLaunchDefaultTag, DecodedLaunchTag, DecodedPackageTag, DecodedPlatformTag,
-        };
-        use crate::distribution::ParsedLaunchTag;
-
-        let expected_profile = profile();
-        let source = AuthoritativeLaunchTier::Present(AuthoritativeLaunchMetadata {
-            tags: vec![
-                AuthoritativeLaunchTag::Platform(DecodedPlatformTag {
-                    event_tag_index: 3,
-                    raw: vec!["platform".to_owned(), "LINUX-x64".to_owned()],
-                    raw_platform: Some("LINUX-x64".to_owned()),
-                    target: Some(PlatformTarget {
-                        os: "linux".to_owned(),
-                        arch: "x86_64".to_owned(),
-                    }),
-                }),
-                AuthoritativeLaunchTag::Package(DecodedPackageTag {
-                    event_tag_index: 5,
-                    raw: vec!["package".to_owned(), "zip".to_owned()],
-                    package_format: Some(PackageFormat::Zip),
-                }),
-                AuthoritativeLaunchTag::Launch(DecodedLaunchTag {
-                    event_tag_index: 8,
-                    raw: vec![
-                        "launch".to_owned(),
-                        "play".to_owned(),
-                        "bin/game".to_owned(),
-                        ".".to_owned(),
-                        "[\"--safe\"]".to_owned(),
-                        "game".to_owned(),
-                        "Play".to_owned(),
-                    ],
-                    parsed: ParsedLaunchTag {
-                        raw_profile_id: Some("play".to_owned()),
-                        valid_profile_id: Some(expected_profile.id.clone()),
-                        profile: Ok(expected_profile.clone()),
-                    },
-                }),
-                AuthoritativeLaunchTag::LaunchDefault(DecodedLaunchDefaultTag {
-                    event_tag_index: 9,
-                    raw: vec!["launch_default".to_owned(), "play".to_owned()],
-                    raw_profile_id: Some("play".to_owned()),
-                    valid_profile_id: Some(expected_profile.id.clone()),
-                    raw_targets: Vec::new(),
-                    targets: Vec::new(),
-                    legacy: true,
-                }),
-            ],
-            defects: Vec::new(),
-            publisher_defaults: vec![PublisherLaunchDefault {
-                profile_id: expected_profile.id.clone(),
-                targets: vec![PlatformTarget {
-                    os: "linux".to_owned(),
-                    arch: "x86_64".to_owned(),
-                }],
+    fn artifact_intent_has_tagged_build_source() {
+        let intent = ListingArtifactIntent {
+            id: ArtifactId::parse("win").expect("valid artifact ID"),
+            format: PackageFormat::Zip,
+            targets: vec![PlatformTarget {
+                os: "windows".to_owned(),
+                arch: "x86_64".to_owned(),
             }],
-        });
-
-        let wire = AuthoritativeAdpEditMetadata::from(source);
-        let value = serde_json::to_value(&wire).expect("metadata serializes");
+            source: ArtifactBuildSource::Existing {
+                digest: "a".repeat(64),
+            },
+        };
+        let value = serde_json::to_value(&intent).expect("artifact serializes");
         assert_eq!(
             value,
             json!({
-                "state": "present",
-                "metadata": {
-                    "tags": [
-                        {
-                            "kind": "platform",
-                            "event_tag_index": 3,
-                            "raw": ["platform", "LINUX-x64"],
-                            "raw_platform": "LINUX-x64",
-                            "target": { "os": "linux", "arch": "x86_64" }
-                        },
-                        {
-                            "kind": "package",
-                            "event_tag_index": 5,
-                            "raw": ["package", "zip"],
-                            "package_format": "Zip"
-                        },
-                        {
-                            "kind": "launch",
-                            "event_tag_index": 8,
-                            "raw": [
-                                "launch", "play", "bin/game", ".", "[\"--safe\"]",
-                                "game", "Play"
-                            ],
-                            "raw_profile_id": "play",
-                            "valid_profile_id": "play",
-                            "profile": {
-                                "id": "play",
-                                "display_name": "Play",
-                                "executable": "bin/game",
-                                "working_dir": ".",
-                                "arguments": ["--safe"],
-                                "launch_type": "Game"
-                            },
-                            "rejection": null
-                        },
-                        {
-                            "kind": "launch_default",
-                            "event_tag_index": 9,
-                            "raw": ["launch_default", "play"],
-                            "raw_profile_id": "play",
-                            "valid_profile_id": "play",
-                            "raw_targets": [],
-                            "targets": [],
-                            "legacy": true
-                        }
-                    ],
-                    "defects": [],
-                    "publisher_defaults": [{
-                        "profile_id": "play",
-                        "targets": [{ "os": "linux", "arch": "x86_64" }]
-                    }]
-                }
+                "id": "win",
+                "format": "Zip",
+                "targets": [{ "os": "windows", "arch": "x86_64" }],
+                "source": { "kind": "existing", "digest": "a".repeat(64) }
             })
         );
-        let round_trip = serde_json::from_value::<AuthoritativeAdpEditMetadata>(value)
-            .expect("metadata round-trips through validated A2 fields");
-
-        assert_eq!(round_trip, wire);
-        let AuthoritativeAdpEditMetadata::Present(metadata) = round_trip else {
-            panic!("source claimed a present launch tier");
-        };
         assert_eq!(
-            metadata
-                .tags
-                .iter()
-                .map(|tag| match tag {
-                    AuthoritativeAdpEditTag::Package {
-                        event_tag_index,
-                        raw,
-                        ..
-                    }
-                    | AuthoritativeAdpEditTag::Platform {
-                        event_tag_index,
-                        raw,
-                        ..
-                    }
-                    | AuthoritativeAdpEditTag::Launch {
-                        event_tag_index,
-                        raw,
-                        ..
-                    }
-                    | AuthoritativeAdpEditTag::LaunchDefault {
-                        event_tag_index,
-                        raw,
-                        ..
-                    } => (*event_tag_index, raw.clone()),
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                (3, vec!["platform".to_owned(), "LINUX-x64".to_owned()]),
-                (5, vec!["package".to_owned(), "zip".to_owned()]),
-                (
-                    8,
-                    vec![
-                        "launch".to_owned(),
-                        "play".to_owned(),
-                        "bin/game".to_owned(),
-                        ".".to_owned(),
-                        "[\"--safe\"]".to_owned(),
-                        "game".to_owned(),
-                        "Play".to_owned(),
-                    ]
-                ),
-                (9, vec!["launch_default".to_owned(), "play".to_owned()]),
-            ]
+            serde_json::from_value::<ListingArtifactIntent>(value).expect("round-trips"),
+            intent
         );
-        assert_eq!(
-            metadata.publisher_defaults,
-            vec![PublisherLaunchDefault {
-                profile_id: expected_profile.id.clone(),
-                targets: vec![PlatformTarget {
-                    os: "linux".to_owned(),
-                    arch: "x86_64".to_owned(),
-                }],
-            }]
-        );
-        assert!(matches!(
-            &metadata.tags[2],
-            AuthoritativeAdpEditTag::Launch {
-                raw_profile_id: Some(raw_profile_id),
-                valid_profile_id: Some(profile_id),
-                profile: Some(profile),
-                rejection: None,
-                ..
-            } if raw_profile_id == "play"
-                && profile_id == &expected_profile.id
-                && profile == &expected_profile
-        ));
     }
 }

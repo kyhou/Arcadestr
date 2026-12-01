@@ -726,12 +726,18 @@ fn technical_fields(listing: &GameListing) -> Vec<(String, String)> {
             listing.platforms.join(", "),
         ));
     }
-    for (key, label) in [
-        ("version", "Version"),
-        ("sha256", "File hash"),
-        ("hash", "File hash"),
-        ("server", "Distribution provider"),
-    ] {
+    for artifact in arcadestr_core::marketplace_discovery::artifacts_from_specs(&listing.specs) {
+        let targets = if artifact.targets.is_empty() {
+            artifact.id.clone()
+        } else {
+            artifact.targets.join(", ")
+        };
+        fields.push((
+            format!("Build for {targets}"),
+            format!("{} · SHA-256 {}", artifact.format, artifact.digest),
+        ));
+    }
+    for (key, label) in [("version", "Version"), ("server", "Distribution provider")] {
         if let Some((_, value)) = listing.specs.iter().find(|(spec_key, value)| {
             spec_key.eq_ignore_ascii_case(key) && !value.trim().is_empty()
         }) {
@@ -821,11 +827,7 @@ fn detail_commerce(listing: &GameListing) -> Option<GameDetailCommerce> {
             .find(|(key, _)| key == "version")
             .map(|(_, value)| value.clone()),
         distribution_available: listing.specs.iter().any(|(key, _)| key == "server"),
-        file_hash: listing
-            .specs
-            .iter()
-            .find(|(key, _)| matches!(key.as_str(), "sha256" | "hash"))
-            .map(|(_, value)| value.clone()),
+        artifacts: arcadestr_core::marketplace_discovery::artifacts_from_specs(&listing.specs),
     })
 }
 
@@ -3612,7 +3614,16 @@ mod tests {
         listing.specs = vec![
             ("version".into(), "2.0.0".into()),
             ("server".into(), "https://dist.example.org".into()),
-            ("sha256".into(), "aa".repeat(32)),
+            (
+                "artifact".into(),
+                serde_json::json!({
+                    "id": "linux",
+                    "digest": "aa".repeat(32),
+                    "format": "zip",
+                    "targets": ["linux-x86_64"],
+                })
+                .to_string(),
+            ),
         ];
         let commerce = detail_commerce(&listing).expect("canonical listing");
         assert_eq!(commerce.price_sats, 42_000);
@@ -3620,8 +3631,12 @@ mod tests {
         assert_eq!(commerce.version.as_deref(), Some("2.0.0"));
         assert!(commerce.distribution_available);
         assert_eq!(
-            commerce.file_hash.as_deref(),
-            Some("aa".repeat(32).as_str())
+            commerce
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.digest.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aa".repeat(32).as_str()]
         );
     }
 }

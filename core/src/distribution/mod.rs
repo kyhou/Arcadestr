@@ -1,11 +1,17 @@
 // Protocol-neutral distribution domain types and boundary validation.
 
+pub mod artifact;
 pub mod domain;
 pub mod errors;
 pub mod listing;
 pub mod platform;
 pub mod validation;
 
+pub use artifact::{
+    canonical_target, package_format_token, parse_artifact_tag, parse_package_format, ArtifactId,
+    ArtifactRejection, ArtifactSelectionError, ArtifactSetError, DiscardedArtifact,
+    ListingArtifact, ListingArtifacts, ParsedArtifactTag,
+};
 pub use domain::{
     ArtifactSource, DiscardedProfile, GameCoordinate, LaunchProfile, LaunchType, PackageFormat,
     PlatformEligibility, PlatformTarget, ProfileId, RelativePath, ResolveOutcome, ResolvedArtifact,

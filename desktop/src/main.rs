@@ -1846,6 +1846,7 @@ async fn reinstall_retained_package_with_id<R: tauri::Runtime>(
         game_coordinate: package.game_coordinate.clone(),
         installation_root: final_root.clone(),
         package_digest: package.package_digest.clone(),
+        artifact_id: package.artifact_id.clone(),
         package_format: package.package_format.clone(),
         resolved_target: package.reinstall.resolved_target.clone(),
         raw_event_json: package.reinstall.raw_event_json.clone(),
@@ -2613,6 +2614,7 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
                 let requested_profiles = plan.launch_profiles.iter().collect::<Vec<_>>();
                 if existing.installation.package_digest == plan.artifact.digest
                     && existing.installation.package_format == plan.artifact.package_format
+                    && existing.installation.artifact_id == plan.artifact.id
                     && existing.installation.raw_event_json == plan.source_event_json
                     && existing.installation.resolved_target == host
                     && existing_profiles == requested_profiles
@@ -2721,6 +2723,7 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
         game_coordinate: coordinate.clone(),
         installation_root: final_root.clone(),
         package_digest: plan.artifact.digest.clone(),
+        artifact_id: plan.artifact.id.clone(),
         package_format: plan.artifact.package_format.clone(),
         resolved_target: host,
         raw_event_json: plan.source_event_json,
@@ -2921,6 +2924,7 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
             package_id,
             package_path: package_path.clone(),
             package_digest: verified.digest().clone(),
+            artifact_id: installation.artifact_id.clone(),
             package_format: verified.format().clone(),
             reinstall: RetainedPackageReinstallSnapshot {
                 raw_event_json: installation.raw_event_json.clone(),
@@ -3969,12 +3973,14 @@ mod install_game_tests {
         let event = EventBuilder::new(Kind::Custom(30402), "listing")
             .tags([
                 Tag::parse(["d", d_tag]).expect("d tag"),
-                Tag::parse(["file_hash", &digest]).expect("file hash tag"),
                 Tag::parse(["server", "https://dist.example.com"]).expect("server tag"),
-                Tag::parse(["package", "zip"]).expect("package tag"),
                 Tag::parse(["platform", "linux-x86_64"]).expect("platform tag"),
-                Tag::parse(["launch", "play", "bin/game", ".", "[]", "game", "Play"])
-                    .expect("launch tag"),
+                Tag::parse(["artifact", "native", &digest, "zip", "linux-x86_64"])
+                    .expect("artifact tag"),
+                Tag::parse([
+                    "launch", "play", "bin/game", ".", "[]", "game", "Play", "native",
+                ])
+                .expect("launch tag"),
             ])
             .sign_with_keys(&keys)
             .expect("listing should sign");
@@ -3995,6 +4001,8 @@ mod install_game_tests {
                 game_coordinate: format!("30402:{}:{d_tag}", keys.public_key().to_hex()),
                 installation_root: std::env::temp_dir().join(d_tag),
                 package_digest: Sha256Digest::parse(&digest).expect("digest"),
+                artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                    .expect("artifact ID"),
                 package_format: PackageFormat::Zip,
                 resolved_target: PlatformTarget {
                     os: "linux".to_string(),
@@ -4039,6 +4047,8 @@ mod install_game_tests {
                 package_id: RetainedPackageId::generate(),
                 package_path: retained_directory.join("package.bin"),
                 package_digest: installation.package_digest.clone(),
+                artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                    .expect("artifact ID"),
                 package_format: installation.package_format.clone(),
                 reinstall: RetainedPackageReinstallSnapshot {
                     raw_event_json: installation.raw_event_json.clone(),
@@ -4146,9 +4156,8 @@ mod install_game_tests {
             .tags([
                 Tag::custom(TagKind::d(), [listing_id]),
                 Tag::custom(TagKind::custom("server"), [server_url]),
-                Tag::custom(TagKind::custom("file_hash"), [install_fixture_digest()]),
+                native_artifact_tag(&install_fixture_digest()),
                 Tag::custom(TagKind::custom("version"), [version]),
-                Tag::custom(TagKind::custom("package"), ["zip"]),
                 Tag::custom(
                     TagKind::custom("platform"),
                     [format!(
@@ -4166,6 +4175,7 @@ mod install_game_tests {
                     "game",
                     "Play",
                 ])
+                    "native",
                 .expect("launch tag"),
             ])
             .custom_created_at(Timestamp::from(1_700_000_100))
@@ -4183,9 +4193,8 @@ mod install_game_tests {
         let mut tags = vec![
             Tag::custom(TagKind::d(), [listing_id]),
             Tag::custom(TagKind::custom("server"), [server_url]),
-            Tag::custom(TagKind::custom("file_hash"), [install_fixture_digest()]),
+            native_artifact_tag(&install_fixture_digest()),
             Tag::custom(TagKind::custom("version"), ["1.0.0"]),
-            Tag::custom(TagKind::custom("package"), ["zip"]),
             Tag::custom(
                 TagKind::custom("platform"),
                 [format!(
@@ -4203,6 +4212,7 @@ mod install_game_tests {
                 "game",
                 "Play",
             ])
+                "native",
             .expect("launch tag"),
         ];
         tags.push(Tag::custom(
@@ -4300,6 +4310,19 @@ mod install_game_tests {
     }
 
     async fn sha256_hex(bytes: &[u8]) -> String {
+    /// The single artifact every host-targeted fixture listing declares.
+    fn native_artifact_tag(digest: &str) -> Tag {
+        Tag::custom(
+            TagKind::custom("artifact"),
+            [
+                "native".to_string(),
+                digest.to_string(),
+                "zip".to_string(),
+                format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            ],
+        )
+    }
+
         let path = unique_test_path("install-game-hash", "bin");
         tokio::fs::write(&path, bytes)
             .await
@@ -4312,9 +4335,8 @@ mod install_game_tests {
             .tags([
                 Tag::custom(TagKind::d(), [listing_id]),
                 Tag::custom(TagKind::custom("server"), ["https://dist.example.com"]),
-                Tag::custom(TagKind::custom("file_hash"), [digest]),
+                native_artifact_tag(&digest),
                 Tag::custom(TagKind::custom("version"), ["1.0.0"]),
-                Tag::custom(TagKind::custom("package"), ["zip"]),
                 Tag::custom(
                     TagKind::custom("platform"),
                     [format!(
@@ -4332,6 +4354,7 @@ mod install_game_tests {
                     "game",
                     "Play",
                 ])
+                    "native",
                 .expect("launch tag"),
                 Tag::custom(TagKind::custom("acquisition"), ["public"]),
             ])
@@ -4356,6 +4379,8 @@ mod install_game_tests {
                 .join("retained-packages")
                 .join(format!("{}.package", package_id.as_str())),
             package_digest: plan.artifact.digest,
+            artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                .expect("artifact ID"),
             package_format: plan.artifact.package_format,
             reinstall: RetainedPackageReinstallSnapshot {
                 raw_event_json: plan.source_event_json,
@@ -4504,6 +4529,8 @@ mod install_game_tests {
                     game_coordinate: coordinate.clone(),
                     installation_root: failed_root,
                     package_digest: package.package_digest.clone(),
+                    artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                        .expect("artifact ID"),
                     package_format: package.package_format.clone(),
                     resolved_target: package.reinstall.resolved_target.clone(),
                     raw_event_json: package.reinstall.raw_event_json.clone(),
@@ -4601,6 +4628,8 @@ mod install_game_tests {
                     game_coordinate: coordinate.clone(),
                     installation_root: failed_root,
                     package_digest: package.package_digest.clone(),
+                    artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                        .expect("artifact ID"),
                     package_format: package.package_format.clone(),
                     resolved_target: package.reinstall.resolved_target.clone(),
                     raw_event_json: package.reinstall.raw_event_json.clone(),
@@ -5023,7 +5052,10 @@ mod install_game_tests {
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
         let encoded_coordinate = urlencoding::encode(&coordinate);
-        let download_url = format!("{server_url}/game/{encoded_coordinate}");
+        let download_url = format!(
+            "{server_url}/game/{encoded_coordinate}/{}",
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5061,7 +5093,10 @@ mod install_game_tests {
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
         let encoded_coordinate = urlencoding::encode(&coordinate);
-        let download_url = format!("{server_url}/game/{encoded_coordinate}");
+        let download_url = format!(
+            "{server_url}/game/{encoded_coordinate}/{}",
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5104,7 +5139,11 @@ mod install_game_tests {
         let file_hash = sha256_hex(artifact_bytes).await;
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, name);
-        let download_url = format!("{server_url}/game/{}", urlencoding::encode(&coordinate));
+        let download_url = format!(
+            "{server_url}/game/{}/{}",
+            urlencoding::encode(&coordinate),
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(&buyer, test_db(name).await, Arc::new(http.clone())).await;
         state.auth.lock().await.disconnect();
@@ -5175,7 +5214,11 @@ mod install_game_tests {
         let file_hash = sha256_hex(artifact_bytes).await;
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, name);
-        let download_url = format!("{server_url}/game/{}", urlencoding::encode(&coordinate));
+        let download_url = format!(
+            "{server_url}/game/{}/{}",
+            urlencoding::encode(&coordinate),
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(&buyer, test_db(name).await, Arc::new(http.clone())).await;
         state.auth.lock().await.disconnect();
@@ -5226,7 +5269,11 @@ mod install_game_tests {
         let file_hash = sha256_hex(artifact_bytes).await;
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
-        let download_url = format!("{server_url}/game/{}", urlencoding::encode(&coordinate));
+        let download_url = format!(
+            "{server_url}/game/{}/{}",
+            urlencoding::encode(&coordinate),
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5287,7 +5334,11 @@ mod install_game_tests {
             let artifact_bytes = listing_id.as_bytes();
             let file_hash = sha256_hex(artifact_bytes).await;
             let coordinate = coordinate(&merchant, listing_id);
-            let download_url = format!("{server_url}/game/{}", urlencoding::encode(&coordinate));
+            let download_url = format!(
+                "{server_url}/game/{}/{}",
+                urlencoding::encode(&coordinate),
+                install_fixture_digest()
+            );
             let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
             let state =
                 app_state_with_http(&buyer, test_db(listing_id).await, Arc::new(http.clone()))
@@ -5327,7 +5378,11 @@ mod install_game_tests {
         let file_hash = sha256_hex(artifact_bytes).await;
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
-        let download_url = format!("{server_url}/game/{}", urlencoding::encode(&coordinate));
+        let download_url = format!(
+            "{server_url}/game/{}/{}",
+            urlencoding::encode(&coordinate),
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5361,11 +5416,14 @@ mod install_game_tests {
         let listing_id = "ratio-rejected";
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
-        let download_url = format!("{server_url}/game/{}", urlencoding::encode(&coordinate));
         let bytes = std::fs::read(install_fixture_path().with_file_name("ratio-bomb.zip"))
             .expect("ratio fixture");
         let digest = sha256_hex(&bytes).await;
         let http = MockHttpClient::new();
+        let download_url = format!(
+            "{server_url}/game/{}/{digest}",
+            urlencoding::encode(&coordinate)
+        );
         http.state
             .lock()
             .expect("mock state")
@@ -5384,9 +5442,9 @@ mod install_game_tests {
         let tags = template
             .tags
             .iter()
-            .filter(|tag| tag.as_slice()[0] != "file_hash")
+            .filter(|tag| tag.as_slice()[0] != "artifact")
             .cloned()
-            .chain([Tag::custom(TagKind::custom("file_hash"), [digest])]);
+            .chain([native_artifact_tag(&digest)]);
         let fetcher = StaticFreshListingFetcher {
             event: EventBuilder::new(Kind::Custom(30402), "")
                 .tags(tags)
@@ -5444,7 +5502,10 @@ mod install_game_tests {
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
         let encoded_coordinate = urlencoding::encode(&coordinate);
-        let download_url = format!("{server_url}/game/{encoded_coordinate}?token=token-path-a");
+        let download_url = format!(
+            "{server_url}/game/{encoded_coordinate}/{}?token=token-path-a",
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5557,7 +5618,10 @@ mod install_game_tests {
         let server_url = "https://dist.example.com";
         let coordinate = coordinate(&merchant, listing_id);
         let encoded_coordinate = urlencoding::encode(&coordinate);
-        let download_url = format!("{server_url}/game/{encoded_coordinate}");
+        let download_url = format!(
+            "{server_url}/game/{encoded_coordinate}/{}",
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&download_url, artifact_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5605,7 +5669,10 @@ mod install_game_tests {
         let coordinate = coordinate(&merchant, listing_id);
         let encoded_coordinate = urlencoding::encode(&coordinate);
         let stale_download_url = format!("{stale_server_url}/game/{encoded_coordinate}");
-        let fresh_download_url = format!("{fresh_server_url}/game/{encoded_coordinate}");
+        let fresh_download_url = format!(
+            "{fresh_server_url}/game/{encoded_coordinate}/{}",
+            install_fixture_digest()
+        );
         let http = MockHttpClient::new().with_download_response(&fresh_download_url, fresh_bytes);
         let state = app_state_with_http(
             &buyer,
@@ -5629,7 +5696,7 @@ mod install_game_tests {
         stale_listing.download_url = stale_download_url.clone();
         stale_listing.specs = vec![
             ("server".to_string(), stale_server_url.to_string()),
-            ("file_hash".to_string(), "stale-hash".to_string()),
+            ("artifact".to_string(), "stale-artifact".to_string()),
         ];
 
         install_game_with_fetcher(
@@ -6241,7 +6308,7 @@ mod task4_tests {
             servers: Vec::new(),
             accepted_terms: Vec::new(),
             malformed_accepted_terms_tags: Vec::new(),
-            file_hash: None,
+            artifacts: Vec::new(),
             version: None,
             fulfillment_authorizations: Vec::new(),
             malformed_fulfillment_authorization_tags: Vec::new(),

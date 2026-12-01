@@ -30,7 +30,7 @@ fn listing(
         tags: vec!["game".into()],
         images: vec![],
         servers: servers.to_vec(),
-        file_hash: Some(hex::encode(Sha256::digest(bytes))),
+        artifacts: vec![fixtures::host_artifact(hex::encode(Sha256::digest(bytes)))],
         version: Some("1".into()),
         fulfillment_authorizations: vec![],
         acquisition: policy,
@@ -136,12 +136,12 @@ async fn publisher_registration_public_and_timed_access_use_actual_servers_and_n
             .await;
         } else {
             client_a
-                .upload(&signer, &sale, &path)
+                .upload(&signer, &sale, &fixtures::file_digest(&path), &path)
                 .await
                 .expect("actual upload A");
         }
         client_b
-            .upload(&signer, &sale, &path)
+            .upload(&signer, &sale, &fixtures::file_digest(&path), &path)
             .await
             .expect("actual upload B");
         let coordinate = format!("30402:{}:{id}", developer.public_key());
@@ -149,6 +149,7 @@ async fn publisher_registration_public_and_timed_access_use_actual_servers_and_n
         let download = client_a
             .download(
                 &coordinate,
+                &fixtures::file_digest(&path),
                 DownloadAuth::Nip98 {
                     signer: &buyer_signer,
                 },
@@ -175,7 +176,7 @@ async fn publisher_registration_public_and_timed_access_use_actual_servers_and_n
         // ADP-01 §Access evaluation: public and active timed access serve
         // anonymous requests; gated, expired and upcoming policies grant no
         // anonymous access and answer 401.
-        let game_path = format!("/game/{}", coordinate.replace(':', "%3A"));
+        let game_path = format!("/game/{}/{file_hash}", coordinate.replace(':', "%3A"));
         let anonymous = reqwest::get(format!("{}{game_path}", a.url))
             .await
             .expect("anonymous local request");

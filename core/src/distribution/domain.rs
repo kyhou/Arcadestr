@@ -17,6 +17,8 @@ pub struct ResolvedInstallPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedArtifact {
+    /// The listing build slot selected for the resolved target.
+    pub id: super::artifact::ArtifactId,
     pub digest: Sha256Digest,
     pub package_format: PackageFormat,
     pub sources: Vec<ArtifactSource>,
@@ -319,6 +321,7 @@ mod tests {
                 d_tag: "game".to_owned(),
             },
             artifact: ResolvedArtifact {
+                id: crate::distribution::ArtifactId::parse("win").expect("valid artifact ID"),
                 digest: Sha256Digest::parse(&"a".repeat(64)).expect("valid digest"),
                 package_format: PackageFormat::Zip,
                 sources: vec![ArtifactSource::Adp {
@@ -356,6 +359,7 @@ mod tests {
                     "d_tag": "game"
                 }},
                 "artifact": {{
+                    "id": "win",
                     "digest": "{digest}",
                     "package_format": "Zip",
                     "sources": [{{"Adp": {{"base_url": "https://dist.example.com"}}}}]

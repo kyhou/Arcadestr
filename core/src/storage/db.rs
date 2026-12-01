@@ -185,6 +185,8 @@ const MIGRATION_27_PROFILE_METADATA: &str =
     include_str!("../../migrations/027_profile_metadata_events.sql");
 const MIGRATION_28_REFUND_ADDRESS_PREFERENCES: &str =
     include_str!("../../migrations/028_refund_address_preferences.sql");
+const MIGRATION_29_INSTALLATION_ARTIFACT_IDS: &str =
+    include_str!("../../migrations/029_installation_artifact_ids.sql");
 
 #[cfg(test)]
 const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
@@ -275,6 +277,11 @@ const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
         28,
         "028_refund_address_preferences.sql",
         MIGRATION_28_REFUND_ADDRESS_PREFERENCES,
+    ),
+    (
+        29,
+        "029_installation_artifact_ids.sql",
+        MIGRATION_29_INSTALLATION_ARTIFACT_IDS,
     ),
 ];
 
@@ -397,6 +404,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         name: "028_refund_address_preferences.sql",
         sql: MIGRATION_28_REFUND_ADDRESS_PREFERENCES,
+    },
+    Migration {
+        name: "029_installation_artifact_ids.sql",
+        sql: MIGRATION_29_INSTALLATION_ARTIFACT_IDS,
     },
 ];
 

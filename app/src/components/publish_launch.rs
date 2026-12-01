@@ -9,19 +9,19 @@ use arcadestr_core::adp_publish_contract::{
 };
 use arcadestr_core::archive_inspection_contract::{
     ArchiveCandidate, ArchiveCandidateConfidence, ArchiveCandidateReason, ArchiveEntryKind,
-    ArchiveHazardCategory, ArchiveHazardDetail, ArchivePage, ArchivePageRequest,
-    ArchivePathRuleCode, ArchiveSearch, ArchiveSelectionId, ArchiveWarningCategory,
-    ArchiveWarningDetail, QueryArchiveCandidatesRequest, QueryArchiveFilesRequest,
-    QueryArchiveHazardsRequest, QueryArchiveWarningsRequest, QueryArchiveWorkingDirectoriesRequest,
-    SelectableArchiveFile, SelectableWorkingDirectory,
+    ArchiveFileSelection, ArchiveHazardCategory, ArchiveHazardDetail, ArchivePage,
+    ArchivePageRequest, ArchivePathRuleCode, ArchiveSearch, ArchiveSelectionId,
+    ArchiveWarningCategory, ArchiveWarningDetail, QueryArchiveCandidatesRequest,
+    QueryArchiveFilesRequest, QueryArchiveHazardsRequest, QueryArchiveWarningsRequest,
+    QueryArchiveWorkingDirectoriesRequest, SelectableArchiveFile, SelectableWorkingDirectory,
 };
 use arcadestr_core::distribution::{
     parse_platform_tag, LaunchType, NoLaunchTierReason, PackageFormat, WorkingDir,
 };
 
 use crate::publish_state::{
-    ArchiveSelectionState, AuthoritativeEditModel, AuthoritativeEditState, DefectReviewState,
-    DraftRowId, LaunchMode, ProfileDraftError, PublishState,
+    AuthoritativeEditModel, AuthoritativeEditState, BuildState, DefectReviewState, DraftRowId,
+    LaunchMode, ProfileDraftError, PublishState, MAX_BUILDS,
 };
 use crate::tauri_bridge::{
     invoke_query_archive_candidates, invoke_query_archive_files, invoke_query_archive_hazards,
@@ -144,32 +144,102 @@ fn format_indices(indices: &[usize]) -> String {
 
 fn defect_copy(defect: &AuthoritativeAdpEditDefect) -> (String, &'static str) {
     match defect {
-        AuthoritativeAdpEditDefect::PackageCount {
-            actual,
-            event_tag_indices,
+        AuthoritativeAdpEditDefect::MissingArtifact => (
+            "No valid build is declared; listing-level defect".to_string(),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::MalformedArtifact {
+            event_tag_index,
+            rejection,
         } => (
             format!(
-                "Package count is {actual}; exactly one is required ({})",
-                format_indices(event_tag_indices)
-            ),
-            "publish-launch-package",
-        ),
-        AuthoritativeAdpEditDefect::MalformedPackage { event_tag_index } => (
-            format!(
-                "Malformed package at {}",
+                "Malformed build ({rejection:?}) at {}",
                 format_indices(&[*event_tag_index])
             ),
-            "publish-launch-package",
+            "publish-launch-builds",
         ),
-        AuthoritativeAdpEditDefect::UnsupportedPackage {
+        AuthoritativeAdpEditDefect::UnsupportedArtifactFormat {
             event_tag_index,
             raw_format,
         } => (
             format!(
-                "Unsupported package {raw_format:?} at {}",
+                "Unsupported package format {raw_format:?} at {}",
                 format_indices(&[*event_tag_index])
             ),
-            "publish-launch-package",
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::InvalidArtifactTarget {
+            event_tag_index,
+            raw_target,
+        } => (
+            format!(
+                "Invalid build target {raw_target:?} at {}",
+                format_indices(&[*event_tag_index])
+            ),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::NonCanonicalArtifactTarget {
+            event_tag_index,
+            raw_target,
+            canonical,
+        } => (
+            format!(
+                "Noncanonical build target {raw_target:?}; use {canonical:?} ({})",
+                format_indices(&[*event_tag_index])
+            ),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::DuplicateArtifactId {
+            artifact_id,
+            event_tag_indices,
+        } => (
+            format!(
+                "Build ID {:?} is declared more than once at {}",
+                artifact_id.as_str(),
+                format_indices(event_tag_indices)
+            ),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::DuplicateArtifactDigest {
+            digest,
+            event_tag_indices,
+        } => (
+            format!(
+                "Two builds declare the same file {digest} at {}",
+                format_indices(event_tag_indices)
+            ),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::OverlappingArtifactTarget {
+            target,
+            event_tag_indices,
+        } => (
+            format!(
+                "Target {}-{} is claimed by more than one build at {}",
+                target.os,
+                target.arch,
+                format_indices(event_tag_indices)
+            ),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::UndeclaredArtifactTarget {
+            event_tag_index,
+            target,
+        } => (
+            format!(
+                "Build target {}-{} is not a listed platform ({})",
+                target.os,
+                target.arch,
+                format_indices(&[*event_tag_index])
+            ),
+            "publish-launch-builds",
+        ),
+        AuthoritativeAdpEditDefect::UncoveredPlatformTarget { target } => (
+            format!(
+                "Platform {}-{} has no build; listing-level defect",
+                target.os, target.arch
+            ),
+            "publish-launch-builds",
         ),
         AuthoritativeAdpEditDefect::MissingPlatform => (
             "No platform tag; listing-level defect".to_string(),
@@ -236,8 +306,18 @@ fn defect_copy(defect: &AuthoritativeAdpEditDefect) -> (String, &'static str) {
             ),
             "publish-launch-profiles",
         ),
-        AuthoritativeAdpEditDefect::NoValidGameProfile => (
-            "No valid game profile; listing-level defect".to_string(),
+        AuthoritativeAdpEditDefect::UnknownLaunchArtifact {
+            event_tag_index,
+            artifact_id,
+        } => (
+            format!(
+                "Launch profile names unknown build {artifact_id:?} ({})",
+                format_indices(&[*event_tag_index])
+            ),
+            "publish-launch-profiles",
+        ),
+        AuthoritativeAdpEditDefect::ArtifactWithoutGameProfile { artifact_id } => (
+            format!("Build {:?} has no valid game profile", artifact_id.as_str()),
             "publish-launch-profiles",
         ),
         AuthoritativeAdpEditDefect::MalformedLaunchDefault {
@@ -314,10 +394,17 @@ fn defect_copy(defect: &AuthoritativeAdpEditDefect) -> (String, &'static str) {
             ),
             "publish-launch-profiles",
         ),
-        AuthoritativeAdpEditDefect::MixedLaunchDefaultScopes { event_tag_indices } => (
+        AuthoritativeAdpEditDefect::LaunchDefaultOutsideArtifact {
+            event_tag_index,
+            profile_id,
+            target,
+        } => (
             format!(
-                "Legacy global and target-scoped Automatic Play claims are mixed at {}",
-                format_indices(event_tag_indices)
+                "Automatic Play profile {:?} is not part of the {}-{} build ({})",
+                profile_id.as_str(),
+                target.os,
+                target.arch,
+                format_indices(&[*event_tag_index])
             ),
             "publish-launch-profiles",
         ),
@@ -354,6 +441,10 @@ fn profile_rejection_copy(rejection: &AuthoritativeProfileRejection) -> String {
         AuthoritativeProfileRejection::WorkingDir(reason) => format!("working dir: {reason:?}"),
         AuthoritativeProfileRejection::Arguments(reason) => format!("arguments: {reason:?}"),
         AuthoritativeProfileRejection::DisplayName(reason) => format!("display name: {reason:?}"),
+        AuthoritativeProfileRejection::ArtifactId(reason) => format!("build ID: {reason:?}"),
+        AuthoritativeProfileRejection::UnknownArtifact { artifact_id } => {
+            format!("unknown build {artifact_id:?}")
+        }
     }
 }
 
@@ -471,7 +562,7 @@ fn warning_copy(detail: &ArchiveWarningDetail) -> String {
 }
 
 fn hazard_categories(state: &PublishState) -> Vec<(ArchiveHazardCategory, &'static str, u64)> {
-    let Some(summary) = state.archive.summary.as_ref() else {
+    let Some(summary) = state.archive().summary.as_ref() else {
         return Vec::new();
     };
     let counts = &summary.counts.hazards;
@@ -523,7 +614,7 @@ fn hazard_categories(state: &PublishState) -> Vec<(ArchiveHazardCategory, &'stat
 }
 
 fn warning_categories(state: &PublishState) -> Vec<(ArchiveWarningCategory, &'static str, u64)> {
-    let Some(summary) = state.archive.summary.as_ref() else {
+    let Some(summary) = state.archive().summary.as_ref() else {
         return Vec::new();
     };
     let counts = &summary.counts.warnings;
@@ -544,46 +635,42 @@ fn warning_categories(state: &PublishState) -> Vec<(ArchiveWarningCategory, &'st
     .collect()
 }
 
-fn selected_platforms(state: &PublishState, platforms_input: &str) -> Vec<String> {
-    match &state.launch {
-        LaunchMode::Launchable(tier) => tier.platforms.clone(),
-        LaunchMode::DownloadOnly => platforms_input
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .collect(),
-    }
+/// Targets of the active build: the platform editor edits one build at a time.
+fn active_build_targets(state: &PublishState) -> Vec<String> {
+    state.active().draft.targets.clone()
 }
 
-/// Switch between download-only and launchable, keeping the declared targets
-/// and the detected package format. Returns whether the mode changed.
+/// Applies a new target list to the active build and mirrors the listing's
+/// declared platforms into the legacy comma-separated field.
+fn set_active_build_targets(
+    state: RwSignal<PublishState>,
+    platforms_input: RwSignal<String>,
+    targets: Vec<String>,
+) {
+    state.update(|state| {
+        let row = state.active_build;
+        state.set_build_targets(row, targets);
+        platforms_input.set(state.declared_targets().join(", "));
+    });
+}
+
+/// Switch between download-only and launchable, keeping the builds and their
+/// targets. Returns whether the mode changed.
 pub(super) fn apply_launch_choice(
     state: &mut PublishState,
     launchable: bool,
-    platforms_input: &str,
+    _platforms_input: &str,
 ) -> bool {
-    match (&state.launch, launchable) {
-        (LaunchMode::DownloadOnly, true) => {
-            let platforms = selected_platforms(state, platforms_input);
-            let mut tier = crate::publish_state::LaunchTierDraft::default();
-            if let Some(summary) = state.archive.summary.as_ref() {
-                tier.package_format.text = match &summary.detected_format {
-                    PackageFormat::Zip => "zip",
-                    PackageFormat::TarZstd => "tar.zst",
-                    PackageFormat::TarGz => "tar.gz",
-                }
-                .to_string();
-            }
-            tier.replace_platforms(platforms);
-            state.launch = LaunchMode::Launchable(tier);
-            true
-        }
-        (LaunchMode::Launchable(_), false) => {
-            state.launch = LaunchMode::DownloadOnly;
-            true
-        }
-        _ => false,
+    state.set_launchable(launchable)
+}
+
+/// Human label of one build slot, e.g. "windows · windows-x86_64".
+pub(super) fn build_label(build: &BuildState) -> String {
+    let id = build.draft.effective_artifact_id();
+    if build.draft.targets.is_empty() {
+        format!("{id} · no platform yet")
+    } else {
+        format!("{id} · {}", build.draft.targets.join(", "))
     }
 }
 
@@ -595,48 +682,149 @@ enum ReviewArtifact {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewBuild {
+    label: String,
+    format: Option<PackageFormat>,
+    artifact: ReviewArtifact,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LaunchReviewProjection {
     launch_tier: Option<AdpLaunchTierIntent>,
-    artifact: ReviewArtifact,
+    builds: Vec<ReviewBuild>,
     warnings: Vec<String>,
 }
 
-fn validated_review_projection(
-    launch: &LaunchMode,
-    archive: &ArchiveSelectionState,
-    artifact_enabled: bool,
-    existing_artifact_digest: Option<String>,
-    warnings: Vec<String>,
-) -> Result<LaunchReviewProjection, String> {
-    let selection_id = archive
-        .selected_build
+fn review_artifact(build: &BuildState) -> ReviewArtifact {
+    let archive = &build.archive;
+    archive
+        .selection
         .as_ref()
-        .map(|build| &build.selection_id);
-    let launch_tier = launch.to_wire_result(selection_id).map_err(|error| {
-        format!("Launch review is blocked by invalid launch metadata: {error:?}")
-    })?;
-    let artifact = artifact_enabled
-        .then(|| {
-            archive
-                .selection
+        .zip(archive.selected_build.as_ref())
+        .filter(|(selection, selected)| selection.selection_id == selected.selection_id)
+        .map(|(selection, selected)| ReviewArtifact::Selected {
+            filename: selection.safe_filename.as_str().to_string(),
+            digest: selected.sha256.as_str().to_string(),
+        })
+        .or_else(|| {
+            build
+                .draft
+                .existing
                 .as_ref()
-                .zip(archive.selected_build.as_ref())
-                .filter(|(selection, build)| selection.selection_id == build.selection_id)
-                .map(|(selection, build)| ReviewArtifact::Selected {
-                    filename: selection.safe_filename.as_str().to_string(),
-                    digest: build.sha256.as_str().to_string(),
-                })
-                .or_else(|| {
-                    existing_artifact_digest.map(|digest| ReviewArtifact::Existing { digest })
+                .filter(|_| archive.selection.is_none())
+                .map(|existing| ReviewArtifact::Existing {
+                    digest: existing.digest.clone(),
                 })
         })
-        .flatten()
-        .unwrap_or(ReviewArtifact::None);
+        .unwrap_or(ReviewArtifact::None)
+}
+
+fn validated_review_projection(
+    state: &PublishState,
+    artifact_enabled: bool,
+    warnings: Vec<String>,
+) -> Result<LaunchReviewProjection, String> {
+    let launch_tier = state.launch_intent().map_err(|error| {
+        format!("Launch review is blocked by invalid launch metadata: {error:?}")
+    })?;
+    let builds = if artifact_enabled {
+        state
+            .builds
+            .iter()
+            .map(|build| ReviewBuild {
+                label: build_label(build),
+                format: build.package_format(),
+                artifact: review_artifact(build),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(LaunchReviewProjection {
         launch_tier,
-        artifact,
+        builds,
         warnings,
     })
+}
+
+/// Build slots: one archive per set of platforms (ADP artifacts).
+#[component]
+pub(super) fn BuildTabs(
+    state: RwSignal<PublishState>,
+    platforms_input: RwSignal<String>,
+    distribution_revision: RwSignal<u64>,
+    on_remove: Callback<Option<ArchiveFileSelection>>,
+    disabled: Signal<bool>,
+) -> impl IntoView {
+    let bump =
+        move || distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+    view! {
+        <div id="publish-launch-builds" class="v2-create-fields">
+            <div class="v2-create-row-between">
+                <div>
+                    <h4 class="v2-create-subsection-title">"Builds"</h4>
+                    <p class="v2-create-help">"Add one build per set of platforms, for example a Windows ZIP and a Linux tar.zst. Players only download the build for their system."</p>
+                </div>
+                <button type="button" class="v2-btn-secondary"
+                    disabled=move || { disabled.get() || state.get().builds.len() >= MAX_BUILDS }
+                    on:click=move |_| { state.update(|state| { state.add_build(); }); bump(); }>
+                    "Add build"
+                </button>
+            </div>
+            <div class="v2-create-chip-row" role="tablist" aria-label="Builds">
+                {move || {
+                    let snapshot = state.get();
+                    let active = snapshot.active_build;
+                    snapshot.builds.iter().map(|build| {
+                        let row = build.draft.row_id;
+                        let selected = row == active;
+                        let label = build_label(build);
+                        view! {
+                            <button type="button" role="tab"
+                                aria-selected=if selected { "true" } else { "false" }
+                                class=if selected { "v2-create-mode-option v2-create-mode-selected" } else { "v2-create-mode-option" }
+                                disabled=move || disabled.get()
+                                on:click=move |_| state.update(|state| { state.select_build(row); })>
+                                {label}
+                            </button>
+                        }
+                    }).collect_view()
+                }}
+            </div>
+            <div class="v2-create-field-pair">
+                <label>
+                    <span class="v2-create-field-label">"Build ID (letters, numbers, - and _)"</span>
+                    <input class="v2-input"
+                        prop:value=move || state.get().active().draft.artifact_id.clone()
+                        placeholder=move || state.get().active().draft.effective_artifact_id()
+                        on:input:target=move |event| {
+                            state.update(|state| { let row = state.active_build; state.set_build_artifact_id(row, event.target().value()); });
+                            bump();
+                        }
+                        disabled=move || disabled.get() />
+                    <span class="v2-create-help">"Keep it stable across updates; installed copies remember it. Leave empty to use the platform name."</span>
+                </label>
+                <div>
+                    <button type="button" class="v2-create-media-link v2-create-media-remove"
+                        disabled=move || { disabled.get() || state.get().builds.len() <= 1 }
+                        on:click=move |_| {
+                            let mut removed = None;
+                            state.update(|state| {
+                                let row = state.active_build;
+                                removed = state.remove_build(row);
+                                platforms_input.set(state.declared_targets().join(", "));
+                            });
+                            if let Some(selection) = removed {
+                                on_remove.run(selection);
+                            }
+                            bump();
+                        }>
+                        "Remove this build"
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
 }
 
 #[component]
@@ -671,7 +859,7 @@ pub(super) fn PublishLaunchEditor(
     let archive_selection_id = Memo::new(move |_| {
         state.with(|state| {
             state
-                .archive
+                .archive()
                 .summary
                 .as_ref()
                 .map(|summary| summary.selection.selection_id.clone())
@@ -711,7 +899,7 @@ pub(super) fn PublishLaunchEditor(
             return;
         };
         let snapshot = state.get_untracked();
-        let owner = snapshot.archive.owner_npub.clone();
+        let owner = snapshot.archive().owner_npub.clone();
         let hazards = hazard_categories(&snapshot);
         let warnings = warning_categories(&snapshot);
         if hazards.is_empty() && warnings.is_empty() {
@@ -751,7 +939,7 @@ pub(super) fn PublishLaunchEditor(
                     Ok(response)
                         if state
                             .get_untracked()
-                            .archive
+                            .archive()
                             .selection
                             .as_ref()
                             .is_some_and(|selection| selection.selection_id == selection_id) =>
@@ -792,7 +980,7 @@ pub(super) fn PublishLaunchEditor(
                     Ok(response)
                         if state
                             .get_untracked()
-                            .archive
+                            .archive()
                             .selection
                             .as_ref()
                             .is_some_and(|selection| selection.selection_id == selection_id) =>
@@ -861,13 +1049,13 @@ pub(super) fn PublishLaunchEditor(
                 }
             };
             let snapshot = state.get_untracked();
-            let Some(ref selection) = snapshot.archive.selection else {
+            let Some(ref selection) = snapshot.archive().selection else {
                 picker_error.set(Some("Select and inspect an archive first.".into()));
                 picker_loading.set(false);
                 return;
             };
             let queried_selection_id = selection.selection_id.clone();
-            let owner = snapshot.archive.owner_npub.clone();
+            let owner = snapshot.archive().owner_npub.clone();
             let result = match open.kind {
                 PickerKind::WorkingDirectory => {
                     let request_id = match archive_request_id() {
@@ -894,7 +1082,7 @@ pub(super) fn PublishLaunchEditor(
                                 == Some(&queried_selection_id)
                             && state
                                 .get_untracked()
-                                .archive
+                                .archive()
                                 .selection
                                 .as_ref()
                                 .is_some_and(|selection| {
@@ -928,7 +1116,7 @@ pub(super) fn PublishLaunchEditor(
                                 == Some(&queried_selection_id)
                             && state
                                 .get_untracked()
-                                .archive
+                                .archive()
                                 .selection
                                 .as_ref()
                                 .is_some_and(|selection| {
@@ -975,7 +1163,7 @@ pub(super) fn PublishLaunchEditor(
                                 == Some(&queried_selection_id)
                             && state
                                 .get_untracked()
-                                .archive
+                                .archive()
                                 .selection
                                 .as_ref()
                                 .is_some_and(|selection| {
@@ -1005,7 +1193,7 @@ pub(super) fn PublishLaunchEditor(
         };
         if state
             .get_untracked()
-            .archive
+            .archive()
             .selection
             .as_ref()
             .is_none_or(|selection| selection.selection_id != selection_id)
@@ -1048,7 +1236,7 @@ pub(super) fn PublishLaunchEditor(
         };
         if state
             .get_untracked()
-            .archive
+            .archive()
             .selection
             .as_ref()
             .is_none_or(|selection| selection.selection_id != selection_id)
@@ -1123,12 +1311,15 @@ pub(super) fn PublishLaunchEditor(
 
             <div id="publish-launch-package" class="v2-create-subpanel">
                 <span class="v2-create-field-label">"Detected package format"</span>
-                <p class="v2-create-mono-value">{move || state.get().archive.summary.map(|summary| package_format_label(&summary.detected_format).to_string()).or_else(|| {
-                    match state.get().launch {
-                        LaunchMode::Launchable(tier) if !tier.package_format.text.is_empty() => Some(format!("{} (current build)", tier.package_format.text)),
-                        _ => None,
+                <p class="v2-create-mono-value">{move || {
+                    let snapshot = state.get();
+                    let build = snapshot.active();
+                    match (&build.archive.summary, &build.draft.existing) {
+                        (Some(summary), _) => package_format_label(&summary.detected_format).to_string(),
+                        (None, Some(existing)) => format!("{} (current build)", package_format_label(&existing.format)),
+                        (None, None) => "Select and inspect an archive".to_string(),
                     }
-                }).unwrap_or_else(|| "Select and inspect an archive".to_string())}</p>
+                }}</p>
                 <p class="v2-create-help">"Detected from the archive's contents."</p>
             </div>
 
@@ -1146,7 +1337,7 @@ pub(super) fn PublishLaunchEditor(
                         <div class="v2-create-row-between">
                             <div><h4 class="v2-create-subsection-title">"Launch options"</h4><p class="v2-create-help">"What players can start from their library. You need at least one of type \"game\"."</p></div>
                             <button type="button" class="v2-btn-secondary" disabled=move || disabled.get() on:click=move |_| {
-                                state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.add_profile(); });
+                                state.update(|state| { state.add_profile(); });
                                 distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
                             }>"Add profile"</button>
                         </div>
@@ -1154,14 +1345,17 @@ pub(super) fn PublishLaunchEditor(
                             <p class="v2-create-inline-error" role="alert">"Choose what Play starts on every platform before publishing."</p>
                         </Show>
                         {move || {
-                            let (profiles, validations) = match state.get().launch {
+                            let snapshot = state.get();
+                            let active_build = snapshot.active_build;
+                            let (profiles, validations) = match snapshot.launch {
                                 LaunchMode::Launchable(tier) => {
                                     let validations = tier.live_profile_validation();
-                                    (tier.profiles, validations)
+                                    let profiles = tier.profiles_for_build(active_build).cloned().collect::<Vec<_>>();
+                                    (profiles, validations)
                                 },
                                 LaunchMode::DownloadOnly => (Vec::new(), Vec::new()),
                             };
-                            let archive_ready = state.get().archive.summary.is_some();
+                            let archive_ready = state.get().archive().summary.is_some();
                             let archive_hint = (!archive_ready && !profiles.is_empty()).then(|| view! { <p class="v2-create-help" role="note">"Select the build file to confirm each profile's executable and working directory."</p> });
                             if profiles.is_empty() {
                                 view! { <p class="v2-create-empty">"No launch options yet. Add one, then choose the platforms where Play starts it."</p> }.into_any()
@@ -1205,7 +1399,7 @@ pub(super) fn PublishLaunchEditor(
                                                         <fieldset class="v2-create-fields">
                                                             <legend class="v2-create-help">"Platforms where Play starts this option"</legend>
                                                             {move || match state.get().launch {
-                                                                LaunchMode::Launchable(tier) => tier.platforms.into_iter().map(|target| {
+                                                                LaunchMode::Launchable(tier) => tier.profile_targets(row_id).into_iter().map(|target| {
                                                                     let checked_target = target.clone();
                                                                     let changed_target = target.clone();
                                                                     view! {
@@ -1227,8 +1421,8 @@ pub(super) fn PublishLaunchEditor(
                                                 </div>
                                             })}
                                             <div class="v2-create-field-pair">
-                                                <div><span class="v2-create-field-label">"Executable"</span><p class="v2-create-mono-value">{if profile.executable.text.is_empty() { "Not selected".to_string() } else { profile.executable.text.clone() }}</p>{(profile.executable.stale && archive_ready).then(|| view! { <p class="v2-create-inline-error">"This value belongs to the previous archive and requires reconfirmation. Reselect it against the new index."</p> })}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || state.get().archive.summary.is_none() on:click=move |_| open_picker.run((row_id, PickerKind::Executable))>"Choose from archive"</button></div>
-                                                <div><span class="v2-create-field-label">"Working directory"</span><p class="v2-create-mono-value">{profile.working_dir.text.clone()}</p>{(profile.working_dir.stale && archive_ready).then(|| view! { <p class="v2-create-inline-error">"This value belongs to the previous archive and requires reconfirmation. Reselect it against the new index."</p> })}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || state.get().archive.summary.is_none() on:click=move |_| open_picker.run((row_id, PickerKind::WorkingDirectory))>"Choose from archive"</button></div>
+                                                <div><span class="v2-create-field-label">"Executable"</span><p class="v2-create-mono-value">{if profile.executable.text.is_empty() { "Not selected".to_string() } else { profile.executable.text.clone() }}</p>{(profile.executable.stale && archive_ready).then(|| view! { <p class="v2-create-inline-error">"This value belongs to the previous archive and requires reconfirmation. Reselect it against the new index."</p> })}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || state.get().archive().summary.is_none() on:click=move |_| open_picker.run((row_id, PickerKind::Executable))>"Choose from archive"</button></div>
+                                                <div><span class="v2-create-field-label">"Working directory"</span><p class="v2-create-mono-value">{profile.working_dir.text.clone()}</p>{(profile.working_dir.stale && archive_ready).then(|| view! { <p class="v2-create-inline-error">"This value belongs to the previous archive and requires reconfirmation. Reselect it against the new index."</p> })}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || state.get().archive().summary.is_none() on:click=move |_| open_picker.run((row_id, PickerKind::WorkingDirectory))>"Choose from archive"</button></div>
                                             </div>
                                             <div><div class="v2-create-row-between"><span class="v2-create-field-label">"Arguments"</span><span class="v2-create-help">{format!("{} / {ARGUMENT_MAX} separate arguments", profile.arguments.len())}</span></div>{profile.arguments.into_iter().enumerate().map(|(argument_index, argument)| view! { <div class="v2-create-inline-row"><input class="v2-input" aria-label=format!("Argument {}", argument_index + 1) prop:value=argument on:input:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { if let Some(argument) = profile.arguments.get_mut(argument_index) { *argument = event.target().value(); } } }) disabled=move || disabled.get() /><button type="button" class="v2-create-media-link v2-create-media-remove" on:click=move |_| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { if argument_index < profile.arguments.len() { profile.arguments.remove(argument_index); } } }) disabled=move || disabled.get()>"Remove"</button></div> }).collect_view()}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || (state.get().launch_profile_argument_count(row_id) >= ARGUMENT_MAX) on:click=move |_| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { if profile.arguments.len() < ARGUMENT_MAX { profile.arguments.push(String::new()); } } })>"Add argument"</button><p class="v2-create-help">"Each row is one literal argument. No command string, JSON, shell parsing, expansion, or substitution."</p></div>
                                             {(!errors.is_empty()).then(|| view! { <ul class="v2-create-profile-errors">{errors.into_iter().map(|error| view! { <li>{profile_error_copy(error)}</li> }).collect_view()}</ul> })}
@@ -1252,7 +1446,6 @@ pub(super) fn PublishLaunchEditor(
 pub(super) fn PublishLaunchReview(
     state: RwSignal<PublishState>,
     artifact_enabled: Signal<bool>,
-    existing_artifact_digest: Signal<Option<String>>,
     surfaced_warnings: RwSignal<Vec<String>>,
 ) -> impl IntoView {
     view! {
@@ -1261,48 +1454,41 @@ pub(super) fn PublishLaunchReview(
             {move || {
                 let snapshot = state.get();
                 match validated_review_projection(
-                    &snapshot.launch,
-                    &snapshot.archive,
+                    &snapshot,
                     artifact_enabled.get(),
-                    existing_artifact_digest.get(),
                     surfaced_warnings.get(),
                 ) {
                 Err(error) => view! { <p class="v2-create-alert v2-create-alert-error" role="alert">{error}</p> }.into_any(),
                 Ok(review) => {
-                    let artifact = match review.artifact {
-                        ReviewArtifact::Selected { filename, digest } => format!("New build: {filename} (SHA-256 {digest})"),
-                        ReviewArtifact::Existing { digest } => format!("Current build kept (SHA-256 {digest})"),
-                        ReviewArtifact::None => "No distribution artifact".to_string(),
+                    let artifact = if review.builds.is_empty() {
+                        view! { <p class="v2-create-mono-value">"No distribution artifact"</p> }.into_any()
+                    } else {
+                        view! { <ul>{review.builds.into_iter().map(|build| {
+                            let format = build.format.as_ref().map(package_format_label).unwrap_or("unknown format");
+                            let file = match build.artifact {
+                                ReviewArtifact::Selected { filename, digest } => format!("new file {filename} (SHA-256 {digest})"),
+                                ReviewArtifact::Existing { digest } => format!("current file kept (SHA-256 {digest})"),
+                                ReviewArtifact::None => "no file selected".to_string(),
+                            };
+                            view! { <li class="v2-create-mono-value">{format!("{} — {format}, {file}", build.label)}</li> }
+                        }).collect_view()}</ul> }.into_any()
                     };
                     match review.launch_tier {
                         None => view! {
                             <div class="v2-create-fields">
                                 <p><strong>"Download only."</strong> " Players download the file; there's no Play button."</p>
-                                <p class="v2-create-mono-value">{artifact}</p>
+                                {artifact}
                                 <ReviewWarnings warnings=review.warnings />
                             </div>
                         }.into_any(),
                         Some(tier) => {
                             let publisher_defaults = tier.publisher_defaults;
-                            let package = match tier.package_format {
-                                PackageFormat::Zip => "zip",
-                                PackageFormat::TarZstd => "tar.zst",
-                                PackageFormat::TarGz => "tar.gz",
-                            };
-                            let targets = tier
-                                .platforms
-                                .iter()
-                                .map(|target| format!("{}-{}", target.os, target.arch))
-                                .collect::<Vec<_>>()
-                                .join(", ");
                             let profiles = tier.launch_profiles;
                             view! {
                                 <div class="v2-create-fields">
                                     <p><strong>"Installs and plays."</strong> " These launch settings will be published."</p>
                                     <dl class="v2-create-review-facts">
-                                        <div><dt>"Package"</dt><dd>{package}</dd></div>
-                                        <div><dt>"Targets"</dt><dd>{targets}</dd></div>
-                                        <div><dt>"Artifact"</dt><dd>{artifact}</dd></div>
+                                        <div><dt>"Builds"</dt><dd>{artifact}</dd></div>
                                         <div><dt>"What Play starts"</dt><dd>
                                             <ul>{publisher_defaults.into_iter().flat_map(|default| {
                                                 let profile_id = default.profile_id.as_str().to_string();
@@ -1314,7 +1500,9 @@ pub(super) fn PublishLaunchReview(
                                         </dd></div>
                                     </dl>
                                     <ol>
-                                        {profiles.into_iter().map(|profile| {
+                                        {profiles.into_iter().map(|entry| {
+                                            let build_id = entry.artifact_id.as_str().to_string();
+                                            let profile = entry.profile;
                                             let profile_id = profile.id.as_str().to_string();
                                             let display_name = profile.display_name;
                                             let launch_type = launch_type_value(&profile.launch_type);
@@ -1325,6 +1513,7 @@ pub(super) fn PublishLaunchReview(
                                                 <li class="v2-create-profile-card">
                                                     <dl class="v2-create-review-facts">
                                                         <div><dt>"ID"</dt><dd>{profile_id}</dd></div>
+                                                        <div><dt>"Build"</dt><dd>{build_id}</dd></div>
                                                         <div><dt>"Display name"</dt><dd>{display_name}</dd></div>
                                                         <div><dt>"Type"</dt><dd>{launch_type}</dd></div>
                                                         <div><dt>"Executable"</dt><dd>{executable}</dd></div>
@@ -1367,9 +1556,10 @@ trait LaunchStateUi {
 }
 
 impl LaunchStateUi for PublishState {
+    /// Targets the picker can suggest executables for: the active build's.
     fn launch_platforms(&self) -> Vec<String> {
         match &self.launch {
-            LaunchMode::Launchable(tier) => tier.platforms.clone(),
+            LaunchMode::Launchable(_) => self.active().draft.targets.clone(),
             LaunchMode::DownloadOnly => Vec::new(),
         }
     }
@@ -1399,24 +1589,23 @@ fn PlatformEditor(
 ) -> impl IntoView {
     view! {
         <div id="publish-launch-platforms" class="v2-create-subpanel">
-            <span class="v2-create-field-label">"Platforms"</span>
+            <span class="v2-create-field-label">"Platforms of this build"</span>
             <div class="v2-create-platform-controls">
                 <label><span class="v2-create-help">"Operating system"</span><select class="v2-input" prop:value=move || os_choice.get() on:change:target=move |event| os_choice.set(event.target().value()) disabled=move || disabled.get()><option value="windows">"windows"</option><option value="linux">"linux"</option><option value="macos">"macos"</option></select></label>
                 <label><span class="v2-create-help">"Architecture"</span><select class="v2-input" prop:value=move || arch_choice.get() on:change:target=move |event| arch_choice.set(event.target().value()) disabled=move || disabled.get()><option value="x86_64">"x86_64"</option><option value="aarch64">"aarch64"</option></select></label>
                 <button type="button" class="v2-btn-secondary" disabled=move || disabled.get() on:click=move |_| {
                     let target = format!("{}-{}", os_choice.get_untracked(), arch_choice.get_untracked());
-                    let mut values = selected_platforms(&state.get_untracked(), &platforms_input.get_untracked());
+                    let mut values = active_build_targets(&state.get_untracked());
                     if !values.contains(&target) {
                         values.push(target);
                     }
-                    state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.replace_platforms(values.clone()); });
-                    platforms_input.set(values.join(", "));
+                    set_active_build_targets(state, platforms_input, values);
                     distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
                     platform_revision.update(|revision| *revision = revision.wrapping_add(1));
                 }>"Add target"</button>
             </div>
-            <div class="v2-create-chip-row">{move || selected_platforms(&state.get(), &platforms_input.get()).into_iter().map(|target| { let removed = target.clone(); view! { <span class="v2-create-chip">{target}<button type="button" class="v2-create-chip-remove" aria-label=format!("Remove {removed}") disabled=move || disabled.get() on:click=move |_| { let values = selected_platforms(&state.get_untracked(), &platforms_input.get_untracked()).into_iter().filter(|value| value != &removed).collect::<Vec<_>>(); state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.replace_platforms(values.clone()); }); platforms_input.set(values.join(", ")); distribution_revision.update(|revision| *revision = revision.wrapping_add(1)); platform_revision.update(|revision| *revision = revision.wrapping_add(1)); }>"Remove"</button></span> } }).collect_view()}</div>
-            <p class="v2-create-help">"Games that Arcadestr installs need at least one platform. For download-only games, platforms are optional."</p>
+            <div class="v2-create-chip-row">{move || active_build_targets(&state.get()).into_iter().map(|target| { let removed = target.clone(); view! { <span class="v2-create-chip">{target}<button type="button" class="v2-create-chip-remove" aria-label=format!("Remove {removed}") disabled=move || disabled.get() on:click=move |_| { let values = active_build_targets(&state.get_untracked()).into_iter().filter(|value| value != &removed).collect::<Vec<_>>(); set_active_build_targets(state, platforms_input, values); distribution_revision.update(|revision| *revision = revision.wrapping_add(1)); platform_revision.update(|revision| *revision = revision.wrapping_add(1)); }>"Remove"</button></span> } }).collect_view()}</div>
+            <p class="v2-create-help">"Each platform belongs to exactly one build. Adding a platform here moves it out of any other build."</p>
         </div>
     }
 }
@@ -1483,10 +1672,10 @@ fn ArchiveSafety(
     error: RwSignal<Option<String>>,
 ) -> impl IntoView {
     view! {
-        <Show when=move || state.get().archive.summary.is_some()>
+        <Show when=move || state.get().archive().summary.is_some()>
             <section class="v2-create-archive-safety" aria-labelledby="publish-archive-safety-title">
                 <h4 id="publish-archive-safety-title" class="v2-create-subsection-title">"Archive safety inspection"</h4>
-                {move || state.get().archive.summary.map(|summary| if summary.blocking_hazards { view! { <p class="v2-create-alert v2-create-alert-error" role="alert">"This archive has problems that block publishing. Fix them and export the archive again."</p> }.into_any() } else { view! { <p class="v2-create-inline-note">"No blocking problems found in the archive."</p> }.into_any() })}
+                {move || state.get().archive().summary.clone().map(|summary| if summary.blocking_hazards { view! { <p class="v2-create-alert v2-create-alert-error" role="alert">"This archive has problems that block publishing. Fix them and export the archive again."</p> }.into_any() } else { view! { <p class="v2-create-inline-note">"No blocking problems found in the archive."</p> }.into_any() })}
                 <Show when=move || loading.get()><p class="v2-create-help">"Loading every nonzero hazard and warning category…"</p></Show>
                 {move || error.get().map(|error| view! { <p class="v2-create-inline-error" role="alert">{error}</p> })}
                 {move || hazard_pages.get().into_iter().map(|group| view! { <div class="v2-create-hazard-group"><strong>{format!("{} — showing {} of {}", group.label, group.page.items.len(), group.page.total)}</strong><ul>{group.page.items.iter().map(|detail| view! { <li>{hazard_copy(detail)}</li> }).collect_view()}</ul>{group.page.next_offset.is_some().then(|| view! { <p class="v2-create-help">{format!("Details are capped at {DETAIL_PAGE_SIZE} for this category. Fix the named entries, then reselect the archive to inspect again.")}</p> })}</div> }).collect_view()}
@@ -1561,7 +1750,7 @@ fn PathPickerShell(
             <Show when=move || !loading.get() && page_total() == Some(0)><p class="v2-create-empty">{move || if matches!(kind(), Some(PickerKind::Executable)) && picker.get().is_some_and(|picker| !picker.browse_all) { "No suggested executables match. This is valid; change the search or browse all files." } else if search.get().is_empty() { "No matching entries. Change the search or inspect another archive." } else { "No archive paths match this search." }}</p></Show>
             <Show when=move || search.get().is_empty() && page_total().is_some_and(|total| total >= LARGE_BROWSE_TOTAL)><p class="v2-create-help">{move || format!("This index has {} entries; browsing is impractical. Search by path instead.", page_total().unwrap_or_default())}</p></Show>
             <div class="v2-create-row-between"><button type="button" class="v2-btn-secondary" disabled=move || offset.get() == 0 || loading.get() on:click=move |_| offset.update(|value| *value = value.saturating_sub(PAGE_SIZE as u64))>"Previous"</button><span class="v2-create-help">{move || page_total().map(|total| format!("Showing from {} of {total}", offset.get())).unwrap_or_default()}</span><button type="button" class="v2-btn-secondary" disabled=move || next_offset().is_none() || loading.get() on:click=move |_| if let Some(next) = next_offset() { offset.set(next); }>"Next"</button></div>
-            <p class="v2-create-help">{move || state.get().archive.summary.map(|summary| format!("Inspected archive: {}", summary.selection.safe_filename.as_str())).unwrap_or_default()}</p>
+            <p class="v2-create-help">{move || state.get().archive().summary.clone().map(|summary| format!("Inspected archive: {}", summary.selection.safe_filename.as_str())).unwrap_or_default()}</p>
         </section>
     }
 }
@@ -1611,10 +1800,6 @@ mod tests {
             None
         );
         assert_eq!(
-            download_only_capability_copy(&NoLaunchTierReason::MissingPlatform),
-            None
-        );
-        assert_eq!(
             download_only_capability_copy(&NoLaunchTierReason::NoGameProfile),
             None
         );
@@ -1634,10 +1819,28 @@ mod tests {
 
     #[test]
     fn review_projection_uses_validated_canonical_launch_values() {
-        let mut tier = crate::publish_state::LaunchTierDraft::default();
-        tier.package_format.text = "ZIP".into();
-        tier.replace_platforms(vec!["windows-x86_64".into()]);
-        let row = tier.add_profile();
+        let mut state = PublishState::new(
+            "npub-test".into(),
+            LaunchMode::Launchable(crate::publish_state::LaunchTierDraft::default()),
+        );
+        let build_row = state.active_build;
+        state.apply_authoritative(
+            vec![crate::publish_state::BuildDraft {
+                row_id: build_row,
+                artifact_id: "win".into(),
+                targets: vec!["windows-x86_64".into()],
+                existing: Some(crate::publish_state::ExistingArtifactDraft {
+                    digest: "a".repeat(64),
+                    format: PackageFormat::Zip,
+                }),
+            }],
+            LaunchMode::Launchable(crate::publish_state::LaunchTierDraft::default()),
+        );
+        let build_row = state.active_build;
+        let LaunchMode::Launchable(tier) = &mut state.launch else {
+            panic!("launchable");
+        };
+        let row = tier.add_profile(build_row);
         let profile = tier
             .profiles
             .iter_mut()
@@ -1654,34 +1857,35 @@ mod tests {
         profile.arguments = vec!["--renderer".into(), "vulkan".into()];
         assert!(tier.set_publisher_default_profile(row, true));
 
-        let projection = validated_review_projection(
-            &LaunchMode::Launchable(tier),
-            &ArchiveSelectionState::new("npub-test".into()),
-            true,
-            Some("a".repeat(64)),
-            vec!["Filename extension mismatch".into()],
-        )
-        .expect("complete launch tier must project");
+        let projection =
+            validated_review_projection(&state, true, vec!["Filename extension mismatch".into()])
+                .expect("complete launch tier must project");
         let intent = projection.launch_tier.expect("launchable tier expected");
-        assert_eq!(intent.package_format, PackageFormat::Zip);
-        assert_eq!(intent.platforms.len(), 1);
-        assert_eq!(intent.launch_profiles[0].id.as_str(), "default");
+        assert_eq!(intent.launch_profiles[0].profile.id.as_str(), "default");
+        assert_eq!(intent.launch_profiles[0].artifact_id.as_str(), "win");
         assert_eq!(intent.publisher_defaults[0].profile_id.as_str(), "default");
-        assert_eq!(intent.publisher_defaults[0].targets, intent.platforms);
         assert_eq!(
-            intent.launch_profiles[0].executable.as_str(),
+            intent.publisher_defaults[0].targets,
+            vec![
+                arcadestr_core::distribution::parse_platform_tag("windows-x86_64").expect("target")
+            ]
+        );
+        assert_eq!(
+            intent.launch_profiles[0].profile.executable.as_str(),
             "bin/Game.exe"
         );
         assert_eq!(
-            intent.launch_profiles[0].arguments,
+            intent.launch_profiles[0].profile.arguments,
             vec!["--renderer".to_string(), "vulkan".to_string()]
         );
+        assert_eq!(projection.builds.len(), 1);
+        assert_eq!(projection.builds[0].format, Some(PackageFormat::Zip));
         assert_eq!(
             projection.warnings,
             vec!["Filename extension mismatch".to_string()]
         );
         assert!(matches!(
-            projection.artifact,
+            projection.builds[0].artifact,
             ReviewArtifact::Existing { .. }
         ));
     }

@@ -69,7 +69,8 @@ pub fn PublisherRecoveryPanel(
     let authorized = RwSignal::new(false);
     let uncertain = RwSignal::new(false);
     let busy = RwSignal::new(false);
-    let selection = RwSignal::new(None::<BuildSelectionRef>);
+    // Reselected archives, one per build the interrupted publish leased.
+    let selection = RwSignal::new(Vec::<BuildSelectionRef>::new());
     let refresh = RwSignal::new(0_u64);
     let query_auth = auth.clone();
     let loaded_epoch = StoredValue::new(None::<u64>);
@@ -87,7 +88,7 @@ pub fn PublisherRecoveryPanel(
             state.set(None);
             message.set(None);
         }
-        selection.set(None);
+        selection.set(Vec::new());
         authorized.set(false);
         uncertain.set(false);
         busy.set(false);
@@ -115,7 +116,6 @@ pub fn PublisherRecoveryPanel(
         let epoch = picker_auth.current_auth_flow();
         let response_auth = picker_auth.clone();
         busy.set(true);
-        selection.set(None);
         spawn_local(async move {
             let result = async {
                 let selected = tauri_bridge::invoke_select_archive_build(SelectArchiveRequest {
@@ -156,10 +156,17 @@ pub fn PublisherRecoveryPanel(
             match result {
                 Ok(build) => {
                     message.set(Some(
-                        "Build file selected. Resuming checks that it matches the original build."
+                        "Build file selected. Resuming checks that it matches one of the original builds; select another file for each build that needs it."
                             .into(),
                     ));
-                    selection.set(Some(build));
+                    selection.update(|selected| {
+                        if !selected
+                            .iter()
+                            .any(|existing| existing.sha256 == build.sha256)
+                        {
+                            selected.push(build);
+                        }
+                    });
                 }
                 Err(error) => message.set(Some(error)),
             }
@@ -177,22 +184,40 @@ pub fn PublisherRecoveryPanel(
         let response_auth = resume_auth.clone();
         let allow_uncertain = uncertain.get_untracked();
         let build = if needs_archive {
-            selection.get_untracked().or_else(|| {
-                let expected = state.with_untracked(|state| {
-                    state.as_ref().and_then(|state| {
+            let pins = state.with_untracked(|state| {
+                state
+                    .as_ref()
+                    .and_then(|state| {
                         state
                             .operations
                             .iter()
                             .find(|operation| operation.operation_id == operation_id)
                             .and_then(|operation| operation.artifact_hash.clone())
                     })
-                });
-                current_build
-                    .and_then(|build| build.get_untracked())
-                    .filter(|build| expected.as_deref() == Some(build.sha256.as_str()))
-            })
+                    .and_then(|pins| {
+                        arcadestr_core::publisher_recovery::decode_artifact_pins(&pins).ok()
+                    })
+                    .unwrap_or_default()
+            });
+            let mut candidates = selection.get_untracked();
+            if let Some(current) = current_build.and_then(|build| build.get_untracked()) {
+                candidates.push(current);
+            }
+            // Each reselected archive serves the build whose pinned digest it reproduces.
+            let mut matched = Vec::<(String, BuildSelectionRef)>::new();
+            for build in candidates {
+                if let Some((artifact_id, _)) = pins
+                    .iter()
+                    .find(|(_, digest)| digest.as_str() == build.sha256.as_str())
+                {
+                    if !matched.iter().any(|(id, _)| id == artifact_id) {
+                        matched.push((artifact_id.clone(), build));
+                    }
+                }
+            }
+            matched
         } else {
-            None
+            Vec::new()
         };
         busy.set(true);
         authorized.set(false);
@@ -269,7 +294,7 @@ pub fn PublisherRecoveryPanel(
                             <details class="v2-create-disclosure">
                                 <summary class="v2-create-disclosure-summary">"Technical details"</summary>
                                 <p class="v2-create-mono-value">{format!("{} · {}", operation.coordinate, operation.state)}</p>
-                                <p class="v2-create-mono-value">{format!("Operation {} · build fingerprint {}", operation.operation_id, operation.artifact_hash.unwrap_or_else(|| "none".into()))}</p>
+                                <p class="v2-create-mono-value">{format!("Operation {} · build fingerprints {}", operation.operation_id, pin_summary(operation.artifact_hash.as_deref()))}</p>
                                 {steps.into_iter().map(|step| view! { <p class="v2-create-mono-value">{format!("{} · {} · {}{}", step.kind, step.target, checkpoint_label(false, &step.kind, &step.state), step.last_error.map(|error| format!(" · previous attempt: {error}")).unwrap_or_default())}</p> }).collect_view()}
                             </details>
                             <div class="v2-publisher-actions">
@@ -287,6 +312,19 @@ pub fn PublisherRecoveryPanel(
             {move || message.get().map(|message| view! { <p class="v2-create-inline-note" role="status">{message}</p> })}
         </section>
         </Show>
+    }
+}
+
+/// "linux: <digest>, win: <digest>" for an operation's pinned builds.
+fn pin_summary(pins: Option<&str>) -> String {
+    match pins.map(arcadestr_core::publisher_recovery::decode_artifact_pins) {
+        None => "none".into(),
+        Some(Ok(pins)) => pins
+            .iter()
+            .map(|(artifact_id, digest)| format!("{artifact_id}: {digest}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(Err(_)) => "unreadable".into(),
     }
 }
 

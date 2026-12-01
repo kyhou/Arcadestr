@@ -153,7 +153,7 @@ pub(crate) async fn retained_signature(unsigned: &UnsignedEvent) -> Result<Optio
     if event.kind.as_u16() == 30402 {
         let hashes = |tags: &nostr::Tags| {
             tags.iter()
-                .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("file_hash"))
+                .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("artifact"))
                 .map(|tag| tag.clone().to_vec())
                 .collect::<Vec<_>>()
         };
@@ -378,13 +378,38 @@ pub async fn publisher_recovery_state(
 }
 
 /// Native archive capabilities are never serialized into recoverable intent.
+///
+/// A selected build is recorded only by the digest it committed to; recovery
+/// must reselect the archive (verified against the operation's pins) or rely on
+/// acknowledged uploads of an already-published listing.
 pub(crate) fn durable_request<T: Serialize>(request: &T) -> Result<Value, String> {
     let mut value = serde_json::to_value(request).map_err(|_| "Invalid publisher intent")?;
     if let Some(fields) = value.as_object_mut() {
         fields.remove("selected_build");
         fields.remove("file_path");
+        if let Some(artifacts) = fields.get_mut("artifacts").and_then(Value::as_array_mut) {
+            for artifact in artifacts {
+                let digest = artifact
+                    .pointer("/source/build/sha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let (Some(digest), Some(artifact)) = (digest, artifact.as_object_mut()) {
+                    artifact.insert(
+                        "source".into(),
+                        serde_json::json!({"kind":"existing","digest":digest}),
+                    );
+                }
+            }
+        }
     }
     Ok(value)
+}
+
+/// An archive reselected for one pinned build of a resumed publication.
+#[derive(Deserialize)]
+pub struct ResumeArtifactBuild {
+    pub artifact_id: arcadestr_core::distribution::ArtifactId,
+    pub build: arcadestr_core::archive_inspection_contract::BuildSelectionRef,
 }
 
 #[derive(Deserialize)]
@@ -393,7 +418,8 @@ pub struct ResumePublisherOperationRequest {
     pub operation_id: String,
     pub confirm_resume: bool,
     pub confirm_uncertain_retry: bool,
-    pub selected_build: Option<arcadestr_core::archive_inspection_contract::BuildSelectionRef>,
+    #[serde(default)]
+    pub selected_builds: Vec<ResumeArtifactBuild>,
 }
 
 #[tauri::command]
@@ -430,7 +456,7 @@ pub async fn resume_publisher_operation<R: tauri::Runtime>(
         allow_uncertain: request.confirm_uncertain_retry,
     };
     if operation.kind == "listing" {
-        if operation.artifact_hash.is_none() && request.selected_build.is_some() {
+        if operation.artifact_hash.is_none() && !request.selected_builds.is_empty() {
             return Err(message("This operation did not select a new archive. Resume without an archive; use a new publication to change artifacts"));
         }
         let mut intent: crate::adp_commands::PublishAdpListingRequest =
@@ -442,9 +468,20 @@ pub async fn resume_publisher_operation<R: tauri::Runtime>(
         if intent.expected_publisher_npub != request.expected_publisher_npub {
             return Err(message("Retained publication belongs to another account"));
         }
-        intent.selected_build = request.selected_build;
-        // A published revision below re-pins the hash from the operation.
-        crate::adp_commands::clear_unpublished_listing_claimed_hash(&mut intent);
+        // Reselected archives replace the digest-only record of the same build;
+        // the pipeline verifies each against the operation's pins.
+        for reselected in request.selected_builds {
+            let artifact = intent
+                .artifacts
+                .iter_mut()
+                .find(|artifact| artifact.id == reselected.artifact_id)
+                .ok_or_else(|| {
+                    message("A reselected archive names a build this operation did not publish")
+                })?;
+            artifact.source = arcadestr_core::adp_publish_contract::ArtifactBuildSource::Selected {
+                build: reselected.build,
+            };
+        }
         extension.operation_id = Some(request.operation_id.clone());
         let steps = repo.steps(&publisher, &request.operation_id).await?;
         let signed_listing = steps
@@ -466,9 +503,8 @@ pub async fn resume_publisher_operation<R: tauri::Runtime>(
                     .splitn(3, ':')
                     .nth(2)
                     .map(str::to_owned);
-                if let Some(hash) = &operation.artifact_hash {
-                    intent.existing_file_hash = Some(hash.clone());
-                }
+                // Builds that were not reselected reuse the digests the
+                // published revision signed; `durable_request` recorded them.
             } else if intent.existing_event_id.as_deref() != Some(current.id.to_hex().as_str()) {
                 return Err(message("Listing changed after the retained operation; review the new revision instead of replaying old metadata"));
             }
@@ -909,7 +945,8 @@ mod tests {
         let original = nostr::EventBuilder::new(nostr::Kind::Custom(30402), "same game")
             .tags([
                 nostr::Tag::parse(["d", "game"]).expect("d"),
-                nostr::Tag::parse(["file_hash", &"ab".repeat(32)]).expect("hash"),
+                nostr::Tag::parse(["artifact", "linux", &"ab".repeat(32), "zip", "linux-x86_64"])
+                    .expect("artifact"),
             ])
             .sign_with_keys(&keys)
             .expect("signed artifact pin");
@@ -925,7 +962,8 @@ mod tests {
         let changed = nostr::EventBuilder::new(nostr::Kind::Custom(30402), "same game")
             .tags([
                 nostr::Tag::parse(["d", "game"]).expect("d"),
-                nostr::Tag::parse(["file_hash", &"cd".repeat(32)]).expect("hash"),
+                nostr::Tag::parse(["artifact", "linux", &"cd".repeat(32), "zip", "linux-x86_64"])
+                    .expect("artifact"),
             ])
             .build(keys.public_key());
         assert!(

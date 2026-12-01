@@ -30,7 +30,15 @@ fn replacement_preserves_unknown_and_authorization_siblings_with_byte_deduplicat
         tags: Vec::new(),
         images: Vec::new(),
         servers: vec!["https://dist.example.com".into()],
-        file_hash: Some("11".repeat(32)),
+        artifacts: vec![arcadestr_core::adp_publish::AdpArtifactInput {
+            id: arcadestr_core::distribution::ArtifactId::parse("linux").expect("artifact ID"),
+            digest: "11".repeat(32),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![arcadestr_core::distribution::PlatformTarget {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            }],
+        }],
         version: Some("1.0.0".into()),
         fulfillment_authorizations: vec![
             FulfillmentAuthorizationInput {
@@ -104,7 +112,7 @@ fn replacement_preserves_store_page_tags_without_managing_them() {
         tags: Vec::new(),
         images: Vec::new(),
         servers: Vec::new(),
-        file_hash: None,
+        artifacts: Vec::new(),
         version: None,
         fulfillment_authorizations: Vec::new(),
         acquisition: AcquisitionPolicy::Gated,

@@ -36,14 +36,20 @@ fn listing(extra: Vec<Tag>) -> arcadestr_core::marketplace::Nip99Listing {
 }
 
 #[test]
-fn listing_file_hash_must_be_lowercase() {
-    assert_eq!(
-        listing(vec![tag(&["file_hash", &hex("ab")])]).file_hash,
-        Some(hex("ab"))
-    );
-    assert_eq!(
-        listing(vec![tag(&["file_hash", &hex("AB")])]).file_hash,
-        None,
+fn listing_artifact_digest_must_be_lowercase() {
+    let artifact = |digest: &str| {
+        listing(vec![
+            tag(&["platform", "linux-x86_64"]),
+            tag(&["artifact", "linux", digest, "zip", "linux-x86_64"]),
+        ])
+        .artifacts
+        .into_iter()
+        .map(|artifact| artifact.digest)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(artifact(&hex("ab")), vec![hex("ab")]);
+    assert!(
+        artifact(&hex("AB")).is_empty(),
         "uppercase must not be normalized"
     );
 }
@@ -186,7 +192,15 @@ fn publish_input() -> AdpListingInput {
         tags: Vec::new(),
         images: Vec::new(),
         servers: vec!["https://dist.example.com".into()],
-        file_hash: Some(hex("11")),
+        artifacts: vec![arcadestr_core::adp_publish::AdpArtifactInput {
+            id: arcadestr_core::distribution::ArtifactId::parse("linux").expect("artifact ID"),
+            digest: hex("11"),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![arcadestr_core::distribution::PlatformTarget {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            }],
+        }],
         version: Some("1.0.0".into()),
         fulfillment_authorizations: Vec::new(),
         acquisition: AcquisitionPolicy::Gated,

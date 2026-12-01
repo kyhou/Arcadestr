@@ -323,7 +323,15 @@ async fn manifest(root: &Path, base: &str, issued: u64) -> Result<Manifest> {
         tags: vec![],
         images: vec![],
         servers: vec![base.into(), DAVE.into()],
-        file_hash: Some(file_hash.clone()),
+        artifacts: vec![arcadestr_core::adp_publish::AdpArtifactInput {
+            id: arcadestr_core::distribution::ArtifactId::parse("linux")?,
+            digest: file_hash.clone(),
+            format: arcadestr_core::distribution::PackageFormat::Zip,
+            targets: vec![arcadestr_core::distribution::PlatformTarget {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            }],
+        }],
         version: Some("gate2-v1".into()),
         fulfillment_authorizations: refs,
         acquisition: arcadestr_core::marketplace::AcquisitionPolicy::Gated,
@@ -358,9 +366,14 @@ async fn manifest(root: &Path, base: &str, issued: u64) -> Result<Manifest> {
     let listing = build_adp_listing_event_builder(&input)?.sign_with_keys(&bob)?;
     publish(&c, &listing).await?;
     for adp in [&a, &b] {
-        adp.upload(&common::signer(&bob)?, &listing, &payload)
-            .await
-            .map_err(common::safe_adp)?;
+        adp.upload(
+            &common::signer(&bob)?,
+            &listing,
+            &arcadestr_core::distribution::Sha256Digest::parse(&file_hash)?,
+            &payload,
+        )
+        .await
+        .map_err(common::safe_adp)?;
     }
     c.shutdown().await;
     let result = Manifest {
@@ -856,6 +869,7 @@ async fn finish(
     let download = client(&m.base)?
         .download(
             &m.coordinate,
+            &arcadestr_core::distribution::Sha256Digest::parse(&m.file_hash)?,
             DownloadAuth::Token(token.clone()),
             &root.join("payload.download"),
             |_, _| {},
@@ -1214,6 +1228,7 @@ async fn failure(root: &Path) -> Result<Value> {
     ensure!(
         adp.download(
             &m.coordinate,
+            &arcadestr_core::distribution::Sha256Digest::parse(&m.file_hash)?,
             DownloadAuth::Nip98 { signer: &signer },
             &root.join("forbidden.download"),
             |_, _| {}

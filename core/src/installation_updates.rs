@@ -140,6 +140,7 @@ impl InstallationsRepository {
             ));
         }
         if package.game_coordinate != candidate.game_coordinate
+            || package.artifact_id != candidate.artifact_id
             || package.package_digest != candidate.package_digest
             || package.package_format != candidate.package_format
             || package.reinstall.raw_event_json != candidate.raw_event_json
@@ -157,8 +158,8 @@ impl InstallationsRepository {
             return Err(AdpStorageError::InvalidTransition);
         }
         // Detach only inside this transaction; no observer sees an unready version.
-        sqlx::query("UPDATE installations SET installation_root=?, package_digest=?, package_format=?,resolved_os=?,resolved_arch=?,raw_event_json=?,publisher_default_profile_id=?,state='installing',retained_package_coordinate=NULL WHERE id=?")
-            .bind(path_text(&candidate.installation_root,"update root")?).bind(candidate.package_digest.as_str())
+        sqlx::query("UPDATE installations SET installation_root=?, artifact_id=?, package_digest=?, package_format=?,resolved_os=?,resolved_arch=?,raw_event_json=?,publisher_default_profile_id=?,state='installing',retained_package_coordinate=NULL WHERE id=?")
+            .bind(path_text(&candidate.installation_root,"update root")?).bind(candidate.artifact_id.as_str()).bind(candidate.package_digest.as_str())
             .bind(package_format_text(&candidate.package_format)).bind(&candidate.resolved_target.os).bind(&candidate.resolved_target.arch)
             .bind(&candidate.raw_event_json).bind(candidate.publisher_default_profile_id.as_ref().map(ProfileId::as_str))
             .bind(candidate.id.as_str()).execute(&mut *tx).await?;
@@ -166,14 +167,14 @@ impl InstallationsRepository {
             .bind(&candidate.game_coordinate)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO retained_packages (game_coordinate,package_id,package_path,package_digest,package_format,raw_event_json,resolved_os,resolved_arch,profiles_json,publisher_default_profile_id,size_bytes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO retained_packages (game_coordinate,package_id,package_path,package_digest,package_format,raw_event_json,resolved_os,resolved_arch,profiles_json,publisher_default_profile_id,size_bytes,created_at,updated_at,artifact_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&package.game_coordinate).bind(package.package_id.as_str()).bind(path_text(&package.package_path,"update package")?)
             .bind(package.package_digest.as_str()).bind(package_format_text(&package.package_format)).bind(&package.reinstall.raw_event_json)
             .bind(&package.reinstall.resolved_target.os).bind(&package.reinstall.resolved_target.arch)
             .bind(serde_json::to_string(&package.reinstall.launch_profiles)?)
             .bind(package.reinstall.publisher_default_profile_id.as_ref().map(ProfileId::as_str))
             .bind(i64::try_from(package.size_bytes).map_err(|_|AdpStorageError::OutOfRange("package size"))?)
-            .bind(package.created_at).bind(updated_at).execute(&mut *tx).await?;
+            .bind(package.created_at).bind(updated_at).bind(package.artifact_id.as_str()).execute(&mut *tx).await?;
         sqlx::query("UPDATE installations SET retained_package_coordinate=? WHERE id=?")
             .bind(&candidate.game_coordinate)
             .bind(candidate.id.as_str())

@@ -188,7 +188,9 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         tags: vec!["game".into()],
         images: vec![],
         servers: vec![a.url.clone(), b.url.clone()],
-        file_hash: Some(hex::encode(Sha256::digest(&bytes))),
+        artifacts: vec![crate::fixtures::host_artifact(hex::encode(Sha256::digest(
+            &bytes,
+        )))],
         version: Some("1".into()),
         fulfillment_authorizations: references,
         acquisition: AcquisitionPolicy::Gated,
@@ -198,9 +200,17 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         preserved_tags: vec![],
     };
     let tier = arcadestr_core::adp_publish_contract::AdpLaunchTierIntent {
-        package_format: PackageFormat::Zip,
-        platforms: vec![host_platform()],
-        launch_profiles: profiles.clone(),
+        launch_profiles: profiles
+            .iter()
+            .cloned()
+            .map(
+                |profile| arcadestr_core::adp_publish_contract::PublisherLaunchProfile {
+                    artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+                        .expect("artifact ID"),
+                    profile,
+                },
+            )
+            .collect(),
         publisher_defaults: vec![
             arcadestr_core::adp_publish_contract::PublisherLaunchDefault {
                 profile_id: profiles[0].id.clone(),
@@ -236,11 +246,21 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     let archive = dir.path().join("build.zip");
     tokio::fs::write(&archive, &bytes).await.expect("artifact");
     client_a
-        .upload(&dev_signer, &sale, &archive)
+        .upload(
+            &dev_signer,
+            &sale,
+            &crate::fixtures::file_digest(&archive),
+            &archive,
+        )
         .await
         .expect("actual upload A");
     client_b
-        .upload(&dev_signer, &sale, &archive)
+        .upload(
+            &dev_signer,
+            &sale,
+            &crate::fixtures::file_digest(&archive),
+            &archive,
+        )
         .await
         .expect("actual upload B");
     let quote = client_a
@@ -357,6 +377,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     assert!(client_a
         .download(
             &coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Nip98 {
                 signer: &legacy_signer
             },
@@ -388,11 +409,21 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
             .expect("local legacy publication");
     }
     client_a
-        .upload(&dev_signer, &legacy_sale, &archive)
+        .upload(
+            &dev_signer,
+            &legacy_sale,
+            &crate::fixtures::file_digest(&archive),
+            &archive,
+        )
         .await
         .expect("legacy upload A");
     client_b
-        .upload(&dev_signer, &legacy_sale, &archive)
+        .upload(
+            &dev_signer,
+            &legacy_sale,
+            &crate::fixtures::file_digest(&archive),
+            &archive,
+        )
         .await
         .expect("legacy upload B");
     let legacy_request =
@@ -407,6 +438,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     assert!(client_a
         .download(
             &legacy_coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Nip98 {
                 signer: &legacy_signer
             },
@@ -442,6 +474,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     client_a
         .download(
             &legacy_coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Token(retry_token.to_owned()),
             &dir.path().join("retry-token.zip"),
             |_, _| {},
@@ -522,6 +555,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     assert!(client_a
         .download(
             &other_coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Nip98 {
                 signer: &legacy_signer
             },
@@ -555,6 +589,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     client_b
         .download(
             &legacy_coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Nip98 {
                 signer: &legacy_signer,
             },
@@ -601,6 +636,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     client_b
         .download(
             &legacy_coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Nip98 {
                 signer: &legacy_signer,
             },
@@ -613,6 +649,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         client_b
             .download(
                 &coordinate,
+                &crate::fixtures::file_digest(&archive),
                 DownloadAuth::Token(complete.download_token.expect("server A token")),
                 &dir.path().join("wrong-scope.zip"),
                 |_, _| {}
@@ -685,6 +722,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     client_b
         .download(
             &coordinate,
+            &crate::fixtures::file_digest(&archive),
             DownloadAuth::Nip98 {
                 signer: &buyer_signer,
             },
@@ -731,6 +769,8 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         id: InstallationId::generate(),
         game_coordinate: coordinate.clone(),
         installation_root: installation_root.clone(),
+        artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+            .expect("artifact ID"),
         package_digest: digest,
         package_format: PackageFormat::Zip,
         resolved_target: host_platform(),
@@ -770,8 +810,12 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         .tags
         .iter()
         .map(|tag_value| match tag_value.as_slice() {
-            [name, _] if name == "file_hash" => {
-                tag(&["file_hash", &hex::encode(Sha256::digest(&bytes2))])
+            // The update swaps the artifact's digest and keeps its ID.
+            [name, id, _, format, targets @ ..] if name == "artifact" => {
+                let digest = hex::encode(Sha256::digest(&bytes2));
+                let mut values = vec![name.as_str(), id.as_str(), digest.as_str(), format.as_str()];
+                values.extend(targets.iter().map(String::as_str));
+                tag(&values)
             }
             [name, _] if name == "version" => tag(&["version", "2"]),
             _ => tag_value.clone(),
@@ -789,7 +833,12 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         .await
         .expect("update archive");
     client_b
-        .upload(&dev_signer, &update, &archive)
+        .upload(
+            &dev_signer,
+            &update,
+            &crate::fixtures::file_digest(&archive),
+            &archive,
+        )
         .await
         .expect("register update B");
     let path2 = dir.path().join("private-v2.zip");
@@ -855,6 +904,8 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         game_coordinate: coordinate.clone(),
         package_id: RetainedPackageId::generate(),
         package_path: path2.clone(),
+        artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
+            .expect("artifact ID"),
         package_digest: digest2,
         package_format: PackageFormat::Zip,
         reinstall: RetainedPackageReinstallSnapshot {
@@ -971,6 +1022,7 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
         client_b
             .download(
                 &coordinate,
+                &crate::fixtures::file_digest(&archive),
                 DownloadAuth::Nip98 {
                     signer: &buyer_signer
                 },
@@ -986,6 +1038,8 @@ async fn aggregate_paid_receipt_discovery_portability_actual_server_failover_and
     client_b
         .download(
             &legacy_coordinate,
+            // The legacy listing was never updated: it still declares version one.
+            &Sha256Digest::parse(&hex::encode(Sha256::digest(&bytes))).expect("v1 digest"),
             DownloadAuth::Nip98 {
                 signer: &legacy_signer,
             },

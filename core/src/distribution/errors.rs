@@ -72,24 +72,18 @@ pub enum ProfileRejection {
     Arguments(ArgumentError),
     #[error("invalid display name: {0}")]
     DisplayName(DisplayNameError),
+    #[error("invalid artifact ID: {0}")]
+    ArtifactId(ProfileIdError),
+    #[error("profile references an artifact the listing does not declare: {artifact_id}")]
+    UnknownArtifact { artifact_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum NoLaunchTierReason {
-    #[error("file_hash tag is missing")]
-    MissingFileHash,
-    #[error("file_hash tag is invalid")]
-    InvalidFileHash,
     #[error("listing is download-only")]
     DownloadOnly,
-    #[error("package tag is missing")]
-    MissingPackage,
-    #[error("package claims a launch tier but no launch profiles are present")]
+    #[error("the selected artifact has no launch profiles")]
     MissingLaunchProfiles,
-    #[error("more than one package tag is present")]
-    MultiplePackages,
-    #[error("no platform tag is present")]
-    MissingPlatform,
     #[error("duplicate syntactically valid profile ID: {profile_id}")]
     DuplicateProfileId { profile_id: String },
     #[error("no valid game launch profile remains")]
@@ -98,6 +92,10 @@ pub enum NoLaunchTierReason {
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ResolveError {
+    #[error("listing has no downloadable artifact: {reason}")]
+    NoFulfillment {
+        reason: super::artifact::ArtifactSetError,
+    },
     #[error("listing has no launch tier: {reason}")]
     NoLaunchTier { reason: NoLaunchTierReason },
     #[error("unsupported package format: {declared}")]
@@ -106,6 +104,11 @@ pub enum ResolveError {
     UnsupportedPlatform {
         declared: Vec<String>,
         host: PlatformTarget,
+    },
+    #[error("more than one artifact claims this host platform")]
+    AmbiguousArtifact {
+        host: PlatformTarget,
+        artifact_ids: Vec<String>,
     },
     #[error("listing has no artifact source")]
     NoSource,
