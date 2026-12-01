@@ -5,7 +5,8 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use arcadestr_core::adp_publish_contract::{
-    AdpLaunchTierIntent, AuthoritativeAdpEditDefect, AuthoritativeProfileRejection,
+    AdpLaunchTierIntent, AdpPublishValidationViolation, AuthoritativeAdpEditDefect,
+    AuthoritativeProfileRejection,
 };
 use arcadestr_core::archive_inspection_contract::{
     ArchiveCandidate, ArchiveCandidateConfidence, ArchiveCandidateReason, ArchiveEntryKind,
@@ -21,11 +22,14 @@ use arcadestr_core::distribution::{
 
 use crate::publish_state::{
     AuthoritativeEditModel, AuthoritativeEditState, BuildState, DefectReviewState, DraftRowId,
-    LaunchMode, ProfileDraftError, PublishState, MAX_BUILDS,
+    LaunchMode, LaunchProfileDraft, ProfileDraftError, PublishState, MAX_BUILDS,
 };
 use crate::tauri_bridge::{
     invoke_query_archive_candidates, invoke_query_archive_files, invoke_query_archive_hazards,
     invoke_query_archive_warnings, invoke_query_archive_working_directories,
+};
+use crate::ui_v2::components::{
+    Dialog, DialogClosePolicy, DialogCloseRequest, DialogDismissal, DialogWidth,
 };
 
 use super::publish::{archive_error_message, archive_request_id};
@@ -120,9 +124,11 @@ fn parse_launch_type(value: &str) -> LaunchType {
 
 fn source_property(kind: PickerKind) -> &'static str {
     match kind {
-        PickerKind::Executable => "validated regular files from the inspected archive index",
+        PickerKind::Executable => {
+            "Files inside the build you chose. Suggestions come first; use Browse all files to see everything."
+        }
         PickerKind::WorkingDirectory => {
-            "validated directories from the inspected archive index, including root (.)"
+            "Folders inside the build you chose. \".\" is the folder the game is installed in."
         }
     }
 }
@@ -485,6 +491,145 @@ fn profile_error_copy(error: ProfileDraftError) -> &'static str {
     }
 }
 
+/// Plain-language copy for a launch/build violation, plus the DOM id of the
+/// control that fixes it. Never hide the specific cause behind a generic
+/// "finish the launch settings" message: the publisher can't act on that.
+pub(super) fn launch_violation_copy(
+    violation: &AdpPublishValidationViolation,
+) -> (String, &'static str) {
+    use AdpPublishValidationViolation as V;
+    const BUILDS: &str = "publish-launch-builds";
+    const PLATFORMS: &str = "publish-launch-platforms";
+    const PROFILES: &str = "publish-launch-profiles";
+    const FILE: &str = "publish-build-file";
+    match violation {
+        V::MissingArtifact => ("Add a build: choose the file players download.".into(), FILE),
+        V::MalformedArtifact { artifact_id, .. } | V::UnsupportedArtifactFormat { artifact_id, .. } => (
+            format!("The file of build \"{artifact_id}\" can't be published. Choose a ZIP, tar.gz or tar.zst file."),
+            FILE,
+        ),
+        V::DuplicateArtifactId { artifact_id } => (
+            format!("Two builds use the ID \"{}\". Give each build its own ID.", artifact_id.as_str()),
+            BUILDS,
+        ),
+        V::DuplicateArtifactDigest { .. } => (
+            "Two builds use the same file. Each build needs its own file.".into(),
+            FILE,
+        ),
+        V::EmptyArtifactTargets { artifact_id } => (
+            format!("Build \"{}\" has no platform. Add the platforms it runs on.", artifact_id.as_str()),
+            PLATFORMS,
+        ),
+        V::InvalidArtifactTarget { target, .. }
+        | V::NonCanonicalArtifactTarget { target, .. }
+        | V::InvalidLaunchPlatform { platform: target }
+        | V::NonCanonicalLaunchPlatform { platform: target, .. }
+        | V::InvalidPlatform { platform: target } => (
+            format!("\"{target}\" isn't a supported platform. Remove it and add it again from the list."),
+            PLATFORMS,
+        ),
+        V::UnsupportedPlatformOs { os } => (format!("The operating system \"{os}\" isn't supported."), PLATFORMS),
+        V::UnsupportedPlatformArch { arch } => (format!("The architecture \"{arch}\" isn't supported."), PLATFORMS),
+        V::OverlappingArtifactTarget { target } => (
+            format!("{}-{} is in more than one build. Each platform belongs to one build.", target.os, target.arch),
+            PLATFORMS,
+        ),
+        V::UndeclaredArtifactTarget { target } | V::UncoveredPlatformTarget { target } => (
+            format!("{}-{} has no build. Add it to a build or remove it.", target.os, target.arch),
+            PLATFORMS,
+        ),
+        V::MissingLaunchPlatform => ("Add at least one platform to the build.".into(), PLATFORMS),
+        V::UnknownLaunchArtifact { artifact_id, .. } => (
+            if artifact_id.is_empty() {
+                "A launch option belongs to a build that no longer exists. Remove it and add it again.".into()
+            } else {
+                format!(
+                    "The build ID \"{artifact_id}\" isn't valid. Use lowercase letters, numbers, - and _, starting with a letter or number."
+                )
+            },
+            BUILDS,
+        ),
+        V::InvalidLaunchDisplayName { profile_id, .. } => (
+            format!("Launch option \"{profile_id}\" needs a name of 1–64 characters."),
+            PROFILES,
+        ),
+        V::InvalidLaunchArguments { profile_id, .. } | V::LaunchArgumentsSerialization { profile_id } => (
+            format!("The arguments of launch option \"{profile_id}\" aren't valid: at most 32, each up to 1024 characters."),
+            PROFILES,
+        ),
+        V::InvalidLaunchTagLength { profile_id, .. } => (
+            format!("Launch option \"{profile_id}\" is too long. Shorten its name, path or arguments."),
+            PROFILES,
+        ),
+        V::MalformedLaunchProfile { profile_id, rejection } => (
+            match rejection {
+                AuthoritativeProfileRejection::MissingRequiredElement => {
+                    if profile_id.trim().is_empty() {
+                        "A launch option has no program yet. Choose the file Play starts.".into()
+                    } else {
+                        format!("Launch option \"{profile_id}\" has no program yet. Choose the file Play starts.")
+                    }
+                }
+                AuthoritativeProfileRejection::ProfileId(_) => {
+                    if profile_id.trim().is_empty() {
+                        "A launch option needs a name.".into()
+                    } else {
+                        format!("The launch option ID \"{profile_id}\" isn't valid. Use lowercase letters, numbers, - and _.")
+                    }
+                }
+                other => format!("Launch option \"{profile_id}\" isn't valid ({}).", profile_rejection_copy(other)),
+            },
+            PROFILES,
+        ),
+        V::UnsupportedLaunchType { profile_id, launch_type } => (
+            format!("Launch option \"{profile_id}\" has an unsupported type \"{launch_type}\"."),
+            PROFILES,
+        ),
+        V::DuplicateLaunchProfileId { profile_id } => (
+            format!("Two launch options use the ID \"{}\". Give each one its own ID.", profile_id.as_str()),
+            PROFILES,
+        ),
+        V::ArtifactWithoutGameProfile { artifact_id } => (
+            format!("Build \"{}\" needs a launch option for Play. Add one and choose its program.", artifact_id.as_str()),
+            PROFILES,
+        ),
+        V::MissingGameLaunchProfile => ("Add a launch option for Play and choose its program.".into(), PROFILES),
+        V::MissingLaunchDefault
+        | V::MalformedLaunchDefault
+        | V::DanglingLaunchDefault { .. }
+        | V::EmptyLaunchDefaultTargets { .. } => (
+            "Choose which launch option Play starts.".into(),
+            PROFILES,
+        ),
+        V::DuplicateLaunchDefaultProfile { profile_id } => (
+            format!("Launch option \"{}\" is set as Play more than once.", profile_id.as_str()),
+            PROFILES,
+        ),
+        V::NonGameLaunchDefault { profile_id } => (
+            format!("Play can only start a launch option of type game; \"{}\" isn't one.", profile_id.as_str()),
+            PROFILES,
+        ),
+        V::InvalidLaunchDefaultTarget { target } | V::NonCanonicalLaunchDefaultTarget { target, .. } => (
+            format!("Play is set for \"{target}\", which isn't a supported platform."),
+            PROFILES,
+        ),
+        V::UndeclaredLaunchDefaultTarget { target }
+        | V::LaunchDefaultOutsideArtifact { target, .. } => (
+            format!("Play is set for {}-{}, but that platform isn't in this launch option's build.", target.os, target.arch),
+            PROFILES,
+        ),
+        V::OverlappingLaunchDefaultTarget { target } => (
+            format!("More than one launch option is set as Play on {}-{}. Keep one.", target.os, target.arch),
+            PROFILES,
+        ),
+        V::UncoveredLaunchDefaultTarget { target } => (
+            format!("Choose what Play starts on {}-{}.", target.os, target.arch),
+            PROFILES,
+        ),
+        other => (format!("The launch settings aren't valid yet ({other:?})."), PROFILES),
+    }
+}
+
 fn hazard_copy(detail: &ArchiveHazardDetail) -> String {
     match detail {
         ArchiveHazardDetail::PathRule { display_path, code } => {
@@ -751,6 +896,53 @@ fn validated_review_projection(
 #[component]
 pub(super) fn BuildTabs(
     state: RwSignal<PublishState>,
+    distribution_revision: RwSignal<u64>,
+    disabled: Signal<bool>,
+) -> impl IntoView {
+    let bump =
+        move || distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+    view! {
+        <div id="publish-launch-builds" class="v2-hub-build-tabs">
+            <div class="v2-hub-segmented" role="tablist" aria-label="Builds">
+                {move || {
+                    let snapshot = state.get();
+                    let active = snapshot.active_build;
+                    snapshot.builds.iter().map(|build| {
+                        let row = build.draft.row_id;
+                        let selected = row == active;
+                        // Players know builds by platform; the ID is internal.
+                        let label = if build.draft.targets.is_empty() {
+                            "New build · no platform yet".to_string()
+                        } else {
+                            build.draft.targets.join(", ")
+                        };
+                        let invalid = build.draft.targets.is_empty();
+                        view! {
+                            <button type="button" role="tab"
+                                aria-selected=if selected { "true" } else { "false" }
+                                class=if selected { "v2-hub-segment v2-hub-segment-active" } else { "v2-hub-segment" }
+                                disabled=move || disabled.get()
+                                on:click=move |_| state.update(|state| { state.select_build(row); })>
+                                {label}
+                                {invalid.then(|| view! { <span class="v2-hub-tab-flag" aria-hidden="true">" !"</span><span class="sr-only">" needs attention"</span> })}
+                            </button>
+                        }
+                    }).collect_view()
+                }}
+            </div>
+            <button type="button" class="v2-btn-secondary v2-hub-add"
+                disabled=move || { disabled.get() || state.get().builds.len() >= MAX_BUILDS }
+                on:click=move |_| { state.update(|state| { state.add_build(); }); bump(); }>
+                "+ Add build"
+            </button>
+        </div>
+    }
+}
+
+/// Removing the active build. Its ID is assigned automatically and never edited.
+#[component]
+pub(super) fn BuildRemove(
+    state: RwSignal<PublishState>,
     platforms_input: RwSignal<String>,
     distribution_revision: RwSignal<u64>,
     on_remove: Callback<Option<ArchiveFileSelection>>,
@@ -759,70 +951,25 @@ pub(super) fn BuildTabs(
     let bump =
         move || distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
     view! {
-        <div id="publish-launch-builds" class="v2-create-fields">
-            <div class="v2-create-row-between">
-                <div>
-                    <h4 class="v2-create-subsection-title">"Builds"</h4>
-                    <p class="v2-create-help">"Add one build per set of platforms, for example a Windows ZIP and a Linux tar.zst. Players only download the build for their system."</p>
-                </div>
-                <button type="button" class="v2-btn-secondary"
-                    disabled=move || { disabled.get() || state.get().builds.len() >= MAX_BUILDS }
-                    on:click=move |_| { state.update(|state| { state.add_build(); }); bump(); }>
-                    "Add build"
+        <div class="v2-hub-build-meta">
+            <Show when=move || { state.get().builds.len() > 1 }>
+                <button type="button" class="v2-btn-ghost v2-btn-danger"
+                    disabled=move || disabled.get()
+                    on:click=move |_| {
+                        let mut removed = None;
+                        state.update(|state| {
+                            let row = state.active_build;
+                            removed = state.remove_build(row);
+                            platforms_input.set(state.declared_targets().join(", "));
+                        });
+                        if let Some(selection) = removed {
+                            on_remove.run(selection);
+                        }
+                        bump();
+                    }>
+                    "Remove build"
                 </button>
-            </div>
-            <div class="v2-create-chip-row" role="tablist" aria-label="Builds">
-                {move || {
-                    let snapshot = state.get();
-                    let active = snapshot.active_build;
-                    snapshot.builds.iter().map(|build| {
-                        let row = build.draft.row_id;
-                        let selected = row == active;
-                        let label = build_label(build);
-                        view! {
-                            <button type="button" role="tab"
-                                aria-selected=if selected { "true" } else { "false" }
-                                class=if selected { "v2-create-mode-option v2-create-mode-selected" } else { "v2-create-mode-option" }
-                                disabled=move || disabled.get()
-                                on:click=move |_| state.update(|state| { state.select_build(row); })>
-                                {label}
-                            </button>
-                        }
-                    }).collect_view()
-                }}
-            </div>
-            <div class="v2-create-field-pair">
-                <label>
-                    <span class="v2-create-field-label">"Build ID (letters, numbers, - and _)"</span>
-                    <input class="v2-input"
-                        prop:value=move || state.get().active().draft.artifact_id.clone()
-                        placeholder=move || state.get().active().draft.effective_artifact_id()
-                        on:input:target=move |event| {
-                            state.update(|state| { let row = state.active_build; state.set_build_artifact_id(row, event.target().value()); });
-                            bump();
-                        }
-                        disabled=move || disabled.get() />
-                    <span class="v2-create-help">"Keep it stable across updates; installed copies remember it. Leave empty to use the platform name."</span>
-                </label>
-                <div>
-                    <button type="button" class="v2-create-media-link v2-create-media-remove"
-                        disabled=move || { disabled.get() || state.get().builds.len() <= 1 }
-                        on:click=move |_| {
-                            let mut removed = None;
-                            state.update(|state| {
-                                let row = state.active_build;
-                                removed = state.remove_build(row);
-                                platforms_input.set(state.declared_targets().join(", "));
-                            });
-                            if let Some(selection) = removed {
-                                on_remove.run(selection);
-                            }
-                            bump();
-                        }>
-                        "Remove this build"
-                    </button>
-                </div>
-            </div>
+            </Show>
         </div>
     }
 }
@@ -1294,152 +1441,352 @@ pub(super) fn PublishLaunchEditor(
         }));
     });
 
+    let launchable = move || matches!(state.get().launch, LaunchMode::Launchable(_));
+    let profile_rows = move || {
+        state.with(|state| match &state.launch {
+            LaunchMode::Launchable(tier) => tier
+                .profiles_for_build(state.active_build)
+                .map(|profile| profile.row_id)
+                .collect::<Vec<_>>(),
+            LaunchMode::DownloadOnly => Vec::new(),
+        })
+    };
+
     view! {
-        <section class="v2-create-launch" aria-labelledby="publish-launch-title">
-            <div>
-                <h3 id="publish-launch-title" class="v2-create-subsection-title">{move || if matches!(state.get().launch, LaunchMode::Launchable(_)) { "Platforms and launch options" } else { "Platforms" }}</h3>
-                <p class="v2-create-help">{move || if matches!(state.get().launch, LaunchMode::Launchable(_)) {
-                    "Which systems the build runs on, and what Play starts. Incomplete launch options are never published."
-                } else {
-                    "Which systems the build runs on."
-                }}</p>
+        <section class="v2-create-launch v2-hub-block" aria-labelledby="publish-launch-title">
+            <div class="v2-hub-block-heading">
+                <h3 id="publish-launch-title" class="v2-hub-block-title">"Platforms"</h3>
+                <p class="v2-create-help">"The systems this build runs on. Players only see builds for their own system."</p>
             </div>
 
             {move || authoritative.get().map(|model| view! {
                 <AuthoritativeLaunchStatus model=model defect_review=defect_review disabled=disabled />
             })}
 
-            <div id="publish-launch-package" class="v2-create-subpanel">
-                <span class="v2-create-field-label">"Detected package format"</span>
-                <p class="v2-create-mono-value">{move || {
-                    let snapshot = state.get();
-                    let build = snapshot.active();
-                    match (&build.archive.summary, &build.draft.existing) {
-                        (Some(summary), _) => package_format_label(&summary.detected_format).to_string(),
-                        (None, Some(existing)) => format!("{} (current build)", package_format_label(&existing.format)),
-                        (None, None) => "Select and inspect an archive".to_string(),
-                    }
-                }}</p>
-                <p class="v2-create-help">"Detected from the archive's contents."</p>
-            </div>
+            <PlatformEditor state=state platforms_input=platforms_input distribution_revision=distribution_revision platform_revision=platform_revision os_choice=os_choice arch_choice=arch_choice disabled=disabled />
 
             <ArchiveSafety state=state hazard_pages=hazard_pages warning_pages=warning_pages loading=hazard_loading error=hazard_error />
-
-            <PlatformEditor state=state platforms_input=platforms_input distribution_revision=distribution_revision platform_revision=platform_revision os_choice=os_choice arch_choice=arch_choice disabled=disabled />
 
             <Show when=move || matches!(state.get().launch, LaunchMode::DownloadOnly)>
                 <p class="v2-create-inline-note">"Players download the file and run it themselves; there's no Play button."</p>
             </Show>
 
-            <Show when=move || matches!(state.get().launch, LaunchMode::Launchable(_))>
-                <div class="v2-create-fields">
-                    <div id="publish-launch-profiles" class="v2-create-fields">
-                        <div class="v2-create-row-between">
-                            <div><h4 class="v2-create-subsection-title">"Launch options"</h4><p class="v2-create-help">"What players can start from their library. You need at least one of type \"game\"."</p></div>
-                            <button type="button" class="v2-btn-secondary" disabled=move || disabled.get() on:click=move |_| {
-                                state.update(|state| { state.add_profile(); });
-                                distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
-                            }>"Add profile"</button>
+            <Show when=launchable>
+                <div id="publish-launch-profiles" class="v2-hub-block">
+                    <div class="v2-hub-block-heading v2-create-row-between">
+                        <div>
+                            <h3 class="v2-hub-block-title">"What Play starts"</h3>
+                            <p class="v2-create-help">"Pick the program players start with Play. Add more launch options for things like a settings tool or a server."</p>
                         </div>
-                        <Show when=move || matches!(state.get().launch, LaunchMode::Launchable(tier) if !tier.profiles.is_empty() && tier.platforms.iter().any(|target| !tier.publisher_default_assignments.iter().any(|assignment| &assignment.target == target)))>
-                            <p class="v2-create-inline-error" role="alert">"Choose what Play starts on every platform before publishing."</p>
-                        </Show>
-                        {move || {
-                            let snapshot = state.get();
-                            let active_build = snapshot.active_build;
-                            let (profiles, validations) = match snapshot.launch {
-                                LaunchMode::Launchable(tier) => {
-                                    let validations = tier.live_profile_validation();
-                                    let profiles = tier.profiles_for_build(active_build).cloned().collect::<Vec<_>>();
-                                    (profiles, validations)
-                                },
-                                LaunchMode::DownloadOnly => (Vec::new(), Vec::new()),
-                            };
-                            let archive_ready = state.get().archive().summary.is_some();
-                            let archive_hint = (!archive_ready && !profiles.is_empty()).then(|| view! { <p class="v2-create-help" role="note">"Select the build file to confirm each profile's executable and working directory."</p> });
-                            if profiles.is_empty() {
-                                view! { <p class="v2-create-empty">"No launch options yet. Add one, then choose the platforms where Play starts it."</p> }.into_any()
-                            } else {
-                                let count = profiles.len();
-                                view! { <div>{archive_hint}{
-                                profiles.into_iter().enumerate().map(|(index, profile)| {
-                                        let row_id = profile.row_id;
-                                        let is_game = profile.launch_type == LaunchType::Game;
-                                        let errors = visible_profile_errors(validations.iter().find(|entry| entry.row_id == row_id).map(|entry| entry.errors.clone()).unwrap_or_default(), archive_ready);
-                                    view! {
-                                        <article class="v2-create-profile-card">
-                                            <div class="v2-create-row-between">
-                                                <h5 class="v2-create-field-label">{format!("Profile {}", index + 1)}</h5>
-                                                <div class="v2-create-inline-row">
-                                                    <button type="button" class="v2-create-media-link" disabled=move || disabled.get() || index == 0 on:click=move |_| { state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.reorder_profile(row_id, index.saturating_sub(1)); }); }>"Move up"</button>
-                                                    <button type="button" class="v2-create-media-link" disabled=move || disabled.get() || (index + 1 >= count) on:click=move |_| { state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.reorder_profile(row_id, index + 1); }); }>"Move down"</button>
-                                                    <button type="button" class="v2-create-media-link v2-create-media-remove" disabled=move || disabled.get() on:click=move |_| { state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.remove_profile(row_id); }); }>"Remove"</button>
-                                                </div>
-                                            </div>
-                                            <div class="v2-create-field-pair">
-                                                <label><span class="v2-create-field-label">"ID (letters, numbers, - and _)"</span><input class="v2-input" prop:value=profile.profile_id on:input:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { profile.profile_id = event.target().value(); } }) disabled=move || disabled.get() /></label>
-                                                <label><span class="v2-create-field-label">"Display name"</span><input class="v2-input" prop:value=profile.display_name on:input:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { profile.display_name = event.target().value(); } }) disabled=move || disabled.get() /></label>
-                                            </div>
-                                            <label><span class="v2-create-field-label">"Type"</span><select class="v2-input" prop:value=launch_type_value(&profile.launch_type) on:change:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.set_profile_launch_type(row_id, parse_launch_type(&event.target().value())); }) disabled=move || disabled.get()><option value="game">"game"</option><option value="config">"config"</option><option value="server">"server"</option><option value="editor">"editor"</option><option value="tool">"tool"</option></select></label>
-                                            {is_game.then(|| view! {
-                                                <div class="v2-create-fields">
-                                                    <label class="v2-create-checkbox-row">
-                                                        <input
-                                                            type="checkbox"
-                                                            prop:checked=move || match state.get().launch {
-                                                                LaunchMode::Launchable(tier) => tier.profile_has_publisher_defaults(row_id),
-                                                                LaunchMode::DownloadOnly => false,
-                                                            }
-                                                            on:change:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.set_publisher_default_profile(row_id, event.target().checked()); })
-                                                            disabled=move || disabled.get()
-                                                        />
-                                                        "Play starts this option"
-                                                    </label>
-                                                    <Show when=move || matches!(state.get().launch, LaunchMode::Launchable(tier) if tier.profile_has_publisher_defaults(row_id))>
-                                                        <fieldset class="v2-create-fields">
-                                                            <legend class="v2-create-help">"Platforms where Play starts this option"</legend>
-                                                            {move || match state.get().launch {
-                                                                LaunchMode::Launchable(tier) => tier.profile_targets(row_id).into_iter().map(|target| {
-                                                                    let checked_target = target.clone();
-                                                                    let changed_target = target.clone();
-                                                                    view! {
-                                                                        <label class="v2-create-checkbox-row">
-                                                                            <input
-                                                                                type="checkbox"
-                                                                                prop:checked=move || matches!(state.get().launch, LaunchMode::Launchable(tier) if tier.publisher_default_assignments.iter().any(|assignment| assignment.row_id == row_id && assignment.target == checked_target))
-                                                                                on:change:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.assign_publisher_default(row_id, &changed_target, event.target().checked()); })
-                                                                                disabled=move || disabled.get()
-                                                                            />
-                                                                            {target}
-                                                                        </label>
-                                                                    }
-                                                                }).collect_view(),
-                                                                LaunchMode::DownloadOnly => Vec::new().into_iter().collect_view(),
-                                                            }}
-                                                        </fieldset>
-                                                    </Show>
-                                                </div>
-                                            })}
-                                            <div class="v2-create-field-pair">
-                                                <div><span class="v2-create-field-label">"Executable"</span><p class="v2-create-mono-value">{if profile.executable.text.is_empty() { "Not selected".to_string() } else { profile.executable.text.clone() }}</p>{(profile.executable.stale && archive_ready).then(|| view! { <p class="v2-create-inline-error">"This value belongs to the previous archive and requires reconfirmation. Reselect it against the new index."</p> })}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || state.get().archive().summary.is_none() on:click=move |_| open_picker.run((row_id, PickerKind::Executable))>"Choose from archive"</button></div>
-                                                <div><span class="v2-create-field-label">"Working directory"</span><p class="v2-create-mono-value">{profile.working_dir.text.clone()}</p>{(profile.working_dir.stale && archive_ready).then(|| view! { <p class="v2-create-inline-error">"This value belongs to the previous archive and requires reconfirmation. Reselect it against the new index."</p> })}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || state.get().archive().summary.is_none() on:click=move |_| open_picker.run((row_id, PickerKind::WorkingDirectory))>"Choose from archive"</button></div>
-                                            </div>
-                                            <div><div class="v2-create-row-between"><span class="v2-create-field-label">"Arguments"</span><span class="v2-create-help">{format!("{} / {ARGUMENT_MAX} separate arguments", profile.arguments.len())}</span></div>{profile.arguments.into_iter().enumerate().map(|(argument_index, argument)| view! { <div class="v2-create-inline-row"><input class="v2-input" aria-label=format!("Argument {}", argument_index + 1) prop:value=argument on:input:target=move |event| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { if let Some(argument) = profile.arguments.get_mut(argument_index) { *argument = event.target().value(); } } }) disabled=move || disabled.get() /><button type="button" class="v2-create-media-link v2-create-media-remove" on:click=move |_| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { if argument_index < profile.arguments.len() { profile.arguments.remove(argument_index); } } }) disabled=move || disabled.get()>"Remove"</button></div> }).collect_view()}<button type="button" class="v2-btn-secondary" disabled=move || disabled.get() || (state.get().launch_profile_argument_count(row_id) >= ARGUMENT_MAX) on:click=move |_| state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { if let Some(profile) = tier.profiles.iter_mut().find(|profile| profile.row_id == row_id) { if profile.arguments.len() < ARGUMENT_MAX { profile.arguments.push(String::new()); } } })>"Add argument"</button><p class="v2-create-help">"Each row is one literal argument. No command string, JSON, shell parsing, expansion, or substitution."</p></div>
-                                            {(!errors.is_empty()).then(|| view! { <ul class="v2-create-profile-errors">{errors.into_iter().map(|error| view! { <li>{profile_error_copy(error)}</li> }).collect_view()}</ul> })}
-                                        </article>
-                                    }
-                                }).collect_view()}</div>}.into_any()
-                            }
-                        }}
+                        <button type="button" class="v2-btn-secondary v2-hub-add" disabled=move || disabled.get() on:click=move |_| {
+                            state.update(|state| { state.add_profile(); });
+                            distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+                        }>"+ Add launch option"</button>
                     </div>
+                    <Show when=move || matches!(state.get().launch, LaunchMode::Launchable(tier) if !tier.profiles.is_empty() && tier.platforms.iter().any(|target| !tier.publisher_default_assignments.iter().any(|assignment| &assignment.target == target)))>
+                        <p class="v2-create-inline-error" role="alert">"Choose what Play starts on every platform: tick \"Play starts this\" on one launch option."</p>
+                    </Show>
+                    <Show when=move || state.get().archive().summary.is_none() && !profile_rows().is_empty()>
+                        <p class="v2-create-help" role="note">"Choose the build file first; then you can pick the program from inside it."</p>
+                    </Show>
+                    <Show
+                        when=move || !profile_rows().is_empty()
+                        fallback=|| view! { <p class="v2-create-empty">"No launch options yet. Add one, then choose the program Play starts."</p> }
+                    >
+                        <div class="v2-hub-profile-list">
+                            <For each=profile_rows key=|row| *row let:row_id>
+                                <ProfileCard state=state row_id=row_id rows=Signal::derive(profile_rows) open_picker=open_picker distribution_revision=distribution_revision disabled=disabled />
+                            </For>
+                        </div>
+                    </Show>
                 </div>
             </Show>
 
-            <Show when=move || picker.get().is_some()>
-                <PathPickerShell picker=picker search=picker_search candidate_target=candidate_target offset=picker_offset loading=picker_loading error=picker_error file_page=file_page directory_page=directory_page candidate_page=candidate_page choose_file=choose_file choose_directory=choose_directory choose_candidate=choose_candidate close=close_picker state=state />
-            </Show>
+            <Dialog
+                id="publish-path-picker"
+                open=Signal::derive(move || picker.get().is_some())
+                title=Signal::derive(move || match picker.get().map(|open| open.kind) {
+                    Some(PickerKind::WorkingDirectory) => "Choose the working directory".to_string(),
+                    _ => "Choose the program Play starts".to_string(),
+                })
+                kicker="From your build"
+                width=DialogWidth::Wide
+                policy=DialogClosePolicy::Dismissible
+                dismissal=DialogDismissal::keyboard_and_button()
+                close_label="Cancel"
+                on_close=UnsyncCallback::new(move |_: DialogCloseRequest| close_picker.run(()))
+            >
+                <Show when=move || picker.get().is_some()>
+                    <PathPickerShell picker=picker search=picker_search candidate_target=candidate_target offset=picker_offset loading=picker_loading error=picker_error file_page=file_page directory_page=directory_page candidate_page=candidate_page choose_file=choose_file choose_directory=choose_directory choose_candidate=choose_candidate state=state />
+                </Show>
+            </Dialog>
         </section>
     }
+}
+
+fn update_profile(
+    state: RwSignal<PublishState>,
+    row_id: DraftRowId,
+    edit: impl FnOnce(&mut LaunchProfileDraft),
+) {
+    state.update(|state| {
+        if let LaunchMode::Launchable(tier) = &mut state.launch {
+            if let Some(profile) = tier
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.row_id == row_id)
+            {
+                edit(profile);
+            }
+        }
+    });
+}
+
+/// One launch option. Keyed by its row so typing never rebuilds the card and
+/// focus stays in the field being edited.
+#[component]
+fn ProfileCard(
+    state: RwSignal<PublishState>,
+    row_id: DraftRowId,
+    rows: Signal<Vec<DraftRowId>>,
+    open_picker: Callback<(DraftRowId, PickerKind)>,
+    distribution_revision: RwSignal<u64>,
+    disabled: Signal<bool>,
+) -> impl IntoView {
+    let profile = move || {
+        state.with(|state| match &state.launch {
+            LaunchMode::Launchable(tier) => tier
+                .profiles
+                .iter()
+                .find(|profile| profile.row_id == row_id)
+                .cloned(),
+            LaunchMode::DownloadOnly => None,
+        })
+    };
+    let bump =
+        move || distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+    let index = move || {
+        rows.get()
+            .iter()
+            .position(|row| *row == row_id)
+            .unwrap_or_default()
+    };
+    let count = move || rows.get().len();
+    let archive_ready = move || state.with(|state| state.archive().summary.is_some());
+    let errors = move || {
+        let validation = state.with(|state| match &state.launch {
+            LaunchMode::Launchable(tier) => tier
+                .live_profile_validation()
+                .into_iter()
+                .find(|entry| entry.row_id == row_id)
+                .map(|entry| entry.errors)
+                .unwrap_or_default(),
+            LaunchMode::DownloadOnly => Vec::new(),
+        });
+        visible_profile_errors(validation, archive_ready())
+    };
+    let has_error = move |kind: ProfileDraftError| errors().contains(&kind);
+    let is_game = move || profile().is_some_and(|profile| profile.launch_type == LaunchType::Game);
+    let is_default = move || matches!(state.get().launch, LaunchMode::Launchable(tier) if tier.profile_has_publisher_defaults(row_id));
+    let targets = move || match state.get().launch {
+        LaunchMode::Launchable(tier) => tier.profile_targets(row_id),
+        LaunchMode::DownloadOnly => Vec::new(),
+    };
+    // Advanced fields hide behind a disclosure unless one of them is wrong.
+    let advanced_problem = move || {
+        errors().iter().any(|error| {
+            matches!(
+                error,
+                ProfileDraftError::InvalidArguments
+                    | ProfileDraftError::WorkingDirectoryNotConfirmed
+            )
+        })
+    };
+    let name_id = format!("publish-profile-{}-name", row_id_text(row_id));
+    let type_id = format!("publish-profile-{}-type", row_id_text(row_id));
+    let program_label_id = format!("publish-profile-{}-program", row_id_text(row_id));
+    let workdir_label_id = format!("publish-profile-{}-workdir", row_id_text(row_id));
+
+    view! {
+        <article class="v2-hub-card v2-hub-profile-card">
+            <div class="v2-create-row-between">
+                <h4 class="v2-hub-card-title">{move || {
+                    let name = profile().map(|profile| profile.display_name).unwrap_or_default();
+                    if name.trim().is_empty() { format!("Launch option {}", index() + 1) } else { name }
+                }}</h4>
+                <div class="v2-hub-card-actions">
+                    <Show when=move || { count() > 1 }>
+                        <button type="button" class="v2-btn-ghost v2-hub-icon-btn" aria-label="Move up" title="Move up" disabled=move || disabled.get() || index() == 0 on:click=move |_| {
+                            let target = index().saturating_sub(1);
+                            state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.reorder_profile(row_id, target); });
+                            bump();
+                        }>"↑"</button>
+                        <button type="button" class="v2-btn-ghost v2-hub-icon-btn" aria-label="Move down" title="Move down" disabled=move || { disabled.get() || index() + 1 >= count() } on:click=move |_| {
+                            let target = index() + 1;
+                            state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.reorder_profile(row_id, target); });
+                            bump();
+                        }>"↓"</button>
+                    </Show>
+                    <button type="button" class="v2-btn-ghost v2-btn-danger" disabled=move || disabled.get() on:click=move |_| {
+                        state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.remove_profile(row_id); });
+                        bump();
+                    }>"Remove"</button>
+                </div>
+            </div>
+
+            <div class="v2-create-field-pair">
+                <div class="v2-hub-field">
+                    <label for=name_id.clone() class="v2-create-field-label">"Name players see"</label>
+                    <input id=name_id class="v2-input" placeholder="Play"
+                        aria-invalid=move || if has_error(ProfileDraftError::InvalidDisplayName) { "true" } else { "false" }
+                        prop:value=move || profile().map(|profile| profile.display_name).unwrap_or_default()
+                        on:input:target=move |event| {
+                            let next = event.target().value();
+                            update_profile(state, row_id, |profile| profile.display_name = next);
+                            bump();
+                        }
+                        disabled=move || disabled.get() />
+                    {move || has_error(ProfileDraftError::InvalidDisplayName).then(|| view! { <p class="v2-create-inline-error">"Enter a name of 1–64 characters."</p> })}
+                </div>
+                <div class="v2-hub-field">
+                    <span id=program_label_id.clone() class="v2-create-field-label">"Program"</span>
+                    <button type="button" class="v2-create-file-button"
+                        aria-labelledby=program_label_id
+                        aria-invalid=move || if has_error(ProfileDraftError::ExecutableNotConfirmed) { "true" } else { "false" }
+                        disabled=move || disabled.get() || !archive_ready()
+                        on:click=move |_| open_picker.run((row_id, PickerKind::Executable))>
+                        {move || {
+                            let text = profile().map(|profile| profile.executable.text).unwrap_or_default();
+                            if !archive_ready() && text.is_empty() { "Choose the build file first".to_string() }
+                            else if text.is_empty() { "Choose the program…".to_string() }
+                            else { text }
+                        }}
+                    </button>
+                    {move || has_error(ProfileDraftError::ExecutableNotConfirmed).then(|| view! {
+                        <p class="v2-create-inline-error">{if profile().is_some_and(|profile| profile.executable.stale) { "The build file changed. Choose the program again." } else { "Choose the program Play starts." }}</p>
+                    })}
+                </div>
+            </div>
+
+            <Show when=is_game>
+                <div class="v2-hub-play-default">
+                    <label class="v2-create-checkbox-row">
+                        <input type="checkbox"
+                            prop:checked=is_default
+                            on:change:target=move |event| {
+                                let checked = event.target().checked();
+                                state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.set_publisher_default_profile(row_id, checked); });
+                                bump();
+                            }
+                            disabled=move || disabled.get() />
+                        "Play starts this"
+                    </label>
+                    <Show when=move || { is_default() && targets().len() > 1 }>
+                        <fieldset class="v2-hub-inline-fieldset">
+                            <legend class="v2-create-help">"On these platforms:"</legend>
+                            {move || targets().into_iter().map(|target| {
+                                let checked_target = target.clone();
+                                let changed_target = target.clone();
+                                view! {
+                                    <label class="v2-create-checkbox-row">
+                                        <input type="checkbox"
+                                            prop:checked=move || matches!(state.get().launch, LaunchMode::Launchable(tier) if tier.publisher_default_assignments.iter().any(|assignment| assignment.row_id == row_id && assignment.target == checked_target))
+                                            on:change:target=move |event| {
+                                                let checked = event.target().checked();
+                                                state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.assign_publisher_default(row_id, &changed_target, checked); });
+                                                bump();
+                                            }
+                                            disabled=move || disabled.get() />
+                                        {target}
+                                    </label>
+                                }
+                            }).collect_view()}
+                        </fieldset>
+                    </Show>
+                </div>
+            </Show>
+
+            <details class="v2-hub-more" prop:open=move || advanced_problem()>
+                <summary>"More options · type, working directory, arguments"</summary>
+                <div class="v2-hub-more-body">
+                    <div class="v2-create-field-pair">
+                        <div class="v2-hub-field">
+                            <label for=type_id.clone() class="v2-create-field-label">"Type"</label>
+                            <select id=type_id class="v2-input"
+                                prop:value=move || profile().map(|profile| launch_type_value(&profile.launch_type)).unwrap_or("game")
+                                on:change:target=move |event| {
+                                    let value = parse_launch_type(&event.target().value());
+                                    state.update(|state| if let LaunchMode::Launchable(tier) = &mut state.launch { tier.set_profile_launch_type(row_id, value); });
+                                    bump();
+                                }
+                                disabled=move || disabled.get()>
+                                <option value="game">"Game"</option>
+                                <option value="config">"Settings / configuration"</option>
+                                <option value="server">"Server"</option>
+                                <option value="editor">"Editor"</option>
+                                <option value="tool">"Tool"</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="v2-hub-field">
+                        <span id=workdir_label_id.clone() class="v2-create-field-label">"Working directory"</span>
+                        <button type="button" class="v2-create-file-button"
+                            aria-labelledby=workdir_label_id
+                            aria-invalid=move || if has_error(ProfileDraftError::WorkingDirectoryNotConfirmed) { "true" } else { "false" }
+                            disabled=move || disabled.get() || !archive_ready()
+                            on:click=move |_| open_picker.run((row_id, PickerKind::WorkingDirectory))>
+                            {move || {
+                                let text = profile().map(|profile| profile.working_dir.text).unwrap_or_default();
+                                if text.is_empty() || text == "." { ". (the game's install folder)".to_string() } else { text }
+                            }}
+                        </button>
+                        {move || has_error(ProfileDraftError::WorkingDirectoryNotConfirmed).then(|| view! { <p class="v2-create-inline-error">"The build file changed. Choose the working directory again."</p> })}
+                    </div>
+                    <div class="v2-hub-field">
+                        <div class="v2-create-row-between">
+                            <span class="v2-create-field-label">"Arguments"</span>
+                            <span class="v2-create-help">{move || format!("{} of {ARGUMENT_MAX}", profile().map(|profile| profile.arguments.len()).unwrap_or_default())}</span>
+                        </div>
+                        <For
+                            each={move || (0..profile().map(|profile| profile.arguments.len()).unwrap_or_default()).collect::<Vec<usize>>()}
+                            key=|argument_index| *argument_index
+                            let:argument_index
+                        >
+                            <div class="v2-create-inline-row">
+                                <input class="v2-input" aria-label=format!("Argument {}", argument_index + 1)
+                                    prop:value=move || profile().and_then(|profile| profile.arguments.get(argument_index).cloned()).unwrap_or_default()
+                                    on:input:target=move |event| {
+                                        let value = event.target().value();
+                                        update_profile(state, row_id, |profile| if let Some(argument) = profile.arguments.get_mut(argument_index) { *argument = value; });
+                                        bump();
+                                    }
+                                    disabled=move || disabled.get() />
+                                <button type="button" class="v2-btn-ghost v2-btn-danger" aria-label=format!("Remove argument {}", argument_index + 1) on:click=move |_| {
+                                    update_profile(state, row_id, |profile| if argument_index < profile.arguments.len() { profile.arguments.remove(argument_index); });
+                                    bump();
+                                } disabled=move || disabled.get()>"Remove"</button>
+                            </div>
+                        </For>
+                        {move || has_error(ProfileDraftError::InvalidArguments).then(|| view! { <p class="v2-create-inline-error">{profile_error_copy(ProfileDraftError::InvalidArguments)}</p> })}
+                        <div class="v2-create-inline-row">
+                            <button type="button" class="v2-btn-secondary" disabled=move || { disabled.get() || state.get().launch_profile_argument_count(row_id) >= ARGUMENT_MAX } on:click=move |_| {
+                                update_profile(state, row_id, |profile| if profile.arguments.len() < ARGUMENT_MAX { profile.arguments.push(String::new()); });
+                                bump();
+                            }>"+ Add argument"</button>
+                        </div>
+                        <p class="v2-create-help">"Each box is passed to the program exactly as typed, one argument per box."</p>
+                    </div>
+                </div>
+            </details>
+        </article>
+    }
+}
+
+fn row_id_text(row_id: DraftRowId) -> String {
+    format!("{row_id:?}")
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect()
 }
 
 #[component]
@@ -1588,11 +1935,20 @@ fn PlatformEditor(
     disabled: Signal<bool>,
 ) -> impl IntoView {
     view! {
-        <div id="publish-launch-platforms" class="v2-create-subpanel">
-            <span class="v2-create-field-label">"Platforms of this build"</span>
-            <div class="v2-create-platform-controls">
-                <label><span class="v2-create-help">"Operating system"</span><select class="v2-input" prop:value=move || os_choice.get() on:change:target=move |event| os_choice.set(event.target().value()) disabled=move || disabled.get()><option value="windows">"windows"</option><option value="linux">"linux"</option><option value="macos">"macos"</option></select></label>
-                <label><span class="v2-create-help">"Architecture"</span><select class="v2-input" prop:value=move || arch_choice.get() on:change:target=move |event| arch_choice.set(event.target().value()) disabled=move || disabled.get()><option value="x86_64">"x86_64"</option><option value="aarch64">"aarch64"</option></select></label>
+        <div id="publish-launch-platforms" class="v2-hub-platforms">
+            <div class="v2-create-chip-row" role="list" aria-label="Platforms of this build">
+                {move || {
+                    let targets = active_build_targets(&state.get());
+                    if targets.is_empty() {
+                        view! { <span class="v2-create-inline-error" role="listitem">"No platform yet. Add the systems this build runs on."</span> }.into_any()
+                    } else {
+                        targets.into_iter().map(|target| { let removed = target.clone(); view! { <span class="v2-create-chip" role="listitem">{target}<button type="button" class="v2-create-chip-remove" aria-label=format!("Remove {removed}") disabled=move || disabled.get() on:click=move |_| { let values = active_build_targets(&state.get_untracked()).into_iter().filter(|value| value != &removed).collect::<Vec<_>>(); set_active_build_targets(state, platforms_input, values); distribution_revision.update(|revision| *revision = revision.wrapping_add(1)); platform_revision.update(|revision| *revision = revision.wrapping_add(1)); }>"×"</button></span> } }).collect_view().into_any()
+                    }
+                }}
+            </div>
+            <div class="v2-hub-platform-add">
+                <label><span class="sr-only">"Operating system"</span><select class="v2-input" prop:value=move || os_choice.get() on:change:target=move |event| os_choice.set(event.target().value()) disabled=move || disabled.get()><option value="windows">"Windows"</option><option value="linux">"Linux"</option><option value="macos">"macOS"</option></select></label>
+                <label><span class="sr-only">"Architecture"</span><select class="v2-input" prop:value=move || arch_choice.get() on:change:target=move |event| arch_choice.set(event.target().value()) disabled=move || disabled.get()><option value="x86_64">"x86_64 (Intel/AMD 64-bit)"</option><option value="aarch64">"aarch64 (ARM 64-bit)"</option></select></label>
                 <button type="button" class="v2-btn-secondary" disabled=move || disabled.get() on:click=move |_| {
                     let target = format!("{}-{}", os_choice.get_untracked(), arch_choice.get_untracked());
                     let mut values = active_build_targets(&state.get_untracked());
@@ -1602,10 +1958,9 @@ fn PlatformEditor(
                     set_active_build_targets(state, platforms_input, values);
                     distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
                     platform_revision.update(|revision| *revision = revision.wrapping_add(1));
-                }>"Add target"</button>
+                }>"+ Add platform"</button>
             </div>
-            <div class="v2-create-chip-row">{move || active_build_targets(&state.get()).into_iter().map(|target| { let removed = target.clone(); view! { <span class="v2-create-chip">{target}<button type="button" class="v2-create-chip-remove" aria-label=format!("Remove {removed}") disabled=move || disabled.get() on:click=move |_| { let values = active_build_targets(&state.get_untracked()).into_iter().filter(|value| value != &removed).collect::<Vec<_>>(); set_active_build_targets(state, platforms_input, values); distribution_revision.update(|revision| *revision = revision.wrapping_add(1)); platform_revision.update(|revision| *revision = revision.wrapping_add(1)); }>"Remove"</button></span> } }).collect_view()}</div>
-            <p class="v2-create-help">"Each platform belongs to exactly one build. Adding a platform here moves it out of any other build."</p>
+            <p class="v2-create-help">"A platform belongs to one build; adding it here moves it out of any other build."</p>
         </div>
     }
 }
@@ -1671,15 +2026,53 @@ fn ArchiveSafety(
     loading: RwSignal<bool>,
     error: RwSignal<Option<String>>,
 ) -> impl IntoView {
+    let format_label = move || {
+        let snapshot = state.get();
+        let build = snapshot.active();
+        match (&build.archive.summary, &build.draft.existing) {
+            (Some(summary), _) => Some(package_format_label(&summary.detected_format).to_string()),
+            (None, Some(existing)) => Some(format!(
+                "{} · current build",
+                package_format_label(&existing.format)
+            )),
+            (None, None) => None,
+        }
+    };
+    let blocking = move || {
+        state
+            .get()
+            .archive()
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.blocking_hazards)
+    };
+    let has_details = move || !hazard_pages.get().is_empty() || !warning_pages.get().is_empty();
     view! {
-        <Show when=move || state.get().archive().summary.is_some()>
-            <section class="v2-create-archive-safety" aria-labelledby="publish-archive-safety-title">
-                <h4 id="publish-archive-safety-title" class="v2-create-subsection-title">"Archive safety inspection"</h4>
-                {move || state.get().archive().summary.clone().map(|summary| if summary.blocking_hazards { view! { <p class="v2-create-alert v2-create-alert-error" role="alert">"This archive has problems that block publishing. Fix them and export the archive again."</p> }.into_any() } else { view! { <p class="v2-create-inline-note">"No blocking problems found in the archive."</p> }.into_any() })}
-                <Show when=move || loading.get()><p class="v2-create-help">"Loading every nonzero hazard and warning category…"</p></Show>
+        <Show when=move || format_label().is_some()>
+            <section id="publish-archive-safety" class=move || if blocking() { "v2-hub-archive-status v2-hub-archive-bad" } else { "v2-hub-archive-status" } aria-label="Build file check">
+                <p class="v2-hub-archive-line" role=move || if blocking() { "alert" } else { "status" }>
+                    <span class="v2-hub-archive-icon" aria-hidden="true">{move || if blocking() { "✕" } else { "✓" }}</span>
+                    <span>{move || {
+                        let format = format_label().unwrap_or_default();
+                        match state.get().archive().summary.as_ref() {
+                            Some(summary) if summary.blocking_hazards => format!("{format} · this file has problems that block publishing. Fix them and export it again."),
+                            Some(_) if !warning_pages.get().is_empty() => format!("{format} · checked, with warnings"),
+                            Some(_) => format!("{format} · checked, no problems found"),
+                            None => format,
+                        }
+                    }}</span>
+                </p>
+                <Show when=move || loading.get()><p class="v2-create-help">"Checking the file's contents…"</p></Show>
                 {move || error.get().map(|error| view! { <p class="v2-create-inline-error" role="alert">{error}</p> })}
-                {move || hazard_pages.get().into_iter().map(|group| view! { <div class="v2-create-hazard-group"><strong>{format!("{} — showing {} of {}", group.label, group.page.items.len(), group.page.total)}</strong><ul>{group.page.items.iter().map(|detail| view! { <li>{hazard_copy(detail)}</li> }).collect_view()}</ul>{group.page.next_offset.is_some().then(|| view! { <p class="v2-create-help">{format!("Details are capped at {DETAIL_PAGE_SIZE} for this category. Fix the named entries, then reselect the archive to inspect again.")}</p> })}</div> }).collect_view()}
-                {move || warning_pages.get().into_iter().map(|group| view! { <div class="v2-create-warning-group"><strong>{format!("{} — showing {} of {}", group.label, group.page.items.len(), group.page.total)}</strong><ul>{group.page.items.iter().map(|detail| view! { <li>{warning_copy(detail)}</li> }).collect_view()}</ul></div> }).collect_view()}
+                <Show when=has_details>
+                    <details class="v2-hub-more" prop:open=blocking>
+                        <summary>"Problem details"</summary>
+                        <div class="v2-hub-more-body">
+                            {move || hazard_pages.get().into_iter().map(|group| view! { <div class="v2-create-hazard-group"><strong>{format!("{} — showing {} of {}", group.label, group.page.items.len(), group.page.total)}</strong><ul>{group.page.items.iter().map(|detail| view! { <li>{hazard_copy(detail)}</li> }).collect_view()}</ul>{group.page.next_offset.is_some().then(|| view! { <p class="v2-create-help">{format!("Only the first {DETAIL_PAGE_SIZE} are listed. Fix these, then choose the file again to check the rest.")}</p> })}</div> }).collect_view()}
+                            {move || warning_pages.get().into_iter().map(|group| view! { <div class="v2-create-warning-group"><strong>{format!("{} — showing {} of {}", group.label, group.page.items.len(), group.page.total)}</strong><ul>{group.page.items.iter().map(|detail| view! { <li>{warning_copy(detail)}</li> }).collect_view()}</ul></div> }).collect_view()}
+                        </div>
+                    </details>
+                </Show>
             </section>
         </Show>
     }
@@ -1699,7 +2092,6 @@ fn PathPickerShell(
     choose_file: Callback<SelectableArchiveFile>,
     choose_directory: Callback<SelectableWorkingDirectory>,
     choose_candidate: Callback<ArchiveCandidate>,
-    close: Callback<()>,
     state: RwSignal<PublishState>,
 ) -> impl IntoView {
     let kind = move || picker.get().map(|picker| picker.kind);
@@ -1722,8 +2114,8 @@ fn PathPickerShell(
         None => None,
     };
     view! {
-        <section class="v2-create-picker" aria-labelledby="publish-path-picker-title">
-            <div class="v2-create-row-between"><div><h4 id="publish-path-picker-title" class="v2-create-subsection-title">{move || match kind() { Some(PickerKind::Executable) => "Choose executable", Some(PickerKind::WorkingDirectory) => "Choose working directory", None => "Archive path picker" }}</h4><p class="v2-create-help">{move || kind().map(source_property).unwrap_or_default()}</p></div><button type="button" class="v2-create-media-link" on:click=move |_| close.run(())>"Close"</button></div>
+        <section class="v2-create-picker" aria-label="Files in your build">
+            <p class="v2-create-help">{move || kind().map(source_property).unwrap_or_default()}</p>
             <label><span class="v2-create-field-label">"Search complete archive paths"</span><input class="v2-input" type="search" prop:value=move || search.get() on:input:target=move |event| { search.set(event.target().value()); offset.set(0); } placeholder="Type part of a path" /></label>
             <Show when=move || matches!(kind(), Some(PickerKind::Executable)) && picker.get().is_some_and(|picker| !picker.browse_all)>
                 <label><span class="v2-create-field-label">"Candidate target"</span><select class="v2-input" on:change:target=move |event| { candidate_target.set(event.target().value()); offset.set(0); }>{move || state.get().launch_platforms().into_iter().map(|target| { let selected = target.clone(); let label = target.clone(); view! { <option value=target selected=move || candidate_target.get() == selected>{label}</option> } }).collect_view()}</select></label>
@@ -1772,6 +2164,51 @@ mod tests {
     }
 
     use super::*;
+    use arcadestr_core::distribution::ProfileId;
+
+    #[test]
+    fn invalid_build_id_is_named_and_points_at_the_build_field() {
+        // Regression: an uppercase build ID used to surface as "every launch
+        // option needs a name and a program", pointing at the wrong field.
+        let violation = AdpPublishValidationViolation::UnknownLaunchArtifact {
+            profile_id: ProfileId::parse("play").expect("profile id"),
+            artifact_id: "Linux".into(),
+        };
+        let (copy, target) = launch_violation_copy(&violation);
+        assert!(copy.contains("build ID \"Linux\""), "{copy}");
+        assert!(copy.contains("lowercase"), "{copy}");
+        assert_eq!(target, "publish-launch-builds");
+    }
+
+    #[test]
+    fn launch_violations_get_specific_copy_and_targets() {
+        let profile_id = ProfileId::parse("play").expect("profile id");
+        let missing_program = AdpPublishValidationViolation::MalformedLaunchProfile {
+            profile_id: "play".into(),
+            rejection: AuthoritativeProfileRejection::MissingRequiredElement,
+        };
+        let (copy, target) = launch_violation_copy(&missing_program);
+        assert!(copy.contains("no program"), "{copy}");
+        assert_eq!(target, "publish-launch-profiles");
+
+        let (copy, target) =
+            launch_violation_copy(&AdpPublishValidationViolation::MissingLaunchDefault);
+        assert_eq!(copy, "Choose which launch option Play starts.");
+        assert_eq!(target, "publish-launch-profiles");
+
+        let (copy, target) = launch_violation_copy(&AdpPublishValidationViolation::MissingArtifact);
+        assert!(copy.contains("Add a build"), "{copy}");
+        assert_eq!(target, "publish-build-file");
+
+        let (copy, _) =
+            launch_violation_copy(&AdpPublishValidationViolation::DuplicateLaunchProfileId {
+                profile_id,
+            });
+        assert!(
+            copy.contains("Two launch options use the ID \"play\""),
+            "{copy}"
+        );
+    }
 
     #[test]
     fn canonical_control_choices_are_exact() {
@@ -1807,8 +2244,14 @@ mod tests {
 
     #[test]
     fn source_copy_never_describes_text_entry() {
-        assert!(source_property(PickerKind::Executable).contains("archive index"));
-        assert!(source_property(PickerKind::WorkingDirectory).contains("root (.)"));
+        for kind in [PickerKind::Executable, PickerKind::WorkingDirectory] {
+            let copy = source_property(kind).to_lowercase();
+            assert!(copy.contains("inside the build"), "{copy}");
+            for text_entry in ["type", "enter", "paste"] {
+                assert!(!copy.contains(text_entry), "{copy}");
+            }
+        }
+        assert!(source_property(PickerKind::WorkingDirectory).contains("\".\""));
     }
 
     #[test]

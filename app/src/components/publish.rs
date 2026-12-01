@@ -719,16 +719,6 @@ struct ReadinessChecklist {
     warnings: Vec<String>,
 }
 
-impl AcquisitionKind {
-    fn from_value(value: &str) -> Self {
-        match value {
-            "public" => Self::Public,
-            "timed-access" => Self::TimedAccess,
-            _ => Self::Gated,
-        }
-    }
-}
-
 fn acquisition_kind(policy: &AcquisitionPolicy) -> AcquisitionKind {
     match policy {
         AcquisitionPolicy::Gated => AcquisitionKind::Gated,
@@ -1994,10 +1984,8 @@ fn build_publish_request(input: PublishFormInput) -> Result<PreparedPublish, Pub
         Vec::new()
     };
     let launch_tier = input.publish_state.launch_intent().map_err(|violation| {
-        Attempt(PublishAdpListingError::CoreValidation {
-            violation,
-            message: "Finish the launch settings before publishing.".into(),
-        })
+        let message = super::publish_launch::launch_violation_copy(&violation).0;
+        Attempt(PublishAdpListingError::CoreValidation { violation, message })
     })?;
     let commercial_intent = reviewed_commercial_intent(
         &input.commercial_mode,
@@ -4633,6 +4621,31 @@ pub fn PublishView(
             window.scroll_to_with_x_and_y(0.0, 0.0);
         }
     };
+    // Open a section and bring its first problem into view, so "Fix >" lands
+    // on the field to change instead of the top of a long form.
+    let focus_problem = move |section: HubSection| {
+        open_section(section);
+        after_delay(80, move || {
+            let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+                return;
+            };
+            let root = format!("#{}", section.dom_id());
+            // Prefer the control to change; fall back to the message about it.
+            let element = [
+                format!("{root} [aria-invalid=\"true\"]:not([disabled])"),
+                format!("{root} .v2-create-inline-error"),
+                format!("{root} .v2-hub-section-issue"),
+            ]
+            .iter()
+            .find_map(|selector| document.query_selector(selector).ok().flatten());
+            if let Some(element) = element {
+                element.scroll_into_view_with_bool(true);
+                if let Ok(html) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(element) {
+                    let _ = html.focus();
+                }
+            }
+        });
+    };
 
     let is_publishing = RwSignal::new(false);
     let is_hashing = RwSignal::new(false);
@@ -4652,6 +4665,13 @@ pub fn PublishView(
         auth.npub.get_untracked().unwrap_or_default(),
         LaunchMode::DownloadOnly,
     ));
+    // Build and launch option IDs are never typed: keep new ones derived from
+    // their platforms and names. `maybe_update` only notifies on a change, so
+    // this settles after one extra run.
+    Effect::new(move |_| {
+        publish_draft.track();
+        publish_draft.maybe_update(PublishState::assign_automatic_ids);
+    });
     // Digest of the active build and whether every build has a checked file.
     let file_hash = Signal::derive(move || publish_draft.with(PublishState::active_build_digest));
     let builds_ready = Signal::derive(move || publish_draft.with(PublishState::all_builds_ready));
@@ -4664,6 +4684,10 @@ pub fn PublishView(
     let defect_review = RwSignal::new(DefectReviewState::default());
     let surfaced_archive_warnings = RwSignal::new(Vec::<String>::new());
     let distribution_user_revision = RwSignal::new(0_u64);
+    // Set once the dirty-tracking baselines exist (further down). A successful
+    // publish runs it so the published values become the new "saved" state;
+    // otherwise autosave would re-create the draft that was just deleted.
+    let rebase_after_publish = StoredValue::new(None::<Callback<()>>);
     let platform_user_revision = RwSignal::new(0_u64);
     let operator_initialized = RwSignal::new(operator_resolution.is_none());
 
@@ -5112,31 +5136,34 @@ pub fn PublishView(
                             .to_string(),
                     );
                 }
-                draft
-                    .launch_intent()
-                    .map(|_| ())
-                    .map_err(|_| {
-                        "Finish the launch settings: every launch option needs a name and a program to run."
-                            .to_string()
-                    })
+                // Build and file problems come first: until a file is chosen,
+                // a launch option can't pick its program either.
+                // Same order as the page: the build file sits above the servers.
+                let build_check = if fulfillment_enabled.get() && !builds_ready.get() {
+                    Err("Choose a file for every build and wait for it to be checked.".to_string())
+                } else if fulfillment_enabled.get() {
+                    validate_listing(
+                        &title.get(),
+                        &description.get(),
+                        0,
+                        "",
+                        true,
+                        &servers.get(),
+                        &None,
+                        builds_ready.get(),
+                        &version.get(),
+                        &fulfillment_mode.get(),
+                        &operator_url.get(),
+                    )
+                } else {
+                    Ok(())
+                };
+                build_check
                     .and_then(|_| parse_platform_tags(&platforms_input.get()).map(|_| ()))
                     .and_then(|_| {
-                        if !fulfillment_enabled.get() {
-                            return Ok(());
-                        }
-                        validate_listing(
-                            &title.get(),
-                            &description.get(),
-                            0,
-                            "",
-                            true,
-                            &servers.get(),
-                            &None,
-                            builds_ready.get(),
-                            &version.get(),
-                            &fulfillment_mode.get(),
-                            &operator_url.get(),
-                        )
+                        draft.launch_intent().map(|_| ()).map_err(|violation| {
+                            super::publish_launch::launch_violation_copy(&violation).0
+                        })
                     })
                     .and_then(|_| {
                         if fulfillment_enabled.get()
@@ -5848,6 +5875,12 @@ pub fn PublishView(
                     draft_revision.set(None);
                     last_saved_fingerprint.set(None);
                     draft_save_status.set(DraftSaveStatus::Idle);
+                    if let Some(rebase) = rebase_after_publish.get_value() {
+                        rebase.run(());
+                    }
+                    // Navigation below happens before effects re-run, so the
+                    // leave guard must not still see the in-flight publish.
+                    crate::ui_v2::components::set_publish_game_dirty(false);
                 }
                 if let (Some(on_published), Some(listing)) = (on_published, published) {
                     on_published.run(listing);
@@ -6140,6 +6173,14 @@ pub fn PublishView(
             || store_page_draft.get() != store_page_baseline.get()
             || store_page_input_dirty.get()
     };
+    let form_snapshot_for_rebase = form_snapshot.clone();
+    let distribution_snapshot_for_rebase = distribution_snapshot.clone();
+    rebase_after_publish.set_value(Some(Callback::new(move |()| {
+        initial_form_snapshot.set_value(untrack(|| form_snapshot_for_rebase()));
+        initial_distribution_snapshot.set(untrack(|| distribution_snapshot_for_rebase()));
+        store_page_baseline.set(store_page_draft.get_untracked());
+        store_page_input_dirty.set(false);
+    })));
 
     // Restore the saved draft once the published state it edits has loaded, so
     // a late Store page or launch-metadata load cannot overwrite restored edits.
@@ -6662,25 +6703,6 @@ pub fn PublishView(
                         })}
                     </div>
                 </div>
-                <div class="v2-hub-header-actions">
-                    <button type="button" class="v2-btn-primary" aria-describedby="publish-signer-requirement" on:click=move |_| preview_open.set(true) disabled=move || publish_disabled.get()>
-                        {publish_label}
-                    </button>
-                    <p class="v2-create-help" id="publish-signer-requirement">{move || {
-                        let issues = blocking_issues().len();
-                        if !signed_in.get() {
-                            "Sign in to publish.".to_string()
-                        } else if !signer_can_publish(signer_state.get()) {
-                            signer_requirement_message(signer_state.get()).to_string()
-                        } else if issues > 0 {
-                            if issues == 1 { "1 thing to finish before publishing.".to_string() } else { format!("{issues} things to finish before publishing.") }
-                        } else if editing && !is_dirty_for_hint() {
-                            "No unpublished changes.".to_string()
-                        } else {
-                            signer_requirement_message(signer_state.get()).to_string()
-                        }
-                    }}</p>
-                </div>
             </header>
 
             {move || draft_message.get().map(|message| view! {
@@ -6882,6 +6904,35 @@ pub fn PublishView(
                 </div>
             </Dialog>
 
+            <div class="v2-hub-layout">
+            <nav class="v2-hub-nav" aria-label="Game sections">
+                <ol>
+                    {[HubSection::Overview].into_iter().chain(HubSection::EDITABLE).map(|section| {
+                        let status = move || section_status(&validate_section(section), section_suggestions(section).len());
+                        view! {
+                            <li>
+                                <button
+                                    type="button"
+                                    class=move || format!(
+                                        "v2-hub-nav-item {}{}",
+                                        if section == HubSection::Overview { "" } else { status().class() },
+                                        if current_section.get() == section { " v2-hub-nav-active" } else { "" },
+                                    )
+                                    aria-current=move || (current_section.get() == section).then_some("page")
+                                    on:click=move |_| open_section(section)
+                                >
+                                    <span class="v2-hub-row-icon" aria-hidden="true">{move || if section == HubSection::Overview { "◆" } else { status().icon() }}</span>
+                                    <span class="v2-hub-nav-label">{section.title()}</span>
+                                    {(section != HubSection::Overview).then(|| view! {
+                                        <span class="sr-only">{move || format!(" · {}", status().label())}</span>
+                                    })}
+                                </button>
+                            </li>
+                        }
+                    }).collect_view()}
+                </ol>
+            </nav>
+            <div class="v2-hub-main">
             <div class="v2-create-surface">
                     <Show when=move || current_section.get() == HubSection::Overview>
                     <section class="v2-hub-overview" aria-labelledby="game-hub-checklist-title">
@@ -7020,6 +7071,9 @@ pub fn PublishView(
                     <Show when=move || current_section.get() == HubSection::Delivery>
                     <section class="v2-create-stage-panel" id=HubSection::Delivery.dom_id() aria-labelledby="game-hub-delivery-title">
                         {section_header(HubSection::Delivery)}
+                        <div class="v2-hub-block-heading">
+                            <h3 class="v2-hub-block-title">"How players get it"</h3>
+                        </div>
                         <div class="v2-hub-choice-grid" role="radiogroup" aria-label="How players get your game">
                             {DeliveryChoice::ALL.into_iter().map(|choice| {
                                 let selected = move || current_delivery() == Some(choice);
@@ -7046,34 +7100,49 @@ pub fn PublishView(
                         {existing_fulfillment_locked.then(|| view! { <p class="v2-create-help">"This game already has a distribution service authorized, so it can't switch back to store page only."</p> })}
 
                         <Show when=move || fulfillment_enabled.get() && delivery_chosen.get()>
-                            <div class="v2-create-fields">
-                                <h3 class="v2-create-subsection-title">"Your builds"</h3>
+                            <div class="v2-hub-block">
+                                <div class="v2-hub-block-heading v2-create-row-between">
+                                    <div>
+                                        <h3 class="v2-hub-block-title">"Your builds"</h3>
+                                        <p class="v2-create-help">"One build per set of platforms, for example a Windows ZIP and a Linux tar.zst. Players only download the build for their system."</p>
+                                    </div>
+                                </div>
+                                <div class="v2-hub-field v2-hub-version">
+                                    <label for="publish-version" class="v2-create-field-label">"Version"</label>
+                                    <input id="publish-version" required=true class="v2-input" placeholder="1.0.0" aria-describedby="publish-version-help"
+                                        aria-invalid=move || if version.get().trim().is_empty() { "true" } else { "false" }
+                                        prop:value={move || version.get()} on:input:target=move |ev| {
+                                        version.set(ev.target().value());
+                                        distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                    } />
+                                    <p id="publish-version-help" class="v2-create-help">"The version of this release, shown to players. It applies to every build."</p>
+                                </div>
                                 <super::publish_launch::BuildTabs
                                     state=publish_draft
-                                    platforms_input=platforms_input
                                     distribution_revision=distribution_user_revision
-                                    on_remove=Callback::new(move |selection: Option<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>| {
-                                        let owner = publish_draft.with_untracked(|state| state.archive().owner_npub.clone());
-                                        discard_selections(selection.into_iter().collect(), owner);
-                                        platform_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                    })
                                     disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
                                 />
-                                <div class="v2-create-field-pair">
-                                    <div>
-                                        <span id="publish-build-label" class="v2-create-field-label">"File for this build (required)"</span>
-                                        <button type="button" aria-labelledby="publish-build-label" aria-describedby="publish-hash-status" class="v2-create-file-button" on:click={on_select_file} disabled={move || is_hashing.get() || is_publishing.get()}>
-                                            {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive().selection.clone().map(|selection| selection.safe_filename.as_str().to_string()).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose file (ZIP, tar.gz or tar.zst)".to_string() }) }}
-                                        </button>
-                                        <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the archive's contents and fingerprint…".to_string() } else if file_hash.get().is_some() { "Build checked.".to_string() } else { "Choose the archive players on this build's platforms will receive.".to_string() }}</p>
+                                <div class="v2-hub-card v2-hub-build-card">
+                                    <div class="v2-hub-field">
+                                            <span id="publish-build-label" class="v2-create-field-label">"Build file"</span>
+                                            <button id="publish-build-file" type="button" aria-labelledby="publish-build-label" aria-describedby="publish-hash-status" class="v2-create-file-button"
+                                                aria-invalid=move || if !is_hashing.get() && file_hash.get().is_none() && publish_draft.get().archive().selection.is_none() { "true" } else { "false" }
+                                                on:click={on_select_file} disabled={move || is_hashing.get() || is_publishing.get()}>
+                                                {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive().selection.clone().map(|selection| selection.safe_filename.as_str().to_string()).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose a file (ZIP, tar.gz or tar.zst)…".to_string() }) }}
+                                            </button>
+                                            <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the file's contents…".to_string() } else if file_hash.get().is_some() { "File checked.".to_string() } else { "The file players on this build's platforms download.".to_string() }}</p>
                                     </div>
-                                    <div>
-                                        <label for="publish-version" class="v2-create-field-label">"Version (required)"</label>
-                                        <input id="publish-version" required=true class="v2-input" placeholder="1.0.0" prop:value={move || version.get()} on:input:target=move |ev| {
-                                            version.set(ev.target().value());
-                                            distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                        } />
-                                    </div>
+                                    <super::publish_launch::BuildRemove
+                                        state=publish_draft
+                                        platforms_input=platforms_input
+                                        distribution_revision=distribution_user_revision
+                                        on_remove=Callback::new(move |selection: Option<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>| {
+                                            let owner = publish_draft.with_untracked(|state| state.archive().owner_npub.clone());
+                                            discard_selections(selection.into_iter().collect(), owner);
+                                            platform_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                        })
+                                        disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
+                                    />
                                 </div>
                             </div>
                         </Show>
@@ -7092,58 +7161,117 @@ pub fn PublishView(
                         </Show>
 
                         <Show when=move || fulfillment_enabled.get() && delivery_chosen.get()>
-                            <div class="v2-create-fields">
-                                <div>
-                                    <h3 class="v2-create-subsection-title">"Distribution service"</h3>
-                                    <p class="v2-create-help">"A distribution service stores your build and gives copies to players who have access to the game."</p>
+                            <div class="v2-hub-block" id="publish-distribution">
+                                <div class="v2-hub-block-heading">
+                                    <h3 class="v2-hub-block-title">"Distribution service"</h3>
+                                    <p class="v2-create-help">"Stores your build and gives copies to players who have access, so your own account doesn't need to be online."</p>
                                 </div>
-                                <button type="button" aria-pressed=move || aria_bool(fulfillment_mode.get() == FulfillmentMode::Delegate) class=move || if fulfillment_mode.get() == FulfillmentMode::Delegate {
-                                    "v2-create-mode-option v2-create-mode-selected"
-                                } else {
-                                    "v2-create-mode-option"
-                                } on:click=move |_| {
-                                    if fulfillment_mode.get_untracked() != FulfillmentMode::Delegate {
-                                         fulfillment_mode.set(FulfillmentMode::Delegate);
-                                         distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                        if operator_auto_added.get_untracked().is_none() {
-                                            sync_operator_server(operator_url.get_untracked());
+                                <div class="v2-hub-card">
+                                    <Show
+                                        when=move || fulfillment_mode.get() == FulfillmentMode::Delegate
+                                        fallback=move || view! {
+                                            <div class="v2-create-row-between">
+                                                <p class="v2-create-inline-note">"Your own account approves each player's access. No distribution service is used."</p>
+                                                <button type="button" class="v2-btn-secondary" disabled=move || is_publishing.get() on:click=move |_| {
+                                                    if fulfillment_mode.get_untracked() != FulfillmentMode::Delegate {
+                                                        fulfillment_mode.set(FulfillmentMode::Delegate);
+                                                        distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                                        if operator_auto_added.get_untracked().is_none() {
+                                                            sync_operator_server(operator_url.get_untracked());
+                                                        }
+                                                    }
+                                                }>"Use a service instead"</button>
+                                            </div>
                                         }
-                                    }
-                                }>
-                                    <span class="v2-create-row-between">
-                                        <span class=move || if fulfillment_mode.get() == FulfillmentMode::Delegate { "v2-create-mode-title v2-create-mode-title-active" } else { "v2-create-mode-title" }>"Use a distribution service"</span>
-                                        <span class=move || if fulfillment_mode.get() == FulfillmentMode::Delegate { "v2-create-selected-badge" } else { "v2-create-selected-badge v2-create-selected-badge-idle" }>
-                                            {move || if fulfillment_mode.get() == FulfillmentMode::Delegate { "Selected" } else { "Use a service" }}
-                                        </span>
-                                    </span>
-                                    <span class="v2-create-help">"Recommended. The service handles downloads and access for this game, so your own account doesn't need to be online."</span>
-                                    <Show when=move || fulfillment_mode.get() == FulfillmentMode::Delegate>
-                                        <span class="v2-create-mono-value">{move || {
-                                            let url = operator_url.get();
-                                            if url.trim().is_empty() { "No service chosen yet. Pick one under Advanced options below.".to_string() } else { url }
-                                        }}</span>
+                                    >
+                                        <div class="v2-hub-field">
+                                            <label for="publish-provider-url" class="v2-create-field-label">"Service address"</label>
+                                            <div class="v2-create-inline-row">
+                                                <input id="publish-provider-url" class="v2-input" placeholder="https://service.example.com"
+                                                    aria-invalid=move || { let url = operator_url.get(); if !url.trim().is_empty() && !is_http_url(&url) { "true" } else { "false" } }
+                                                    prop:value={move || operator_url.get()} on:input:target=move |ev| {
+                                                    let next = ev.target().value();
+                                                    operator_url.set(next.clone());
+                                                    distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                                    if operator_auto_added.get_untracked().is_some() { sync_operator_server(next); }
+                                                } />
+                                                <Show when=move || !servers.get().is_empty()>
+                                                    <select aria-label="Pick one of your upload servers" class="v2-input" on:change:target=move |ev| {
+                                                        let selected = ev.target().value();
+                                                        if !selected.is_empty() {
+                                                            operator_url.set(selected.clone());
+                                                            distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                                            if operator_auto_added.get_untracked().is_some() { sync_operator_server(selected); }
+                                                        }
+                                                    }>
+                                                        <option value="">"Pick one of your servers…"</option>
+                                                        {move || servers.get().into_iter().map(|server| {
+                                                            let url = server.url.clone();
+                                                            let text = if server.label.trim().is_empty() || server.label == server.url { server.url.clone() } else { format!("{} · {}", server.label, server.url) };
+                                                            view! { <option value={url}>{text}</option> }
+                                                        }).collect_view()}
+                                                    </select>
+                                                </Show>
+                                            </div>
+                                            {move || {
+                                                let url = operator_url.get();
+                                                if url.trim().is_empty() {
+                                                    Some(view! { <p class="v2-create-help">"No service chosen yet. Enter its address or pick one of your servers."</p> }.into_any())
+                                                } else if !is_http_url(&url) {
+                                                    Some(view! { <p class="v2-create-inline-error">"The address must start with http:// or https://."</p> }.into_any())
+                                                } else {
+                                                    None
+                                                }
+                                            }}
+                                            <label class="v2-create-checkbox-row">
+                                                <input type="checkbox" checked={move || operator_auto_added.get().is_some()} on:change:target=move |ev| {
+                                                    if ev.target().checked() {
+                                                        sync_operator_server(operator_url.get());
+                                                    } else if let Some(old_url) = operator_auto_added.get_untracked() {
+                                                        servers.update(|entries| entries.retain(|entry| !(entry.auto_operator && entry.url == old_url)));
+                                                        operator_auto_added.set(None);
+                                                        distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                                    }
+                                                } />
+                                                "Also upload the build to this service"
+                                            </label>
+                                        </div>
                                     </Show>
-                                </button>
+                                </div>
 
+                                <Show when=move || fulfillment_mode.get() != FulfillmentMode::Delegate || !operator_url.get().trim().is_empty() || commercial_mode.get() == "replace">
                                 <section class="v2-hub-card" aria-labelledby="publish-fee-terms-title">
-                                    <h3 id="publish-fee-terms-title" class="v2-create-subsection-title">"Service fee terms"</h3>
-                                    <p class="v2-create-help">"Distribution services may take a fee from each sale. Keep the terms you already accepted, or review and accept new ones."</p>
-                                    <div>
-                                        <label for="publish-fee-terms" class="v2-create-field-label">"Fee terms"</label>
-                                        <select id="publish-fee-terms" class="v2-input" prop:value=move || commercial_mode.get() disabled=move || is_publishing.get() on:change:target=move |event| {
-                                            commercial_mode.set(event.target().value());
-                                            commercial_review.set(None);
-                                            commercial_approved.set(false);
-                                            commercial_loading.set(false);
-                                            commercial_generation.update(|value| *value = value.wrapping_add(1));
-                                        }>
-                                            <option value="preserve">"Keep the terms already accepted"</option>
-                                            <option value="replace">"Review and accept new terms"</option>
-                                            <option value="retire" disabled=true>"Stop using a service (not available yet)"</option>
-                                        </select>
+                                    <h4 id="publish-fee-terms-title" class="v2-hub-card-title">"Service fee"</h4>
+                                    <p class="v2-create-help">"A service may keep a fee from each sale. Past sales and purchases are never affected."</p>
+                                    <div class="v2-hub-radio-row" role="radiogroup" aria-label="Fee terms">
+                                        {[("preserve", "Keep the terms I already accepted"), ("replace", "Review and accept new terms")].into_iter().map(|(value, label)| view! {
+                                            <label class="v2-create-checkbox-row">
+                                                <input type="radio" name="publish-fee-terms" value=value
+                                                    prop:checked=move || commercial_mode.get() == value
+                                                    disabled=move || is_publishing.get()
+                                                    on:change:target=move |event| {
+                                                        if event.target().checked() {
+                                                            commercial_mode.set(value.to_string());
+                                                            commercial_review.set(None);
+                                                            commercial_approved.set(false);
+                                                            commercial_loading.set(false);
+                                                            commercial_generation.update(|generation| *generation = generation.wrapping_add(1));
+                                                        }
+                                                    } />
+                                                {label}
+                                            </label>
+                                        }).collect_view()}
                                     </div>
+                                    <Show when=move || commercial_mode.get() == "preserve">
+                                        <details class="v2-hub-more">
+                                            <summary>"Terms you accepted"</summary>
+                                            <p class="v2-create-mono-value">{move || preserved_terms_label.get_value()}</p>
+                                        </details>
+                                    </Show>
                                     <Show when=move || commercial_mode.get() == "replace">
-                                        <button type="button" class="v2-btn-secondary" disabled=move || commercial_loading.get() || is_publishing.get() on:click=move |_| on_review_terms.run(())>{move || if commercial_loading.get() { "Checking the service's terms…" } else { "Get the service's terms" }}</button>
+                                        <div class="v2-create-inline-row">
+                                            <button type="button" class="v2-btn-secondary" disabled=move || commercial_loading.get() || is_publishing.get() on:click=move |_| on_review_terms.run(())>{move || if commercial_loading.get() { "Checking the service's terms…" } else { "Get the service's terms" }}</button>
+                                        </div>
                                         {move || commercial_review.get().map(|review| view! {
                                             <div class="v2-create-fields" aria-live="polite">
                                                 <dl class="v2-create-review-facts">
@@ -7156,8 +7284,8 @@ pub fn PublishView(
                                                         <div><dt>{format!("Payout · {:?}", leg.role)}</dt><dd>{format!("{} to {}", msat_text(leg.amount_msat), leg.destination)}</dd></div>
                                                     }).collect_view()}
                                                 </dl>
-                                                <details class="v2-create-disclosure">
-                                                    <summary class="v2-create-disclosure-summary">"Technical details"</summary>
+                                                <details class="v2-hub-more">
+                                                    <summary>"Technical details"</summary>
                                                     {review.offers.into_iter().zip(review.accepted_terms).map(|(offer, reference)| view! {
                                                         <p class="v2-create-mono-value">{format!("Service {} · terms {} · settlement v{} · paid to {}", offer.operator_pubkey, reference.terms_event_id, offer.version, offer.payment_destination)}</p>
                                                     }).collect_view()}
@@ -7166,78 +7294,29 @@ pub fn PublishView(
                                             </div>
                                         })}
                                         <label class="v2-create-checkbox-row">
-                                            <input type="checkbox" disabled=move || commercial_review.get().is_none() || is_publishing.get() prop:checked=move || commercial_approved.get() on:change:target=move |event| commercial_approved.set(event.target().checked()) />
+                                            <input type="checkbox"
+                                                aria-invalid=move || if commercial_approved.get() { "false" } else { "true" }
+                                                disabled=move || commercial_review.get().is_none() || is_publishing.get() prop:checked=move || commercial_approved.get() on:change:target=move |event| commercial_approved.set(event.target().checked()) />
                                             "I accept these fee terms and this payout split for this game. Any later change needs a new review."
                                         </label>
                                     </Show>
                                     {move || commercial_error.get().map(|error| view! { <p role="alert" class="v2-hub-section-issue">{error}</p> })}
-                                    <p class="v2-create-help">"Keeping your current terms never accepts new ones. Past sales and purchases are not affected."</p>
-                                    <details class="v2-create-disclosure">
-                                        <summary class="v2-create-disclosure-summary">"Currently accepted terms"</summary>
-                                        <p class="v2-create-mono-value">{move || preserved_terms_label.get_value()}</p>
-                                    </details>
                                 </section>
+                                </Show>
 
-                                <details class="v2-create-disclosure">
-                                    <summary class="v2-create-disclosure-summary">
-                                        {move || if fulfillment_mode.get() == FulfillmentMode::Direct { "Advanced options · signing with your own account" } else { "Advanced options" }}
+                                // Opens by itself when a required upload server is missing.
+                                <details class="v2-hub-more" prop:open=move || servers.get().is_empty()>
+                                    <summary>
+                                        {move || if fulfillment_mode.get() == FulfillmentMode::Direct { "Advanced options · signing with your own account" } else { "Advanced options · upload servers, permissions, signing" }}
                                     </summary>
-                                    <div class="v2-create-fields">
-                                        <button type="button" aria-pressed=move || aria_bool(fulfillment_mode.get() == FulfillmentMode::Direct) class=move || if fulfillment_mode.get() == FulfillmentMode::Direct {
-                                            "v2-create-mode-option v2-create-mode-selected"
-                                        } else {
-                                            "v2-create-mode-option"
-                                        } on:click=move |_| {
-                                            fulfillment_mode.set(FulfillmentMode::Direct);
-                                            distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                        }>
-                                            <span class="v2-create-row-between">
-                                                <span class=move || if fulfillment_mode.get() == FulfillmentMode::Direct { "v2-create-mode-title v2-create-mode-title-active" } else { "v2-create-mode-title" }>"Sign with my own account instead"</span>
-                                                <Show when=move || fulfillment_mode.get() == FulfillmentMode::Direct>
-                                                    <span class="v2-create-selected-badge">"Selected"</span>
-                                                </Show>
-                                            </span>
-                                            <span class="v2-create-help">"Your account approves each player's access itself instead of a distribution service."</span>
-                                        </button>
-
-                                        <Show when=move || matches!(fulfillment_mode.get(), FulfillmentMode::Delegate)>
-                                            <div class="v2-create-subpanel v2-create-fields">
-                                                <label for="publish-provider-url" class="v2-create-field-label">"Use a different distribution service"</label>
-                                                <div class="v2-create-inline-row">
-                                                    <input id="publish-provider-url" class="v2-input" placeholder="https://service.example.com" prop:value={move || operator_url.get()} on:input:target=move |ev| {
-                                                         let next = ev.target().value();
-                                                         operator_url.set(next.clone());
-                                                         distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                                        if operator_auto_added.get_untracked().is_some() { sync_operator_server(next); }
-                                                    } />
-                                                    <select aria-label="Use the address of a listed server" class="v2-input" on:change:target=move |ev| {
-                                                        let selected = ev.target().value();
-                                                        if !selected.is_empty() {
-                                                             operator_url.set(selected.clone());
-                                                             distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                                            if operator_auto_added.get_untracked().is_some() { sync_operator_server(selected); }
-                                                        }
-                                                    }>
-                                                        <option value="">"Copy from a server below"</option>
-                                                        {move || servers.get().into_iter().map(|server| {
-                                                            let url = server.url.clone();
-                                                            let text = url.clone();
-                                                            view! { <option value={url}>{text}</option> }
-                                                        }).collect_view()}
-                                                    </select>
-                                                </div>
-                                                <label class="v2-create-checkbox-row">
-                                                    <input type="checkbox" checked={move || operator_auto_added.get().is_some()} on:change:target=move |ev| {
-                                                        if ev.target().checked() {
-                                                            sync_operator_server(operator_url.get());
-                                                        } else if let Some(old_url) = operator_auto_added.get_untracked() {
-                                                             servers.update(|entries| entries.retain(|entry| !(entry.auto_operator && entry.url == old_url)));
-                                                             operator_auto_added.set(None);
-                                                             distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                                        }
-                                                    } />
-                                                    "Also upload the build to this service"
-                                                </label>
+                                    <div class="v2-hub-more-body">
+                                        <Show when=move || fulfillment_mode.get() == FulfillmentMode::Delegate>
+                                            <div class="v2-create-row-between">
+                                                <p class="v2-create-help">"Prefer not to use a service? Your own account can approve each player's access, but it has to be online for that."</p>
+                                                <button type="button" class="v2-btn-ghost" disabled=move || is_publishing.get() on:click=move |_| {
+                                                    fulfillment_mode.set(FulfillmentMode::Direct);
+                                                    distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                                }>"Sign with my own account"</button>
                                             </div>
                                         </Show>
 
@@ -7268,7 +7347,7 @@ pub fn PublishView(
                                             </div>
                                             <div class="v2-create-inline-row">
                                                 <label for="publish-custom-server" class="sr-only">"Server address"</label>
-                                                <input id="publish-custom-server" class="v2-input" placeholder="Add a server address" prop:value={move || custom_server.get()} on:input:target=move |ev| custom_server.set(ev.target().value()) />
+                                                <input id="publish-custom-server" class="v2-input" placeholder="Add a server address" aria-invalid=move || if servers.get().is_empty() { "true" } else { "false" } prop:value={move || custom_server.get()} on:input:target=move |ev| custom_server.set(ev.target().value()) />
                                                 <button type="button" class="v2-btn-secondary" on:click={on_add_custom_server}>"Add"</button>
                                             </div>
                                             <div class="v2-create-list">
@@ -7322,28 +7401,43 @@ pub fn PublishView(
                     <section class="v2-create-stage-panel" id=HubSection::PriceAccess.dom_id() aria-labelledby="game-hub-price-title">
                         {section_header(HubSection::PriceAccess)}
                         <div class="v2-create-fields">
-                            <div>
-                                <label class="v2-create-field-label" for="acquisition-policy">"How players get access"</label>
-                                <select id="acquisition-policy" class="v2-input" on:change:target=move |ev| acquisition_kind.set(AcquisitionKind::from_value(&ev.target().value())) disabled=move || is_publishing.get()>
-                                    <option value="gated" selected=move || acquisition_kind.get() == AcquisitionKind::Gated>"Paid"</option>
-                                    <option value="public" selected=move || acquisition_kind.get() == AcquisitionKind::Public>"Free"</option>
-                                    <option value="timed-access" selected=move || acquisition_kind.get() == AcquisitionKind::TimedAccess>"Free for a limited time"</option>
-                                </select>
-                                <p class="v2-create-help">{move || match acquisition_kind.get() {
-                                    AcquisitionKind::Gated => "Players pay once to own the game. Payments go to your Lightning address.",
-                                    AcquisitionKind::Public => "Anyone can get the game at no cost.",
-                                    AcquisitionKind::TimedAccess => "Anyone can get the game at no cost between the times you choose.",
-                                }}</p>
+                            <div class="v2-hub-choice-grid" role="radiogroup" aria-label="How players get access">
+                                {[
+                                    (AcquisitionKind::Gated, "Paid", "Players pay once to own the game. Payments go to your Lightning address."),
+                                    (AcquisitionKind::Public, "Free", "Anyone can get the game at no cost."),
+                                    (AcquisitionKind::TimedAccess, "Free for a limited time", "Anyone can get the game at no cost between the times you choose."),
+                                ].into_iter().map(|(kind, title_text, help)| {
+                                    let selected = move || acquisition_kind.get() == kind;
+                                    view! {
+                                        <button
+                                            type="button"
+                                            role="radio"
+                                            aria-checked=move || aria_bool(selected())
+                                            class=move || if selected() { "v2-create-mode-option v2-create-mode-selected" } else { "v2-create-mode-option" }
+                                            disabled=move || is_publishing.get()
+                                            on:click=move |_| acquisition_kind.set(kind)
+                                        >
+                                            <span class=move || if selected() { "v2-create-mode-title v2-create-mode-title-active" } else { "v2-create-mode-title" }>{title_text}</span>
+                                            <span class="v2-create-help">{help}</span>
+                                        </button>
+                                    }
+                                }).collect_view()}
                             </div>
                             <Show when=move || acquisition_kind.get() == AcquisitionKind::Gated>
-                                <div>
-                                    <label for="publish-price" class="v2-create-field-label">"Price in sats (required)"</label>
-                                    <input id="publish-price" required=true class="v2-input" type="number" min=1 step=1 prop:value={move || price_input.get()} on:input:target=move |ev| price_input.set(ev.target().value()) disabled=move || is_publishing.get() />
-                                </div>
-                                <div>
-                                    <label for="publish-lud16" class="v2-create-field-label">"Lightning address (required)"</label>
-                                    <input id="publish-lud16" required=true class="v2-input" placeholder="you@example.com" aria-describedby="publish-lud16-help" prop:value={move || lud16.get()} on:input:target=move |ev| lud16.set(ev.target().value()) disabled=move || is_publishing.get() />
-                                    <p id="publish-lud16-help" class="v2-create-help">"Where payments for this game are sent."</p>
+                                <div class="v2-create-field-pair">
+                                    <div class="v2-hub-field">
+                                        <label for="publish-price" class="v2-create-field-label">"Price in sats"</label>
+                                        <input id="publish-price" required=true class="v2-input" type="number" min=1 step=1 placeholder="5000"
+                                            aria-invalid=move || if price_for_acquisition(AcquisitionKind::Gated, &price_input.get(), "x@y.z").is_err() { "true" } else { "false" }
+                                            prop:value={move || price_input.get()} on:input:target=move |ev| price_input.set(ev.target().value()) disabled=move || is_publishing.get() />
+                                    </div>
+                                    <div class="v2-hub-field">
+                                        <label for="publish-lud16" class="v2-create-field-label">"Lightning address"</label>
+                                        <input id="publish-lud16" required=true class="v2-input" placeholder="you@example.com" aria-describedby="publish-lud16-help"
+                                            aria-invalid=move || if price_for_acquisition(AcquisitionKind::Gated, "1", &lud16.get()).is_err() { "true" } else { "false" }
+                                            prop:value={move || lud16.get()} on:input:target=move |ev| lud16.set(ev.target().value()) disabled=move || is_publishing.get() />
+                                        <p id="publish-lud16-help" class="v2-create-help">"Where payments for this game are sent."</p>
+                                    </div>
                                 </div>
                             </Show>
                             <Show when=move || matches!(acquisition_kind.get(), AcquisitionKind::TimedAccess)>
@@ -7408,23 +7502,81 @@ pub fn PublishView(
                     </Show>
             </div>
 
-            <Show when=move || current_section.get() != HubSection::Overview>
-                // Leaving a section is only navigation: nothing is finalized,
-                // and the section can be reopened any time.
-                <div class="v2-create-actions">
-                    <div class="v2-create-actions-buttons">
-                        <button type="button" class="v2-btn-secondary" on:click=move |_| open_section(HubSection::Overview)>"< Back to overview"</button>
-                    </div>
-                    <div class="v2-create-actions-state">
-                        <span class="v2-create-authoring" role="status">{move || draft_save_status.get().label().unwrap_or_else(|| "Changes are saved as you type.".to_string())}</span>
-                        <span class="v2-create-help">{if editing {
-                            "They go live only when you select Publish changes."
+            // Moving between sections is only navigation: nothing is
+            // finalized, and any section can be reopened at any time.
+            <div class="v2-create-actions">
+                {move || {
+                    let order = [HubSection::Overview].into_iter().chain(HubSection::EDITABLE).collect::<Vec<_>>();
+                    let current = current_section.get();
+                    let position = order.iter().position(|section| *section == current).unwrap_or_default();
+                    let previous = position.checked_sub(1).and_then(|index| order.get(index).copied());
+                    let next = order.get(position + 1).copied();
+                    view! {
+                        <div class="v2-create-actions-buttons">
+                            {previous.map(|section| view! {
+                                <button type="button" class="v2-btn-ghost" on:click=move |_| open_section(section)>{format!("< {}", section.title())}</button>
+                            })}
+                        </div>
+                        <div class="v2-create-actions-buttons">
+                            {next.map(|section| view! {
+                                <button type="button" class="v2-btn-secondary" on:click=move |_| open_section(section)>{format!("Next: {} >", section.title())}</button>
+                            })}
+                        </div>
+                    }
+                }}
+            </div>
+            </div>
+
+            <aside class="v2-hub-rail" aria-labelledby="hub-publish-title">
+                <section class="v2-hub-card v2-hub-rail-card">
+                    <h2 id="hub-publish-title" class="v2-hub-kicker">{if editing { "◆ Publish changes" } else { "◆ Publish" }}</h2>
+                    {move || {
+                        let issues = blocking_issues();
+                        if issues.is_empty() {
+                            view! {
+                                <p class="v2-hub-readiness v2-hub-readiness-ready" role="status">
+                                    <span class="v2-hub-row-icon" aria-hidden="true">"✓"</span>
+                                    {if editing && !is_dirty_for_hint() { "No unpublished changes" } else { "Ready to publish" }}
+                                </p>
+                            }.into_any()
                         } else {
-                            "You can come back to any section at any time."
-                        }}</span>
-                    </div>
-                </div>
-            </Show>
+                            let count = issues.len();
+                            view! {
+                                <p class="v2-hub-readiness v2-hub-readiness-blocked" role="status">
+                                    <span class="v2-hub-row-icon" aria-hidden="true">"!"</span>
+                                    {if count == 1 { "1 thing to fix".to_string() } else { format!("{count} things to fix") }}
+                                </p>
+                                <ul class="v2-hub-issues">
+                                    {issues.into_iter().map(|(section, message)| view! {
+                                        <li>
+                                            <button type="button" class="v2-hub-issue" on:click=move |_| focus_problem(section)>
+                                                <span class="v2-hub-issue-section">{section.title()}</span>
+                                                <span class="v2-hub-issue-message">{message}</span>
+                                                <span class="v2-hub-row-action" aria-hidden="true">"Fix >"</span>
+                                            </button>
+                                        </li>
+                                    }).collect_view()}
+                                </ul>
+                            }.into_any()
+                        }
+                    }}
+                    <button type="button" class="v2-btn-primary v2-hub-publish" aria-describedby="publish-signer-requirement" on:click=move |_| preview_open.set(true) disabled=move || publish_disabled.get()>
+                        {publish_label}
+                    </button>
+                    <p class="v2-create-help" id="publish-signer-requirement">{move || {
+                        if !signed_in.get() {
+                            "Sign in to publish.".to_string()
+                        } else if !signer_can_publish(signer_state.get()) {
+                            signer_requirement_message(signer_state.get()).to_string()
+                        } else if editing {
+                            "You'll see a preview first. Changes go live only when you confirm.".to_string()
+                        } else {
+                            "You'll see a preview of your store page before anything is published.".to_string()
+                        }
+                    }}</p>
+                </section>
+            </aside>
+            </div>
         </main>
     }
 }

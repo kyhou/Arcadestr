@@ -8844,7 +8844,6 @@ dialog.v2-confirm-backdrop::backdrop {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  max-width: var(--arc-content-form-lg);
 }
 
 .v2-hub-identity {
@@ -8886,7 +8885,8 @@ dialog.v2-confirm-backdrop::backdrop {
   text-align: right;
 }
 
-.v2-hub-kicker {
+.v2-hub-kicker,
+.v2-create-workflow .v2-hub-kicker {
   margin: 0;
   color: oklch(0.8 0.16 60);
   font: 800 11px var(--arc-font-mono);
@@ -9094,7 +9094,7 @@ dialog.v2-confirm-backdrop::backdrop {
 }
 
 .v2-hub-publication {
-  max-width: var(--arc-content-form-lg);
+  max-width: 1080px;
 }
 
 .v2-hub-role-row {
@@ -9106,6 +9106,523 @@ dialog.v2-confirm-backdrop::backdrop {
 
 .v2-hub-technical {
   margin-top: 4px;
+}
+
+/* Game hub layout: section list | form | publish rail. The rail keeps the
+   publish action and every blocking problem visible while scrolling. */
+.v2-hub-layout {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr) 300px;
+  align-items: start;
+  gap: 28px;
+}
+
+.v2-hub-main {
+  min-width: 0;
+  display: grid;
+  gap: 18px;
+}
+
+.v2-hub-nav,
+.v2-hub-rail {
+  position: sticky;
+  top: 84px;
+  min-width: 0;
+}
+
+.v2-hub-nav ol {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.v2-hub-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0 4px 4px 0;
+  padding: 9px 10px;
+  background: none;
+  color: var(--arc-text-secondary);
+  font: 700 12px var(--arc-font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+
+.v2-hub-nav-item:hover {
+  background: var(--arc-surface);
+  color: var(--arc-text-primary);
+}
+
+.v2-hub-nav-item:focus-visible,
+.v2-hub-issue:focus-visible,
+.v2-hub-segment:focus-visible {
+  outline: 2px solid var(--arc-focus-ring);
+  outline-offset: 2px;
+}
+
+.v2-hub-nav-active {
+  border-left-color: var(--arc-accent);
+  background: var(--arc-surface);
+  color: var(--arc-text-heading);
+}
+
+.v2-hub-nav-item .v2-hub-row-icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
+}
+
+/* Overview has no status of its own. */
+.v2-hub-nav-item:not(.v2-hub-row-ready, .v2-hub-row-attention, .v2-hub-row-suggestions) .v2-hub-row-icon {
+  background: var(--arc-surface-recessed);
+  color: var(--arc-text-muted);
+}
+
+.v2-hub-nav-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.v2-hub-rail-card {
+  gap: 12px;
+  padding: 16px;
+}
+
+.v2-hub-readiness {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 800 13px var(--arc-font-mono);
+}
+
+.v2-hub-readiness .v2-hub-row-icon {
+  flex: none;
+}
+
+.v2-hub-readiness-ready {
+  color: var(--arc-success-text);
+}
+
+.v2-hub-readiness-ready .v2-hub-row-icon {
+  background: oklch(0.72 0.16 145 / 16%);
+}
+
+.v2-hub-readiness-blocked {
+  color: var(--arc-warning-text);
+}
+
+.v2-hub-readiness-blocked .v2-hub-row-icon {
+  background: oklch(0.78 0.15 60 / 16%);
+}
+
+.v2-hub-issues {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.v2-hub-issue {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 10px;
+  border: 1px solid var(--arc-border-card);
+  border-left: 2px solid var(--arc-warning);
+  border-radius: 4px;
+  padding: 8px 10px;
+  background: var(--arc-surface-recessed);
+  color: inherit;
+  font-family: var(--arc-font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+
+.v2-hub-issue:hover {
+  border-color: var(--arc-border-strong);
+  border-left-color: var(--arc-warning);
+}
+
+.v2-hub-issue-section {
+  grid-column: 1;
+  color: var(--arc-text-muted);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.v2-hub-issue-message {
+  grid-column: 1;
+  overflow-wrap: anywhere;
+  color: var(--arc-text-primary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.v2-hub-issue .v2-hub-row-action {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  white-space: nowrap;
+}
+
+.v2-create-workflow .v2-hub-publish {
+  width: 100%;
+  min-height: 40px;
+  font-size: 13px;
+}
+
+.v2-hub-rail-card .v2-create-help {
+  margin: 0;
+}
+
+/* Blocks inside a section: amber kicker with a dashed rule, then content. */
+.v2-hub-block {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.v2-create-stage-panel > .v2-hub-block,
+.v2-create-stage-panel > .v2-create-launch,
+.v2-create-stage-panel > .v2-hub-block-heading:not(:first-child) {
+  margin-top: 10px;
+}
+
+.v2-hub-block-heading {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.v2-hub-block-heading.v2-create-row-between {
+  display: flex;
+  align-items: flex-end;
+}
+
+.v2-hub-block-heading.v2-create-row-between > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.v2-hub-block-heading .v2-create-help {
+  margin: 0;
+}
+
+.v2-create-workflow .v2-hub-block-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: oklch(0.8 0.16 60);
+  font: 800 11.5px var(--arc-font-mono);
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+}
+
+.v2-create-workflow .v2-hub-block-title::before {
+  content: "◆";
+}
+
+.v2-create-workflow .v2-hub-block-title::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: repeating-linear-gradient(90deg, oklch(0.4 0.03 60 / 0.6) 0 4px, transparent 4px 8px);
+}
+
+.v2-hub-card-title {
+  margin: 0;
+  color: var(--arc-text-heading);
+  font: 800 13px var(--arc-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.v2-hub-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.v2-create-workflow .v2-hub-icon-btn {
+  min-width: 32px;
+  padding: 4px 8px;
+}
+
+.v2-hub-add {
+  white-space: nowrap;
+}
+
+.v2-hub-field {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 6px;
+}
+
+.v2-hub-field .v2-create-field-label,
+.v2-hub-field .v2-create-help,
+.v2-hub-field .v2-create-inline-error,
+.v2-hub-field .v2-create-inline-row,
+.v2-hub-field .v2-create-checkbox-row {
+  margin: 0;
+}
+
+.v2-hub-version {
+  max-width: 280px;
+}
+
+.v2-hub-build-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.v2-hub-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.v2-hub-segment {
+  border: 1px solid var(--arc-border-card);
+  border-radius: 4px;
+  padding: 7px 12px;
+  background: var(--arc-surface);
+  color: var(--arc-text-secondary);
+  font: 700 11.5px var(--arc-font-mono);
+  cursor: pointer;
+}
+
+.v2-hub-segment:hover:not(:disabled) {
+  border-color: var(--arc-border-strong);
+}
+
+.v2-hub-segment-active {
+  border-color: var(--arc-accent);
+  background: var(--arc-surface-recessed);
+  color: var(--arc-text-heading);
+}
+
+.v2-hub-segment .v2-hub-tab-flag {
+  color: var(--arc-warning-text);
+}
+
+.v2-hub-build-card,
+.v2-hub-profile-card {
+  gap: 14px;
+}
+
+.v2-hub-build-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.v2-hub-build-meta .v2-hub-field {
+  flex: 1 1 280px;
+  max-width: 460px;
+}
+
+.v2-hub-platforms {
+  display: grid;
+  gap: 10px;
+}
+
+.v2-hub-platforms .v2-create-chip-row,
+.v2-hub-platforms .v2-create-help {
+  margin: 0;
+}
+
+.v2-hub-platform-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-hub-platform-add label {
+  flex: 0 1 220px;
+}
+
+.v2-hub-archive-status {
+  display: grid;
+  gap: 6px;
+  border: 1px solid var(--arc-border-card);
+  border-left: 2px solid var(--arc-success);
+  border-radius: 4px;
+  padding: 8px 12px;
+  background: var(--arc-surface-recessed);
+}
+
+.v2-hub-archive-bad {
+  border-left-color: var(--arc-error-text);
+}
+
+.v2-hub-archive-line {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--arc-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.v2-hub-archive-icon {
+  color: var(--arc-success-text);
+  font-weight: 800;
+}
+
+.v2-hub-archive-bad .v2-hub-archive-icon,
+.v2-hub-archive-bad .v2-hub-archive-line {
+  color: var(--arc-error-text);
+}
+
+.v2-hub-profile-list {
+  display: grid;
+  gap: 12px;
+}
+
+.v2-hub-play-default {
+  display: grid;
+  gap: 8px;
+}
+
+.v2-hub-inline-fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.v2-hub-inline-fieldset legend {
+  margin-bottom: 4px;
+  padding: 0;
+}
+
+.v2-hub-more {
+  border-top: 1px dashed var(--arc-border-card);
+  padding-top: 10px;
+}
+
+.v2-hub-more > summary {
+  cursor: pointer;
+  color: oklch(0.78 0.13 210);
+  font: 700 11px var(--arc-font-mono);
+}
+
+.v2-hub-more > summary:focus-visible {
+  outline: 2px solid var(--arc-focus-ring);
+  outline-offset: 2px;
+}
+
+.v2-hub-more-body {
+  display: grid;
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.v2-hub-radio-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+/* Fields that block publishing get an amber edge, not an alarming red one:
+   an empty new game is unfinished, not wrong. */
+.v2-game-hub .v2-input[aria-invalid="true"],
+.v2-game-hub .v2-create-file-button[aria-invalid="true"] {
+  border-color: oklch(0.72 0.15 75 / 70%);
+}
+
+.v2-game-hub [aria-invalid="true"],
+.v2-game-hub .v2-create-inline-error,
+.v2-game-hub .v2-hub-section-issue {
+  scroll-margin-top: 110px;
+}
+
+.v2-create-file-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+@media (max-width: 1360px) {
+  .v2-hub-layout {
+    grid-template-columns: 170px minmax(0, 1fr) 260px;
+    gap: 22px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .v2-hub-layout {
+    grid-template-columns: 180px minmax(0, 1fr);
+  }
+
+  .v2-hub-nav {
+    grid-row: 1 / span 2;
+  }
+
+  .v2-hub-rail {
+    position: static;
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .v2-hub-main {
+    grid-column: 2;
+    grid-row: 2;
+  }
+}
+
+@media (max-width: 900px) {
+  .v2-hub-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v2-hub-nav {
+    position: static;
+    grid-row: auto;
+  }
+
+  .v2-hub-nav ol {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .v2-hub-nav-item {
+    width: auto;
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 4px 4px 0 0;
+  }
+
+  .v2-hub-nav-active {
+    border-bottom-color: var(--arc-accent);
+  }
+
+  .v2-hub-rail,
+  .v2-hub-main {
+    grid-column: 1;
+    grid-row: auto;
+  }
 }
 
 /* Buyer's-view preview shown before publishing: the store card at its real
@@ -9154,7 +9671,7 @@ dialog.v2-confirm-backdrop::backdrop {
   gap: 18px;
   width: 100%;
   min-width: 0;
-  max-width: var(--arc-content-form-lg);
+  max-width: none;
   margin-inline: 0;
   justify-self: start;
 }
@@ -9706,15 +10223,31 @@ dialog.v2-confirm-backdrop::backdrop {
 
 .v2-create-mode-option {
   width: 100%;
-  display: block;
+  display: grid;
+  align-content: start;
+  gap: 6px;
   border: 1px solid var(--arc-border-card);
   border-radius: var(--arc-radius-sm);
-  padding: 12px;
+  padding: 12px 14px;
   background: var(--arc-surface);
   color: inherit;
   font-family: inherit;
+  line-height: 1.4;
   text-align: left;
   cursor: pointer;
+}
+
+.v2-create-mode-option:hover:not(:disabled) {
+  border-color: var(--arc-border-strong);
+}
+
+.v2-create-mode-option:focus-visible {
+  outline: 2px solid var(--arc-focus-ring);
+  outline-offset: 2px;
+}
+
+.v2-create-mode-option .v2-create-help {
+  margin: 0;
 }
 
 .v2-create-mode-selected {
@@ -9992,7 +10525,7 @@ dialog.v2-confirm-backdrop::backdrop {
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  max-width: var(--arc-content-form-lg);
+  max-width: none;
   margin-inline: 0;
   justify-self: start;
   border-top: 1px solid var(--arc-border-card);

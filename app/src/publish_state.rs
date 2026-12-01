@@ -567,9 +567,95 @@ pub(crate) struct LaunchProfileDraft {
     pub working_dir: ArchivePathDraft<WorkingDir>,
     pub arguments: Vec<String>,
     pub launch_type: LaunchType,
+    /// Loaded from the signed listing. Installed copies remember a published
+    /// profile ID, so it is never regenerated; new profiles get theirs from
+    /// [`PublishState::assign_automatic_ids`].
+    #[serde(default)]
+    pub published: bool,
+}
+
+/// Lowercase slug of a display name: "Play (Vulkan)" -> "play-vulkan".
+/// Always matches the shared ID grammar when non-empty.
+pub(crate) fn slug_id(text: &str) -> String {
+    let mut slug = String::new();
+    for character in text.chars() {
+        let lower = character.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.chars()
+        .take(ID_BASE_MAX)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string()
+}
+
+/// Leaves room for a "-NN" suffix inside the 64-character ID limit.
+const ID_BASE_MAX: usize = 60;
+
+/// First candidate nobody uses, else the first one with "-2", "-3", ...
+fn unique_id(candidates: &[String], taken: &[String]) -> String {
+    if let Some(free) = candidates
+        .iter()
+        .find(|candidate| !candidate.is_empty() && !taken.contains(candidate))
+    {
+        return free.clone();
+    }
+    let base = candidates
+        .iter()
+        .find(|candidate| !candidate.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "build".to_string());
+    (2..)
+        .map(|index| format!("{base}-{index}"))
+        .find(|candidate| !taken.contains(candidate))
+        .unwrap_or(base)
+}
+
+/// "linux" when every target shares an OS, then "linux-x86_64" if that's taken.
+fn automatic_build_id_candidates(build: &BuildDraft) -> Vec<String> {
+    let targets = build
+        .targets
+        .iter()
+        .filter_map(|target| parse_platform_tag(target))
+        .collect::<Vec<_>>();
+    let Some(first) = targets.first() else {
+        return vec!["build".to_string()];
+    };
+    if targets.iter().all(|target| target.os == first.os) {
+        vec![
+            slug_id(&first.os),
+            slug_id(&format!("{}-{}", first.os, first.arch)),
+        ]
+    } else {
+        vec!["build".to_string()]
+    }
+}
+
+fn automatic_profile_id(profile: &LaunchProfileDraft) -> String {
+    let from_name = slug_id(&profile.display_name);
+    if !from_name.is_empty() {
+        return from_name;
+    }
+    match profile.launch_type {
+        LaunchType::Game => "play".to_string(),
+        LaunchType::Config => "settings".to_string(),
+        LaunchType::Server => "server".to_string(),
+        LaunchType::Editor => "editor".to_string(),
+        LaunchType::Tool => "tool".to_string(),
+    }
 }
 
 impl LaunchProfileDraft {
+    /// Published profiles keep their signed ID; see [`Self::published`].
+    /// Drafts saved before the flag existed still carry signed paths.
+    pub(crate) fn id_is_fixed(&self) -> bool {
+        self.published || self.executable.authoritative_value.is_some()
+    }
+
     pub(crate) fn empty(row_id: DraftRowId, build_row: DraftRowId) -> Self {
         Self {
             row_id,
@@ -590,6 +676,7 @@ impl LaunchProfileDraft {
             },
             arguments: Vec::new(),
             launch_type: LaunchType::Game,
+            published: false,
         }
     }
 
@@ -1367,6 +1454,7 @@ fn project_authoritative_draft(
                 },
                 arguments: profile.arguments.clone(),
                 launch_type: profile.launch_type.clone(),
+                published: true,
             })
         })
         .collect();
@@ -1854,6 +1942,8 @@ impl PublishState {
         true
     }
 
+    /// Tests pin explicit IDs; the app assigns them with [`Self::assign_automatic_ids`].
+    #[cfg(test)]
     pub(crate) fn set_build_artifact_id(&mut self, row: DraftRowId, artifact_id: String) -> bool {
         let Some(build) = self
             .builds
@@ -1864,6 +1954,54 @@ impl PublishState {
         };
         build.draft.artifact_id = artifact_id;
         true
+    }
+
+    /// IDs are never typed by the publisher. A new build is named after its
+    /// platforms ("linux", "linux-aarch64") and a new launch option after its
+    /// name ("play", "dedicated-server"); anything already published keeps
+    /// its signed ID because installed copies remember it. Returns whether an
+    /// ID changed, so callers only write when needed.
+    pub(crate) fn assign_automatic_ids(&mut self) -> bool {
+        let mut changed = false;
+
+        let mut taken = self
+            .builds
+            .iter()
+            .filter(|build| build.draft.existing.is_some())
+            .map(|build| build.draft.artifact_id.clone())
+            .collect::<Vec<_>>();
+        for build in &mut self.builds {
+            if build.draft.existing.is_some() {
+                continue;
+            }
+            let next = unique_id(&automatic_build_id_candidates(&build.draft), &taken);
+            taken.push(next.clone());
+            if build.draft.artifact_id != next {
+                build.draft.artifact_id = next;
+                changed = true;
+            }
+        }
+
+        if let LaunchMode::Launchable(tier) = &mut self.launch {
+            let mut taken = tier
+                .profiles
+                .iter()
+                .filter(|profile| profile.id_is_fixed())
+                .map(|profile| profile.profile_id.clone())
+                .collect::<Vec<_>>();
+            for profile in &mut tier.profiles {
+                if profile.id_is_fixed() {
+                    continue;
+                }
+                let next = unique_id(&[automatic_profile_id(profile)], &taken);
+                taken.push(next.clone());
+                if profile.profile_id != next {
+                    profile.profile_id = next;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Every build's targets, in build order.
@@ -2203,6 +2341,123 @@ mod tests {
         ready(&mut state, linux, SELECTION_B, build_b(SELECTION_B));
         add_game(&mut state, linux, "play-linux", SELECTION_B);
         (state, windows, linux)
+    }
+
+    fn profile_ids(state: &PublishState) -> Vec<String> {
+        match &state.launch {
+            LaunchMode::Launchable(tier) => tier
+                .profiles
+                .iter()
+                .map(|profile| profile.profile_id.clone())
+                .collect(),
+            LaunchMode::DownloadOnly => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn automatic_ids_replace_typed_ones_and_make_the_tier_publishable() {
+        // Regression: a typed "Linux" build ID and a profile ID of "1" used
+        // to block publishing with a misleading launch-settings message.
+        let mut state = single_build_state();
+        let row = state.active_build;
+        state.set_build_artifact_id(row, "Linux".to_string());
+        assert!(state.launch_intent().is_err());
+
+        assert!(state.assign_automatic_ids());
+        assert_eq!(state.active().draft.artifact_id, "linux");
+        assert_eq!(profile_ids(&state), vec!["play".to_string()]);
+        assert!(state.launch_intent().is_ok());
+        // Idempotent: a second pass changes nothing, so the UI effect settles.
+        assert!(!state.assign_automatic_ids());
+    }
+
+    #[test]
+    fn automatic_ids_are_unique_and_follow_platforms_and_names() {
+        let (mut state, windows, linux) = two_build_state();
+        let arm = state.add_build().expect("third build");
+        state.set_build_targets(arm, vec!["linux-aarch64".to_string()]);
+        let mixed = state.add_build().expect("fourth build");
+        state.set_build_targets(
+            mixed,
+            vec!["windows-aarch64".to_string(), "macos-aarch64".to_string()],
+        );
+        if let LaunchMode::Launchable(tier) = &mut state.launch {
+            let server = tier.add_profile(linux);
+            let profile = tier
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.row_id == server)
+                .expect("row");
+            profile.display_name = "Play".to_string();
+            let unnamed = tier.add_profile(linux);
+            tier.set_profile_launch_type(unnamed, LaunchType::Server);
+        }
+        state.assign_automatic_ids();
+
+        let id = |row| state.build(row).expect("build").draft.artifact_id.clone();
+        assert_eq!(id(windows), "windows");
+        assert_eq!(id(linux), "linux");
+        assert_eq!(id(arm), "linux-aarch64");
+        assert_eq!(id(mixed), "build");
+        assert_eq!(
+            profile_ids(&state),
+            vec!["play", "play-2", "play-3", "server"]
+        );
+        for value in profile_ids(&state) {
+            assert!(ProfileId::parse(&value).is_ok(), "{value}");
+        }
+    }
+
+    #[test]
+    fn published_ids_are_never_regenerated() {
+        let mut state = single_build_state();
+        let row = state.active_build;
+        state.set_build_artifact_id(row, "main-build".to_string());
+        state.builds[0].draft.existing = Some(ExistingArtifactDraft {
+            digest: "0".repeat(64),
+            format: PackageFormat::TarGz,
+        });
+        if let LaunchMode::Launchable(tier) = &mut state.launch {
+            tier.profiles[0].profile_id = "legacy-id".to_string();
+            tier.profiles[0].display_name = "Renamed".to_string();
+            tier.profiles[0].published = true;
+            // A new option named like the published one gets its own ID.
+            let fresh = tier.add_profile(row);
+            let profile = tier
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.row_id == fresh)
+                .expect("row");
+            profile.display_name = "Legacy ID".to_string();
+        }
+        let linux_arm = state.add_build().expect("second build");
+        state.set_build_targets(linux_arm, vec!["linux-x86_64".to_string()]);
+        state.set_build_artifact_id(linux_arm, "main-build".to_string());
+
+        state.assign_automatic_ids();
+        assert_eq!(state.builds[0].draft.artifact_id, "main-build");
+        assert_eq!(
+            state.build(linux_arm).expect("build").draft.artifact_id,
+            "linux"
+        );
+        assert_eq!(profile_ids(&state), vec!["legacy-id", "legacy-id-2"]);
+    }
+
+    #[test]
+    fn slugs_always_match_the_id_grammar() {
+        assert_eq!(slug_id("Play (Vulkan)"), "play-vulkan");
+        assert_eq!(slug_id("  Dedicated   Server  "), "dedicated-server");
+        assert_eq!(slug_id("!!!"), "");
+        for name in [
+            "Ünïcode Game",
+            "3D mode",
+            &"x y ".repeat(40),
+            &"a".repeat(80),
+        ] {
+            let slug = slug_id(name);
+            assert!(ProfileId::parse(&slug).is_ok(), "{name:?} -> {slug:?}");
+            assert!(ProfileId::parse(&format!("{slug}-99")).is_ok(), "{slug}");
+        }
     }
 
     fn request() -> PublishAdpListingRequest {
