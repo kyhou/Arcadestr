@@ -143,8 +143,66 @@ fn install_command_failure_presentation(error: &InstallCommandError) -> InstallF
     }
 }
 
+/// Download failures carry a stable `code:` prefix from the desktop installer.
+/// They are classified before the free-text heuristics below, whose keywords
+/// also occur inside these messages.
+fn download_failure_presentation(normalized: &str) -> Option<InstallFailurePresentation> {
+    let (code, _) = normalized.split_once(':')?;
+    let (title, message, retryable) = match code {
+        "download_signer" => (
+            "Signer did not respond",
+            "Your signer did not respond, so no download request was sent. Reconnect your remote signer, then retry.",
+            true,
+        ),
+        "download_auth_rejected" => (
+            "Download authentication rejected",
+            "The download server rejected this account's authentication proof, so installation did not begin.",
+            true,
+        ),
+        "download_forbidden" => (
+            "Installation authorization failed",
+            "The download server found no current access for this account, so installation did not begin.",
+            true,
+        ),
+        "download_distribution" => (
+            "Server no longer distributes this game",
+            "The download server is not named by the current listing. Refresh the store page, then retry.",
+            true,
+        ),
+        "download_not_found" => (
+            "Package not found on the server",
+            "The download server does not host the artifact this listing declares. Contact the publisher if this persists.",
+            true,
+        ),
+        "download_unavailable" => (
+            "Download source unavailable",
+            "The download server could not confirm the current listing right now. Retry in a moment.",
+            true,
+        ),
+        "download_transport" => (
+            "Download source unreachable",
+            "The download server could not be reached or the transfer was interrupted. Check the connection, then retry.",
+            true,
+        ),
+        "download_server_error" => (
+            "Download server error",
+            "The download server returned an unexpected response. Retry later or contact the server operator.",
+            true,
+        ),
+        _ => return None,
+    };
+    Some(InstallFailurePresentation {
+        title,
+        message,
+        retryable,
+    })
+}
+
 fn install_failure_presentation(error: &str) -> InstallFailurePresentation {
     let normalized = error.to_lowercase();
+    if let Some(presentation) = download_failure_presentation(&normalized) {
+        return presentation;
+    }
     if normalized.starts_with("archive_policy:") {
         InstallFailurePresentation {
             title: "Package exceeds safety limits",
@@ -178,7 +236,8 @@ fn install_failure_presentation(error: &str) -> InstallFailurePresentation {
             message: "The downloaded artifact was rejected and is not installed.",
             retryable: true,
         }
-    } else if normalized.contains("auth")
+    } else if normalized.contains("not authenticated")
+        || normalized.contains("authorization")
         || normalized.contains("ownership")
         || normalized.contains("entitlement")
         || normalized.contains("unauthorized")
@@ -2569,7 +2628,6 @@ pub fn GameDetailView(
                             let percent = download_progress_percent(bytes, total);
                             let transferred = total.map(|total| format!("{} of {}", format_download_bytes(bytes.min(total)), format_download_bytes(total)));
                             view! {
-                                <p>"Only transferred bytes reported by the desktop downloader are shown."</p>
                                 {if let Some(percent) = percent {
                                     view! {
                                         <div class="v2-install-progress" role="progressbar" aria-label="Artifact download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow=percent.to_string()>
@@ -2580,10 +2638,12 @@ pub fn GameDetailView(
                                 } else {
                                     view! {
                                         <div class="v2-install-progress v2-install-progress-indeterminate" role="progressbar" aria-label="Artifact download progress"></div>
-                                        <div class="v2-install-progress-copy"><strong>"Downloading"</strong><span>"Total size unavailable"</span></div>
+                                        <div class="v2-install-progress-copy">
+                                            <strong>{if bytes == 0 { "Connecting".to_string() } else { format_download_bytes(bytes) }}</strong>
+                                            <span>{if bytes == 0 { "Waiting for the download server" } else { "Total size not reported by the server" }}</span>
+                                        </div>
                                     }.into_any()
                                 }}
-                                <p class="arc-dialog-note">"Cancellation is unavailable in the current installer."</p>
                             }.into_any()
                         }
                         InstallFlowState::Verifying => view! {
@@ -3533,10 +3593,37 @@ mod tests {
     fn interrupted_transfer_is_not_presented_as_an_authorization_failure() {
         // Exact desktop text for a dropped or truncated download transfer.
         let failure = install_failure_presentation(
-            "download HTTP request failed: HTTP request failed: download transfer failed or the source was unreachable; details omitted",
+            "download_transport: download transfer failed or the source was unreachable; details omitted",
         );
-        assert_eq!(failure.title, "Installation could not finish");
+        assert_eq!(failure.title, "Download source unreachable");
         assert!(failure.retryable);
+    }
+
+    #[test]
+    fn download_failure_codes_win_over_keyword_heuristics() {
+        // Exact desktop text for a remote signer that never answered: the
+        // message mentions authentication but no server decision was made.
+        let signer = install_failure_presentation(
+            "download_signer: the signer did not respond, so no download request was sent: the active signer did not produce a download authentication proof",
+        );
+        assert_eq!(signer.title, "Signer did not respond");
+        assert!(signer.retryable);
+
+        for (message, title) in [
+            ("download_auth_rejected: HTTP status 401: download authentication rejected", "Download authentication rejected"),
+            ("download_forbidden: you do not own this game: Ownership check failed", "Installation authorization failed"),
+            ("download_distribution: gone", "Server no longer distributes this game"),
+            ("download_not_found: the server does not host this artifact: HTTP status 404; response body omitted", "Package not found on the server"),
+            ("download_unavailable: server could not confirm current listing or ownership evidence; details omitted", "Download source unavailable"),
+            ("download_server_error: HTTP status 500; response body omitted", "Download server error"),
+        ] {
+            assert_eq!(install_failure_presentation(message).title, title, "{message}");
+        }
+
+        // Unrelated words containing "auth" are not authorization failures.
+        let unrelated =
+            install_failure_presentation("fresh listing has no eligible authorized server");
+        assert_eq!(unrelated.title, "Installation could not finish");
     }
 
     #[test]

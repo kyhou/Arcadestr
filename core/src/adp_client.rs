@@ -61,6 +61,9 @@ pub enum AdpClientError {
     DownloadProtocol(String),
     #[error("ADP download verification evidence is unavailable: {0}")]
     DownloadUnavailable(String),
+    /// The local signer could not authenticate a download; nothing was sent.
+    #[error("ADP download signer unavailable: {0}")]
+    DownloadSigner(String),
 
     #[error("campaign has not started: {0}")]
     ClaimCampaignNotStarted(String),

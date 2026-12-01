@@ -2403,24 +2403,43 @@ fn deterministic_artifact_path(app_data_dir: &Path, coordinate: &str) -> PathBuf
         .join("artifact.bin")
 }
 
+/// Download failures carry a stable `code:` prefix that the UI classifies, the
+/// same convention as `archive_policy:` and `insufficient_storage:`.
 fn desktop_download_error(error: AdpClientError) -> String {
     match error {
         AdpClientError::DownloadOwnership(message) => {
             format!(
-                "download rejected: you do not own this game or the proof is invalid: {message}"
+                "download_forbidden: you do not own this game or the proof is invalid: {message}"
             )
         }
         AdpClientError::DownloadDistribution(message) => {
-            format!("download rejected: this server no longer distributes this listing: {message}")
+            format!(
+                "download_distribution: this server no longer distributes this listing: {message}"
+            )
+        }
+        AdpClientError::DownloadSigner(message) => {
+            format!("download_signer: the signer did not respond, so no download request was sent: {message}")
+        }
+        AdpClientError::DownloadProtocol(message) if message.starts_with("HTTP status 401") => {
+            format!("download_auth_rejected: {message}")
+        }
+        AdpClientError::DownloadProtocol(message) if message.starts_with("HTTP status 404") => {
+            format!("download_not_found: the server does not host this artifact: {message}")
         }
         AdpClientError::DownloadProtocol(message) => {
             format!(
-                "download failed because the ADP server returned an invalid response: {message}"
+                "download_server_error: the ADP server returned an unexpected response: {message}"
             )
         }
         AdpClientError::DownloadUnavailable(message) => {
-            format!("download authorization could not be verified because relay evidence is incomplete: {message}")
+            format!("download_unavailable: {message}")
         }
+        AdpClientError::Http(arcadestr_core::http_client::HttpClientError::Request(message)) => {
+            format!("download_transport: {message}")
+        }
+        AdpClientError::Http(arcadestr_core::http_client::HttpClientError::RedirectBlocked(
+            status,
+        )) => format!("download_server_error: redirect blocked ({status})"),
         AdpClientError::Http(
             arcadestr_core::http_client::HttpClientError::InsufficientStorage(message),
         ) => format!("insufficient_storage: not enough storage to install the package: {message}"),
@@ -2432,7 +2451,9 @@ fn desktop_download_error(error: AdpClientError) -> String {
             | arcadestr_core::http_client::HttpClientError::StatusWithBody { status: 413, .. },
         ) => "archive_policy: package request rejected as too large (HTTP 413)".to_string(),
         AdpClientError::Http(message) => format!("download HTTP request failed: {message}"),
-        AdpClientError::Auth(message) => format!("download authentication failed: {message}"),
+        AdpClientError::Auth(message) => {
+            format!("download_signer: download authentication could not be signed: {message}")
+        }
         AdpClientError::Io(message) => format!("download file I/O failed: {message}"),
         other => format!("download failed: {other}"),
     }
@@ -2553,13 +2574,15 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
     let authorized_servers = metadata.server_urls.iter().filter(|server_url| plan.artifact.sources.iter().any(|source| {
         matches!(source, ArtifactSource::Adp { base_url } if base_url.trim_end_matches('/') == server_url.trim_end_matches('/'))
     })).cloned().collect::<Vec<_>>();
+    // Policy access is anonymous (ADP-01 §Anonymous Public or Timed Download
+    // Flow), so it never waits on a possibly unreachable remote signer.
     let candidates = arcadestr_core::adp_download::download_candidates(
         &authorized_servers,
         &cached_tokens,
-        has_durable_ownership
-            || metadata
-                .acquisition
-                .allows_access_at(now_unix_i64()? as u64),
+        metadata
+            .acquisition
+            .allows_access_at(now_unix_i64()? as u64),
+        has_durable_ownership,
     );
     if candidates.is_empty() {
         return Err("fresh listing has no eligible authorized server".into());
@@ -2613,8 +2636,8 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
                     .collect::<Vec<_>>();
                 let requested_profiles = plan.launch_profiles.iter().collect::<Vec<_>>();
                 if existing.installation.package_digest == plan.artifact.digest
-                    && existing.installation.package_format == plan.artifact.package_format
                     && existing.installation.artifact_id == plan.artifact.id
+                    && existing.installation.package_format == plan.artifact.package_format
                     && existing.installation.raw_event_json == plan.source_event_json
                     && existing.installation.resolved_target == host
                     && existing_profiles == requested_profiles
@@ -2722,8 +2745,8 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
             .unwrap_or_else(|| installation_id.clone()),
         game_coordinate: coordinate.clone(),
         installation_root: final_root.clone(),
-        package_digest: plan.artifact.digest.clone(),
         artifact_id: plan.artifact.id.clone(),
+        package_digest: plan.artifact.digest.clone(),
         package_format: plan.artifact.package_format.clone(),
         resolved_target: host,
         raw_event_json: plan.source_event_json,
@@ -2923,8 +2946,8 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
             game_coordinate: coordinate.clone(),
             package_id,
             package_path: package_path.clone(),
-            package_digest: verified.digest().clone(),
             artifact_id: installation.artifact_id.clone(),
+            package_digest: verified.digest().clone(),
             package_format: verified.format().clone(),
             reinstall: RetainedPackageReinstallSnapshot {
                 raw_event_json: installation.raw_event_json.clone(),
@@ -3485,8 +3508,43 @@ mod install_game_tests {
             super::desktop_download_error(AdpClientError::Http(HttpClientError::Request(
                 "HTTP 413".into()
             ))),
-            "download HTTP request failed: HTTP request failed: HTTP 413"
+            "download_transport: HTTP 413"
         );
+        // Each download failure keeps a distinct code; none is reported as a
+        // generic authorization failure.
+        for (error, code) in [
+            (
+                AdpClientError::DownloadSigner("timeout".into()),
+                "download_signer:",
+            ),
+            (
+                AdpClientError::DownloadProtocol("HTTP status 401: rejected".into()),
+                "download_auth_rejected:",
+            ),
+            (
+                AdpClientError::DownloadProtocol("HTTP status 404; response body omitted".into()),
+                "download_not_found:",
+            ),
+            (
+                AdpClientError::DownloadProtocol("HTTP status 400; response body omitted".into()),
+                "download_server_error:",
+            ),
+            (
+                AdpClientError::DownloadOwnership("denied".into()),
+                "download_forbidden:",
+            ),
+            (
+                AdpClientError::DownloadDistribution("gone".into()),
+                "download_distribution:",
+            ),
+            (
+                AdpClientError::DownloadUnavailable("evidence".into()),
+                "download_unavailable:",
+            ),
+        ] {
+            let message = super::desktop_download_error(error);
+            assert!(message.starts_with(code), "{message}");
+        }
         assert_eq!(
             super::desktop_download_error(AdpClientError::Http(
                 HttpClientError::InsufficientStorage("disk full".into())
@@ -4000,9 +4058,9 @@ mod install_game_tests {
                 id: InstallationId::generate(),
                 game_coordinate: format!("30402:{}:{d_tag}", keys.public_key().to_hex()),
                 installation_root: std::env::temp_dir().join(d_tag),
-                package_digest: Sha256Digest::parse(&digest).expect("digest"),
                 artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
                     .expect("artifact ID"),
+                package_digest: Sha256Digest::parse(&digest).expect("digest"),
                 package_format: PackageFormat::Zip,
                 resolved_target: PlatformTarget {
                     os: "linux".to_string(),
@@ -4046,9 +4104,9 @@ mod install_game_tests {
                 game_coordinate: installation.game_coordinate.clone(),
                 package_id: RetainedPackageId::generate(),
                 package_path: retained_directory.join("package.bin"),
-                package_digest: installation.package_digest.clone(),
                 artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
                     .expect("artifact ID"),
+                package_digest: installation.package_digest.clone(),
                 package_format: installation.package_format.clone(),
                 reinstall: RetainedPackageReinstallSnapshot {
                     raw_event_json: installation.raw_event_json.clone(),
@@ -4174,8 +4232,8 @@ mod install_game_tests {
                     "[]",
                     "game",
                     "Play",
-                ])
                     "native",
+                ])
                 .expect("launch tag"),
             ])
             .custom_created_at(Timestamp::from(1_700_000_100))
@@ -4211,8 +4269,8 @@ mod install_game_tests {
                 "[]",
                 "game",
                 "Play",
-            ])
                 "native",
+            ])
             .expect("launch tag"),
         ];
         tags.push(Tag::custom(
@@ -4309,7 +4367,6 @@ mod install_game_tests {
         .expect("entitlement persists");
     }
 
-    async fn sha256_hex(bytes: &[u8]) -> String {
     /// The single artifact every host-targeted fixture listing declares.
     fn native_artifact_tag(digest: &str) -> Tag {
         Tag::custom(
@@ -4323,6 +4380,7 @@ mod install_game_tests {
         )
     }
 
+    async fn sha256_hex(bytes: &[u8]) -> String {
         let path = unique_test_path("install-game-hash", "bin");
         tokio::fs::write(&path, bytes)
             .await
@@ -4353,8 +4411,8 @@ mod install_game_tests {
                     "[]",
                     "game",
                     "Play",
-                ])
                     "native",
+                ])
                 .expect("launch tag"),
                 Tag::custom(TagKind::custom("acquisition"), ["public"]),
             ])
@@ -4378,9 +4436,9 @@ mod install_game_tests {
             package_path: app_data
                 .join("retained-packages")
                 .join(format!("{}.package", package_id.as_str())),
-            package_digest: plan.artifact.digest,
             artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
                 .expect("artifact ID"),
+            package_digest: plan.artifact.digest,
             package_format: plan.artifact.package_format,
             reinstall: RetainedPackageReinstallSnapshot {
                 raw_event_json: plan.source_event_json,
@@ -4528,9 +4586,9 @@ mod install_game_tests {
                     id: failed_id.clone(),
                     game_coordinate: coordinate.clone(),
                     installation_root: failed_root,
-                    package_digest: package.package_digest.clone(),
                     artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
                         .expect("artifact ID"),
+                    package_digest: package.package_digest.clone(),
                     package_format: package.package_format.clone(),
                     resolved_target: package.reinstall.resolved_target.clone(),
                     raw_event_json: package.reinstall.raw_event_json.clone(),
@@ -4627,9 +4685,9 @@ mod install_game_tests {
                     id: failed_id.clone(),
                     game_coordinate: coordinate.clone(),
                     installation_root: failed_root,
-                    package_digest: package.package_digest.clone(),
                     artifact_id: arcadestr_core::distribution::ArtifactId::parse("native")
                         .expect("artifact ID"),
+                    package_digest: package.package_digest.clone(),
                     package_format: package.package_format.clone(),
                     resolved_target: package.reinstall.resolved_target.clone(),
                     raw_event_json: package.reinstall.raw_event_json.clone(),
@@ -5261,7 +5319,7 @@ mod install_game_tests {
     }
 
     #[tokio::test]
-    async fn public_listing_uses_active_signer_when_legacy_auth_is_empty() {
+    async fn public_listing_downloads_anonymously_without_waiting_on_the_signer() {
         let buyer = Keys::generate();
         let merchant = Keys::generate();
         let listing_id = "public-game";
@@ -5313,11 +5371,13 @@ mod install_game_tests {
         .expect("signed public policy allows install without ownership");
 
         assert_eq!(http.call_count(&download_url), 1);
-        assert!(http
+        // ADP-01 §Anonymous Public or Timed Download Flow: policy access needs
+        // no NIP-98 proof, so an unreachable remote signer cannot block it.
+        assert!(!http
             .last_download_headers(&download_url)
             .expect("download headers should be captured")
             .iter()
-            .any(|(name, value)| name == "Authorization" && value.starts_with("Nostr ")));
+            .any(|(name, _)| name.eq_ignore_ascii_case("Authorization")));
     }
 
     #[tokio::test]
@@ -5419,11 +5479,11 @@ mod install_game_tests {
         let bytes = std::fs::read(install_fixture_path().with_file_name("ratio-bomb.zip"))
             .expect("ratio fixture");
         let digest = sha256_hex(&bytes).await;
-        let http = MockHttpClient::new();
         let download_url = format!(
             "{server_url}/game/{}/{digest}",
             urlencoding::encode(&coordinate)
         );
+        let http = MockHttpClient::new();
         http.state
             .lock()
             .expect("mock state")
