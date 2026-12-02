@@ -14,7 +14,7 @@ use uuid::{Uuid, Version};
 
 use crate::distribution::{
     resolve_install_plan, ArtifactId, LaunchProfile, PackageFormat, PlatformTarget, ProfileId,
-    RelativePath, Sha256Digest,
+    RelativePath, ResolvedInstallPlan, Sha256Digest,
 };
 use thiserror::Error;
 
@@ -212,6 +212,23 @@ impl InstallationSnapshot {
         self.profiles
             .iter()
             .any(|profile| profile.availability == ProfileAvailability::Available)
+    }
+
+    /// Whether this installation already holds what `plan` would install for
+    /// `host`: the same artifact, package and launch profiles. Listing edits
+    /// that change neither (description, price) are not an update.
+    #[must_use]
+    pub fn holds_installable_of(&self, plan: &ResolvedInstallPlan, host: &PlatformTarget) -> bool {
+        let installation = &self.installation;
+        installation.package_digest == plan.artifact.digest
+            && installation.artifact_id == plan.artifact.id
+            && installation.package_format == plan.artifact.package_format
+            && &installation.resolved_target == host
+            && self
+                .profiles
+                .iter()
+                .map(|profile| &profile.profile)
+                .eq(plan.launch_profiles.iter())
     }
 }
 

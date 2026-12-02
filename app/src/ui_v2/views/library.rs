@@ -9,14 +9,15 @@ use crate::models::{
     npub_fallback_label, AcquisitionPolicy, GameListing, ListingSource, PlatformInfo,
 };
 use crate::tauri_bridge::{
-    invoke_delete_retained_package, invoke_get_installed_games,
+    invoke_check_game_updates, invoke_delete_retained_package, invoke_get_installed_games,
     invoke_get_keep_packages_after_install, invoke_get_library_games, invoke_get_listing_ownership,
     invoke_get_platform_info, invoke_get_uninstall_sizes,
     invoke_list_installation_lifecycle_issues, invoke_list_retained_packages,
     invoke_reinstall_retained_package, invoke_remove_failed_installation, invoke_resume_uninstall,
     invoke_retry_installation_recovery, invoke_set_keep_packages_after_install,
-    invoke_uninstall_game, InstallationLifecycleIssue, InstallationRecoveryDiscriminator,
-    InstallationState, InstalledGame, LibraryGame, RetainedPackage, UninstallSizes,
+    invoke_uninstall_game, GameUpdateStatus, InstallationLifecycleIssue,
+    InstallationRecoveryDiscriminator, InstallationState, InstalledGame, LibraryGame,
+    RetainedPackage, UninstallSizes,
 };
 use crate::ui_v2::components::{
     artwork_state_from_url, ArtworkRole, Dialog, DialogCloseAction, DialogClosePolicy,
@@ -695,6 +696,51 @@ pub fn LibraryView(
     let standalone_web = cfg!(feature = "web");
     let availability = target_library_availability(standalone_web);
     let installed_games = RwSignal::new(Vec::<InstalledGame>::new());
+    // Coordinates whose current listing would install a new build.
+    let updates_available = RwSignal::new(HashSet::<String>::new());
+    Effect::new(move |_| {
+        let installed = installed_games.with(|games| {
+            games
+                .iter()
+                .map(|game| (game.game_coordinate.clone(), game.package_digest.clone()))
+                .collect::<Vec<_>>()
+        });
+        updates_available.set(HashSet::new());
+        if installed.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            let coordinates = installed
+                .iter()
+                .map(|(coordinate, _)| coordinate.clone())
+                .collect::<Vec<_>>();
+            let Ok(checks) = invoke_check_game_updates(coordinates).await else {
+                return;
+            };
+            // Drop results for an installed set that changed meanwhile.
+            let unchanged = installed_games
+                .try_with_untracked(|games| {
+                    games.len() == installed.len()
+                        && games
+                            .iter()
+                            .zip(&installed)
+                            .all(|(game, (coordinate, digest))| {
+                                &game.game_coordinate == coordinate
+                                    && &game.package_digest == digest
+                            })
+                })
+                .unwrap_or(false);
+            if unchanged {
+                updates_available.set(
+                    checks
+                        .into_iter()
+                        .filter(|check| check.status == GameUpdateStatus::UpdateAvailable)
+                        .map(|check| check.game_coordinate)
+                        .collect(),
+                );
+            }
+        });
+    });
     let saved_games = RwSignal::new(Vec::<LibraryGame>::new());
     let saved_account = RwSignal::new(None::<String>);
     let saved_loading = RwSignal::new(false);
@@ -1585,6 +1631,7 @@ pub fn LibraryView(
                                                 view! { <StatusChip label="Ownership unknown" variant=StatusChipVariant::Warning icon=None size=StatusChipSize::Compact /> }.into_any()
                                             } else { view! { <></> }.into_any() }}
                                             <StatusChip label=installed_label variant=installed_variant icon=Some(installed_icon) size=StatusChipSize::Compact />
+                                            {updates_available.get().contains(&coordinate).then(|| view! { <StatusChip label="Update available" variant=StatusChipVariant::UpdateAvailable icon=Some("system_update") size=StatusChipSize::Compact /> })}
                                             <StatusChip label=compatibility_state.0 variant=compatibility_state.1 icon=None size=StatusChipSize::Compact />
                                         </div>
                                         <div class="arc-library-row-action arc-library-row-action-installed">

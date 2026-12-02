@@ -866,6 +866,43 @@ pub async fn invoke_get_installed_games() -> Result<Vec<InstalledGame>, String> 
     Ok(Vec::new())
 }
 
+/// Whether an installed game's current listing would install something new.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GameUpdateStatus {
+    NotInstalled,
+    UpToDate,
+    UpdateAvailable,
+    Unknown,
+}
+
+/// Per-game result of `check_game_updates`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct GameUpdateCheck {
+    pub game_coordinate: String,
+    pub status: GameUpdateStatus,
+}
+
+/// Invoke desktop `check_game_updates` (read-only; fetches current listings).
+#[cfg(not(feature = "web"))]
+pub async fn invoke_check_game_updates(
+    game_coordinates: Vec<String>,
+) -> Result<Vec<GameUpdateCheck>, String> {
+    crate::tauri_invoke::invoke(
+        "check_game_updates",
+        serde_json::json!({ "gameCoordinates": game_coordinates }),
+    )
+    .await
+}
+
+/// Web fallback for `check_game_updates`: nothing is installed on the web.
+#[cfg(feature = "web")]
+pub async fn invoke_check_game_updates(
+    _game_coordinates: Vec<String>,
+) -> Result<Vec<GameUpdateCheck>, String> {
+    Ok(Vec::new())
+}
+
 #[cfg(not(feature = "web"))]
 pub async fn invoke_get_launch_options(
     installation_id: &str,

@@ -1332,6 +1332,97 @@ async fn get_installed_games(
         .collect())
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum GameUpdateStatus {
+    NotInstalled,
+    UpToDate,
+    UpdateAvailable,
+    /// The current listing could not be fetched or resolved for this device.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct GameUpdateCheck {
+    game_coordinate: String,
+    status: GameUpdateStatus,
+}
+
+/// Compares a ready installation with what the current listing would install
+/// on `host`. Read-only: Check & Update remains the only path that installs.
+fn game_update_status(
+    coordinate: &str,
+    installation: Option<&InstallationSnapshot>,
+    current_listing: Result<nostr::Event, String>,
+    host: &arcadestr_core::distribution::PlatformTarget,
+) -> GameUpdateStatus {
+    let Some(installation) =
+        installation.filter(|snapshot| snapshot.installation.state == InstallationState::Ready)
+    else {
+        return GameUpdateStatus::NotInstalled;
+    };
+    let Ok(listing) = current_listing else {
+        return GameUpdateStatus::Unknown;
+    };
+    let Ok(resolved) = resolve_install_plan(&listing, host) else {
+        return GameUpdateStatus::Unknown;
+    };
+    let plan = resolved.plan;
+    let resolved_coordinate = format!(
+        "{}:{}:{}",
+        plan.game_coordinate.kind,
+        plan.game_coordinate.publisher_pubkey_hex,
+        plan.game_coordinate.d_tag
+    );
+    if resolved_coordinate != coordinate {
+        return GameUpdateStatus::Unknown;
+    }
+    if installation.holds_installable_of(&plan, host) {
+        GameUpdateStatus::UpToDate
+    } else {
+        GameUpdateStatus::UpdateAvailable
+    }
+}
+
+#[tauri::command]
+async fn check_game_updates(
+    state: tauri::State<'_, AppState>,
+    game_coordinates: Vec<String>,
+) -> Result<Vec<GameUpdateCheck>, String> {
+    let repository = InstallationsRepository::new(state.database.pool().clone());
+    let host = host_platform();
+    let checks = game_coordinates.into_iter().map(|coordinate| {
+        let repository = &repository;
+        let host = &host;
+        let state = &state;
+        async move {
+            validate_library_coordinate(&coordinate)?;
+            let installation = repository
+                .get_by_coordinate(&coordinate)
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = match installation {
+                Some(installation)
+                    if installation.installation.state == InstallationState::Ready =>
+                {
+                    let listing =
+                        adp_commands::fetch_listing_event_by_coordinate(state, &coordinate).await;
+                    game_update_status(&coordinate, Some(&installation), listing, host)
+                }
+                _ => GameUpdateStatus::NotInstalled,
+            };
+            Ok::<_, String>(GameUpdateCheck {
+                game_coordinate: coordinate,
+                status,
+            })
+        }
+    });
+    futures_util::future::join_all(checks)
+        .await
+        .into_iter()
+        .collect()
+}
+
 #[tauri::command]
 async fn list_installation_lifecycle_issues(
     state: tauri::State<'_, AppState>,
@@ -2629,18 +2720,8 @@ async fn install_game_with_fetcher_and_signer<R: tauri::Runtime>(
         match existing.installation.state {
             InstallationState::Failed => Some(existing.installation.id),
             InstallationState::Ready => {
-                let existing_profiles = existing
-                    .profiles
-                    .iter()
-                    .map(|profile| &profile.profile)
-                    .collect::<Vec<_>>();
-                let requested_profiles = plan.launch_profiles.iter().collect::<Vec<_>>();
-                if existing.installation.package_digest == plan.artifact.digest
-                    && existing.installation.artifact_id == plan.artifact.id
-                    && existing.installation.package_format == plan.artifact.package_format
+                if existing.holds_installable_of(&plan, &host)
                     && existing.installation.raw_event_json == plan.source_event_json
-                    && existing.installation.resolved_target == host
-                    && existing_profiles == requested_profiles
                 {
                     return Ok(());
                 }
@@ -4460,6 +4541,125 @@ mod install_game_tests {
         std::fs::write(&package.package_path, install_fixture_bytes())
             .expect("retained fixture bytes");
         package
+    }
+
+    fn update_check_snapshot(
+        event: &Event,
+        state: InstallationState,
+    ) -> (String, InstallationSnapshot) {
+        let plan = resolve_install_plan(event, &host_platform())
+            .expect("installed plan")
+            .plan;
+        let coordinate = format!(
+            "{}:{}:{}",
+            plan.game_coordinate.kind,
+            plan.game_coordinate.publisher_pubkey_hex,
+            plan.game_coordinate.d_tag
+        );
+        let snapshot = InstallationSnapshot {
+            installation: InstallationRecord {
+                id: InstallationId::generate(),
+                game_coordinate: coordinate.clone(),
+                installation_root: PathBuf::from("/tmp/update-check"),
+                artifact_id: plan.artifact.id,
+                package_digest: plan.artifact.digest,
+                package_format: plan.artifact.package_format,
+                resolved_target: host_platform(),
+                raw_event_json: plan.source_event_json,
+                publisher_default_profile_id: plan.publisher_default_profile_id,
+                state,
+                recovery_discriminator: None,
+                retained_package_coordinate: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+            profiles: plan
+                .launch_profiles
+                .into_iter()
+                .map(|profile| InstallationProfile {
+                    profile,
+                    availability: ProfileAvailability::Available,
+                })
+                .collect(),
+            manifest: Vec::new(),
+        };
+        (coordinate, snapshot)
+    }
+
+    #[test]
+    fn update_check_flags_a_new_build_but_not_listing_only_edits() {
+        let merchant = Keys::generate();
+        let installed_event =
+            retained_listing_event(&merchant, "update-check", &install_fixture_digest());
+        let (coordinate, snapshot) =
+            update_check_snapshot(&installed_event, InstallationState::Ready);
+        let host = host_platform();
+
+        // Same build, re-signed listing (e.g. a description or price edit).
+        let republished =
+            retained_listing_event(&merchant, "update-check", &install_fixture_digest());
+        assert_eq!(
+            game_update_status(&coordinate, Some(&snapshot), Ok(republished), &host),
+            GameUpdateStatus::UpToDate
+        );
+
+        let new_build = retained_listing_event(&merchant, "update-check", &"ab".repeat(32));
+        assert_eq!(
+            game_update_status(&coordinate, Some(&snapshot), Ok(new_build), &host),
+            GameUpdateStatus::UpdateAvailable
+        );
+    }
+
+    #[test]
+    fn update_check_never_claims_an_update_from_unusable_evidence() {
+        let merchant = Keys::generate();
+        let installed_event =
+            retained_listing_event(&merchant, "update-check", &install_fixture_digest());
+        let (coordinate, snapshot) =
+            update_check_snapshot(&installed_event, InstallationState::Ready);
+        let host = host_platform();
+
+        assert_eq!(
+            game_update_status(
+                &coordinate,
+                Some(&snapshot),
+                Err("relays down".into()),
+                &host
+            ),
+            GameUpdateStatus::Unknown
+        );
+        // A listing for a different coordinate is not evidence for this one.
+        let other = retained_listing_event(&Keys::generate(), "update-check", &"ab".repeat(32));
+        assert_eq!(
+            game_update_status(&coordinate, Some(&snapshot), Ok(other), &host),
+            GameUpdateStatus::Unknown
+        );
+        let other_game = retained_listing_event(&merchant, "other-game", &"ab".repeat(32));
+        assert_eq!(
+            game_update_status(&coordinate, Some(&snapshot), Ok(other_game), &host),
+            GameUpdateStatus::Unknown
+        );
+        // A listing with no artifact for this host cannot be compared.
+        let unresolvable = EventBuilder::new(Kind::Custom(30402), "")
+            .tags([Tag::custom(TagKind::d(), ["update-check"])])
+            .sign_with_keys(&merchant)
+            .expect("unresolvable listing");
+        assert_eq!(
+            game_update_status(&coordinate, Some(&snapshot), Ok(unresolvable), &host),
+            GameUpdateStatus::Unknown
+        );
+
+        let (_, installing) =
+            update_check_snapshot(&installed_event, InstallationState::Installing);
+        let new_build = retained_listing_event(&merchant, "update-check", &"ab".repeat(32));
+        assert_eq!(
+            game_update_status(&coordinate, Some(&installing), Ok(new_build.clone()), &host),
+            GameUpdateStatus::NotInstalled
+        );
+        assert_eq!(
+            game_update_status(&coordinate, None, Ok(new_build), &host),
+            GameUpdateStatus::NotInstalled
+        );
     }
 
     #[tokio::test]
@@ -8895,6 +9095,7 @@ fn main() {
             get_listing_ownership,
             get_platform_info,
             get_installed_games,
+            check_game_updates,
             launcher::get_launch_options,
             launcher::set_launch_profile_preference,
             launcher::launch_game,

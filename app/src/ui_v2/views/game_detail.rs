@@ -13,12 +13,12 @@ use crate::models::{
 };
 use crate::store::try_use_profile_store;
 use crate::tauri_bridge::{
-    invoke_add_game_to_library, invoke_claim_entitlement, invoke_discover_campaigns,
-    invoke_enrich_store_page_detail, invoke_get_installed_games, invoke_get_listing_ownership,
-    invoke_get_platform_info, invoke_install_game, invoke_is_game_in_library,
-    invoke_list_retained_packages, invoke_next_split_invoice, invoke_pay_purchase_leg,
-    invoke_settlement_history, invoke_start_split_purchase, invoke_submit_split_payment,
-    listen_install_progress,
+    invoke_add_game_to_library, invoke_check_game_updates, invoke_claim_entitlement,
+    invoke_discover_campaigns, invoke_enrich_store_page_detail, invoke_get_installed_games,
+    invoke_get_listing_ownership, invoke_get_platform_info, invoke_install_game,
+    invoke_is_game_in_library, invoke_list_retained_packages, invoke_next_split_invoice,
+    invoke_pay_purchase_leg, invoke_settlement_history, invoke_start_split_purchase,
+    invoke_submit_split_payment, listen_install_progress, GameUpdateStatus,
 };
 use crate::tauri_bridge::{
     CampaignPointerInput, ClaimEntitlementRequest, DiscoverCampaignsRequest, DiscoveredCampaign,
@@ -1040,6 +1040,7 @@ pub fn GameDetailView(
     let install_complete: RwSignal<bool> = RwSignal::new(false);
     let installation_launchable: RwSignal<Option<bool>> = RwSignal::new(None);
     let installed_game = RwSignal::new(None::<InstalledGame>);
+    let update_available = RwSignal::new(false);
     let install_state_loading: RwSignal<bool> = RwSignal::new(!cfg!(feature = "web"));
     let install_state_error = RwSignal::new(false);
     let install_state_refresh = RwSignal::new(0_u64);
@@ -1344,6 +1345,38 @@ pub fn GameDetailView(
     } else {
         install_state_loading.set(false);
     }
+
+    // Re-checked whenever the installed copy changes (including after an
+    // update), so the indicator clears once the new build is installed.
+    Effect::new(move |_| {
+        let installed = installed_game.with(|game| {
+            game.as_ref()
+                .map(|game| (game.game_coordinate.clone(), game.package_digest.clone()))
+        });
+        update_available.set(false);
+        let Some((coordinate, digest)) = installed else {
+            return;
+        };
+        spawn_local(async move {
+            let result = invoke_check_game_updates(vec![coordinate.clone()]).await;
+            let still_current = installed_game
+                .try_with_untracked(|game| {
+                    game.as_ref().is_some_and(|game| {
+                        game.game_coordinate == coordinate && game.package_digest == digest
+                    })
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            update_available.set(result.is_ok_and(|checks| {
+                checks.iter().any(|check| {
+                    check.game_coordinate == coordinate
+                        && check.status == GameUpdateStatus::UpdateAvailable
+                })
+            }));
+        });
+    });
 
     if let Some(coordinate) = install_game_coordinate.clone() {
         let listing_event_id = listing.event_id.clone();
@@ -2370,6 +2403,9 @@ pub fn GameDetailView(
                         } else {
                             view! { <></> }.into_any()
                         }}
+                        <Show when=move || install_complete.get() && update_available.get()>
+                            <StatusChip label="Update available" variant=StatusChipVariant::UpdateAvailable icon=Some("system_update") size=StatusChipSize::Compact />
+                        </Show>
                     </div>
                     <Show when=move || install_complete.get() && installation_launchable.get() == Some(false)>
                         <p class="v2-detail-access-note" role="status">"No recorded launch profile resolves to this installation. The verified files remain installed and can be uninstalled or reinstalled from Library."</p>
@@ -2420,8 +2456,12 @@ pub fn GameDetailView(
                             style="margin-top:10px;padding:11px 20px;background:transparent;border:1px solid oklch(0.5 0.13 210);color:oklch(0.8 0.13 210);font:800 13px ui-monospace,monospace;border-radius:5px"
                             disabled=move || operation_blocks_dispatch(operation.get()) || listing_validation_loading.get() || listing_validation_error.get() || auth.npub.get().is_none()
                             on:click=move |_| on_download.run(())
-                        >"CHECK & UPDATE"</button>
-                        <p style="color:oklch(0.68 0.01 60);font:400 12.5px/1.6 ui-monospace,monospace">"Installs the latest signed build if it changed. Your current version stays intact until the replacement is verified and installed."</p>
+                        >{move || if update_available.get() { "UPDATE NOW" } else { "CHECK & UPDATE" }}</button>
+                        <p style="color:oklch(0.68 0.01 60);font:400 12.5px/1.6 ui-monospace,monospace">{move || if update_available.get() {
+                            "The publisher released a new build. Your current version stays intact until the replacement is verified and installed."
+                        } else {
+                            "Installs the latest signed build if it changed. Your current version stays intact until the replacement is verified and installed."
+                        }}</p>
                     </Show>
                     <Show when=move || install_state_error.get() || retained_state_error.get()>
                         <button class="v2-btn-secondary" disabled=move || install_state_loading.get() || retained_state_loading.get() on:click=move |_| install_state_refresh.update(|generation| *generation = generation.wrapping_add(1))>
