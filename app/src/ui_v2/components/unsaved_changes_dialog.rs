@@ -52,7 +52,7 @@ impl UnsavedWork {
     pub fn message(self) -> &'static str {
         match self {
             Self::PublishGame => {
-                "Your unsaved in-memory game details, archive selection and digest, launch mode, targets, ordered profile fields, individual arguments, removal acknowledgements, defect review, and distribution settings will be discarded if you continue."
+                "Your unsaved in-memory game details, archive selection and digest, launch mode, targets, ordered profile fields, individual arguments, removal acknowledgements, defect review, and distribution settings will be discarded if you continue. Changes already saved on this device are kept; use Discard unpublished changes in the game's Publish panel to remove them."
             }
             Self::StorePage => {
                 "Your unsaved in-memory Store Page changes will be discarded. Anything already published to relays is unaffected."

@@ -900,6 +900,27 @@ fn PublishedGamesView(
             load_drafts.run(());
         });
     });
+    // Unpublished changes to a live game, discarded from its row.
+    let pending_changes_discard = RwSignal::new(None::<String>);
+    let changes_discard_error = RwSignal::new(None::<(String, String)>);
+    let auth_for_changes_discard = auth.clone();
+    let discard_game_changes = Callback::new(move |listing_id: String| {
+        let Some(publisher) = auth_for_changes_discard.npub.get_untracked() else {
+            return;
+        };
+        pending_changes_discard.set(None);
+        changes_discard_error.set(None);
+        spawn_local(async move {
+            let draft_id = crate::components::publish::game_draft_id(Some(&listing_id), None);
+            if let Err(error) =
+                crate::components::publish::discard_listing_draft(publisher, draft_id).await
+            {
+                warn!("unpublished game changes could not be discarded: {}", error);
+                let _ = changes_discard_error.try_set(Some((listing_id, error)));
+            }
+            load_drafts.run(());
+        });
+    });
 
     let auth_for_local_state = auth.clone();
     Effect::new(move |_| {
@@ -1296,6 +1317,7 @@ fn PublishedGamesView(
                                 let campaign = campaign_states.get().get(&listing.id).cloned().unwrap_or(CampaignDashboardState::Loading);
                                 let has_partial = coordinate.as_ref().is_some_and(|coordinate| partial_store_page_coordinates.get().contains(coordinate));
                                 let has_local_changes = changed_games.get().contains(&listing.id);
+                                let changes_listing_id = listing.id.clone();
                                 let artwork = artwork_state_from_url(valid_cover_url(&listing.images));
                                 let title = listing.title.clone();
                                 view! {
@@ -1314,8 +1336,27 @@ fn PublishedGamesView(
                                         </div>
                                         <div class="v2-publisher-row-actions">
                                             <button type="button" class="v2-btn-primary" on:click=move |_| on_navigate.run(PublishViewState::game(manage_listing.clone()))>"Open"</button>
+                                            {has_local_changes.then(|| {
+                                                let listing_id = changes_listing_id.clone();
+                                                move || if pending_changes_discard.get().as_deref() == Some(listing_id.as_str()) {
+                                                    let confirm_id = listing_id.clone();
+                                                    view! {
+                                                        <button type="button" class="v2-btn-danger" on:click=move |_| discard_game_changes.run(confirm_id.clone())>"Discard changes"</button>
+                                                        <button type="button" class="v2-btn-secondary" on:click=move |_| pending_changes_discard.set(None)>"Keep"</button>
+                                                    }.into_any()
+                                                } else {
+                                                    let ask_id = listing_id.clone();
+                                                    view! {
+                                                        <button type="button" class="v2-btn-secondary" title="Delete this game's unpublished changes from this device. What's live isn't affected." on:click=move |_| pending_changes_discard.set(Some(ask_id.clone()))>"Discard changes…"</button>
+                                                    }.into_any()
+                                                }
+                                            })}
                                             <details class="v2-publisher-row-more"><summary>"More"</summary><div><button type="button" on:click=move |_| on_navigate.run(PublishViewState::Game { listing: store_listing.clone(), section: HubSection::StorePage })>"Edit store page"</button><button type="button" on:click=move |_| on_open_listing.run(public_listing.clone())>"View in store"</button></div></details>
                                         </div>
+                                        {
+                                            let error_id = listing.id.clone();
+                                            move || changes_discard_error.get().filter(|(id, _)| *id == error_id).map(|(_, error)| view! { <p class="v2-publisher-summary-state v2-publisher-summary-error" role="alert">{format!("Unpublished changes couldn't be discarded: {error}")}</p> })
+                                        }
                                     </article>
                                 }
                             }).collect_view()}
@@ -1618,14 +1659,26 @@ fn GameManagementView(
         }
     });
 
+    // Discarding unpublished changes remounts the editor from the published
+    // listing; navigating to the same route would be a no-op.
+    let editor_generation = RwSignal::new(0_u64);
+    let on_discarded = Callback::new(move |()| {
+        editor_generation.update(|value| *value = value.wrapping_add(1));
+    });
     view! {
-        <PublishView
-            listing=listing
-            initial_section=section
-            overview_extra=overview_extra
-            on_back=on_back
-            on_published=Callback::new(move |listing| on_navigate.run(PublishViewState::game(listing)))
-        />
+        {move || {
+            editor_generation.track();
+            view! {
+                <PublishView
+                    listing=listing.clone()
+                    initial_section=section
+                    overview_extra=overview_extra.clone()
+                    on_back=on_back
+                    on_published=Callback::new(move |listing| on_navigate.run(PublishViewState::game(listing)))
+                    on_discarded=on_discarded
+                />
+            }
+        }}
     }
 }
 
@@ -2869,6 +2922,26 @@ mod tests {
         let source = include_str!("publish.rs");
         assert!(!source.contains(&["window.", "confirm"].concat()));
         assert!(!source.contains(&["window().", "confirm"].concat()));
+    }
+
+    #[test]
+    fn live_game_changes_can_be_discarded_from_the_dashboard_and_the_hub() {
+        // Production code only, so this test's own needles don't match.
+        let source = include_str!("publish.rs")
+            .split(concat!("mod ", "tests {"))
+            .next()
+            .unwrap_or_default();
+        // The dashboard row's discard deletes the live game's listing draft.
+        assert!(source.contains("\"Discard changes…\""));
+        assert!(source.contains("game_draft_id(Some(&listing_id), None)"));
+        assert!(source.contains("discard_listing_draft(publisher, draft_id).await"));
+        // The hub remounts its editor from the published listing after a discard.
+        assert!(source.contains("on_discarded=on_discarded"));
+        assert!(source.contains("editor_generation.track();"));
+        assert_eq!(
+            crate::components::publish::game_draft_id(Some("game"), None),
+            "listing:game"
+        );
     }
 
     #[test]

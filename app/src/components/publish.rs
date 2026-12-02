@@ -1274,6 +1274,36 @@ pub(super) fn archive_request_id() -> Result<ArchiveRequestId, ArchiveSelectionE
         .map_err(|_| ArchiveSelectionError::ContractMismatch)
 }
 
+/// Deletes a game's local listing draft at whatever revision is stored now, so
+/// a draft saved after the editor last saw it is discarded too. A game with no
+/// stored draft has nothing to delete.
+pub(crate) async fn discard_listing_draft(
+    publisher: String,
+    draft_id: String,
+) -> Result<(), String> {
+    let state = crate::tauri_bridge::invoke_publisher_recovery_state(publisher.clone()).await?;
+    let Some(revision) = stored_listing_draft_revision(&state.drafts, &draft_id) else {
+        return Ok(());
+    };
+    crate::tauri_bridge::invoke_delete_publisher_draft(
+        publisher,
+        draft_id,
+        "listing".into(),
+        revision,
+    )
+    .await
+}
+
+fn stored_listing_draft_revision(
+    drafts: &[arcadestr_core::publisher_recovery::PublisherDraft],
+    draft_id: &str,
+) -> Option<u64> {
+    drafts
+        .iter()
+        .find(|draft| draft.draft_id == draft_id && draft.kind == "listing")
+        .map(|draft| draft.revision)
+}
+
 /// Releases backend archive handles that no build slot references anymore.
 pub(super) fn discard_selections(
     selections: Vec<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>,
@@ -2736,6 +2766,50 @@ mod tests {
         )
         .expect_err("reversed dates should be rejected");
         assert_eq!(error, "Timed access must end after it starts");
+    }
+
+    #[test]
+    fn discarding_targets_the_stored_listing_draft_revision() {
+        use arcadestr_core::publisher_recovery::PublisherDraft;
+        let draft = |draft_id: &str, kind: &str, revision| PublisherDraft {
+            draft_id: draft_id.into(),
+            kind: kind.into(),
+            payload: serde_json::json!({}),
+            revision,
+        };
+        let drafts = vec![
+            draft("listing:other", "listing", 2),
+            draft("listing:game", "campaign", 9),
+            draft("listing:game", "listing", 7),
+        ];
+        // The stored revision wins, even if the editor saw an older one.
+        assert_eq!(
+            stored_listing_draft_revision(&drafts, "listing:game"),
+            Some(7)
+        );
+        // Nothing stored means nothing to delete.
+        assert_eq!(stored_listing_draft_revision(&drafts, "listing:none"), None);
+        assert_eq!(stored_listing_draft_revision(&[], "listing:game"), None);
+    }
+
+    #[test]
+    fn live_game_editor_offers_a_confirmed_discard_of_unpublished_changes() {
+        let source = include_str!("publish.rs");
+        // The component body, excluding this test's own needles.
+        let render = source
+            .split(concat!("pub fn ", "PublishView("))
+            .nth(1)
+            .unwrap_or_default();
+        // Only a live game with unpublished changes shows the control.
+        assert!(render
+            .contains("editing && (draft_revision.get().is_some() || is_dirty_for_discard())"));
+        assert!(render.contains("\"Discard unpublished changes\""));
+        assert!(render.contains("id=\"game-discard-changes\""));
+        assert!(render.contains("on:click=move |_| on_confirm_discard.run(())"));
+        // Confirming deletes the stored draft, stops autosave, and reopens the game.
+        assert!(render.contains("discard_listing_draft(publisher.clone(), draft_id)"));
+        assert!(render.contains("draft_ready.set(false)"));
+        assert!(render.contains("on_discarded.run(())"));
     }
 
     #[test]
@@ -4279,6 +4353,10 @@ pub fn PublishView(
     overview_extra: Option<ViewFn>,
     #[prop(optional)] on_published: Option<Callback<GameListing>>,
     #[prop(optional)] on_back: Option<Callback<()>>,
+    /// A live game's unpublished changes were discarded; the caller reopens it
+    /// from the published state.
+    #[prop(optional)]
+    on_discarded: Option<Callback<()>>,
 ) -> impl IntoView {
     let auth = use_context::<AuthContext>().expect("AuthContext not provided");
     let editing = listing.is_some();
@@ -6236,6 +6314,76 @@ pub fn PublishView(
     });
     on_cleanup(|| crate::ui_v2::components::set_publish_game_dirty(false));
 
+    // Discarding a live game's unpublished changes deletes its local draft and
+    // reopens the game from what is published.
+    let discard_open = RwSignal::new(false);
+    let discarding = RwSignal::new(false);
+    let discard_error = RwSignal::new(None::<String>);
+    let discard_keep_ref = NodeRef::<leptos::html::Button>::new();
+    let is_dirty_for_discard = is_dirty.clone();
+    let has_unpublished_changes =
+        move || editing && (draft_revision.get().is_some() || is_dirty_for_discard());
+    let discard_disabled = Signal::derive(move || {
+        discarding.get() || is_publishing.get() || is_hashing.get() || draft_busy.get()
+    });
+    let discard_auth = auth.clone();
+    let on_confirm_discard = Callback::new(move |()| {
+        if discard_disabled.get_untracked() {
+            return;
+        }
+        let Some(publisher) = discard_auth.npub.get_untracked() else {
+            discard_error.set(Some("Sign in to discard these changes.".into()));
+            return;
+        };
+        if durable_draft_owner.get_value().as_deref() != Some(publisher.as_str()) {
+            discard_error.set(Some(
+                "Switch back to the account that owns this game to discard its changes.".into(),
+            ));
+            return;
+        }
+        // Keep a pending autosave from writing the edits back.
+        autosave_generation.update_value(|value| *value = value.wrapping_add(1));
+        draft_ready.set(false);
+        discarding.set(true);
+        discard_error.set(None);
+        let draft_id = durable_draft_id.get_value();
+        let epoch = discard_auth.current_auth_flow();
+        let response_auth = discard_auth.clone();
+        spawn_local(async move {
+            let result = discard_listing_draft(publisher.clone(), draft_id).await;
+            if !response_auth.is_current_auth_flow(epoch) {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    let selections = publish_draft
+                        .try_with_untracked(|state| {
+                            state
+                                .builds
+                                .iter()
+                                .filter_map(|build| build.archive.selection.clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    discard_selections(selections, publisher);
+                    crate::ui_v2::components::set_publish_game_dirty(false);
+                    let _ = discard_open.try_set(false);
+                    if let Some(on_discarded) = on_discarded {
+                        on_discarded.run(());
+                    } else if let Some(on_back) = on_back {
+                        on_back.run(());
+                    }
+                }
+                Err(error) => {
+                    let _ = discarding.try_set(false);
+                    let _ = draft_ready.try_set(true);
+                    let _ = discard_error
+                        .try_set(Some(format!("The changes couldn't be discarded: {error}")));
+                }
+            }
+        });
+    });
+
     let signer_state = Signal::derive(move || {
         let publisher = auth.npub.get();
         publisher_signer_state(
@@ -7574,7 +7722,50 @@ pub fn PublishView(
                             "You'll see a preview of your store page before anything is published.".to_string()
                         }
                     }}</p>
+                    {move || has_unpublished_changes().then(|| view! {
+                        <button
+                            type="button"
+                            class="v2-btn-secondary v2-hub-discard"
+                            disabled=move || discard_disabled.get()
+                            on:click=move |_| { discard_error.set(None); discard_open.set(true); }
+                        >"Discard unpublished changes"</button>
+                    })}
+                    {move || discard_error.get().filter(|_| !discard_open.get()).map(|error| view! { <p class="v2-create-help v2-store-alert" role="alert">{error}</p> })}
                 </section>
+                <Dialog
+                    id="game-discard-changes"
+                    open=Signal::derive(move || discard_open.get())
+                    title="Discard unpublished changes?"
+                    kicker="Game"
+                    description="Your unpublished changes to this game, including its store page, will be deleted from this device. What's already published isn't affected."
+                    width=DialogWidth::Compact
+                    tone=DialogTone::Destructive
+                    policy=DialogClosePolicy::Dismissible
+                    dismissal=DialogDismissal::keyboard_and_button()
+                    initial_focus=DialogInitialFocus::Button(discard_keep_ref)
+                    close_label="Keep editing"
+                    on_close=UnsyncCallback::new(move |request: DialogCloseRequest| {
+                        if request.action == DialogCloseAction::Dismiss && !discarding.get_untracked() {
+                            discard_open.set(false);
+                        }
+                    })
+                    actions=move || view! {
+                        {move || discard_error.get().map(|error| view! { <p class="v2-store-alert" role="alert">{error}</p> })}
+                        <button
+                            node_ref=discard_keep_ref
+                            type="button"
+                            class="v2-btn-secondary"
+                            disabled=move || discarding.get()
+                            on:click=move |_| discard_open.set(false)
+                        >"Keep editing"</button>
+                        <button
+                            type="button"
+                            class="v2-btn-danger"
+                            disabled=move || discard_disabled.get()
+                            on:click=move |_| on_confirm_discard.run(())
+                        >{move || if discarding.get() { "Discarding…" } else { "Discard changes" }}</button>
+                    }
+                />
             </aside>
             </div>
         </main>

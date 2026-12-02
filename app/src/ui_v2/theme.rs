@@ -9282,6 +9282,11 @@ dialog.v2-confirm-backdrop::backdrop {
   font-size: 13px;
 }
 
+.v2-create-workflow .v2-hub-discard {
+  width: 100%;
+  font-size: 12px;
+}
+
 .v2-hub-rail-card .v2-create-help {
   margin: 0;
 }
