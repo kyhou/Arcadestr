@@ -42,6 +42,7 @@ pub(crate) fn debug_storefront_bypass_enabled() -> bool {
 // Module declarations
 pub mod campaign_management;
 pub mod components;
+pub mod google_backup;
 pub mod models;
 pub(crate) mod publish_state;
 pub mod qr;
@@ -1475,6 +1476,16 @@ impl AuthContext {
 
     /// Login with nsec - creates encrypted local account
     pub async fn login_with_nsec(&self, nsec: String, name: Option<String>) -> Result<(), String> {
+        self.run_local_login(invoke_login_with_nsec(nsec, name))
+            .await
+    }
+
+    /// Run a backend command that creates or restores a local account and
+    /// returns `{ "account": ... }`, then make that account active.
+    pub async fn run_local_login(
+        &self,
+        login: impl std::future::Future<Output = Result<serde_json::Value, String>>,
+    ) -> Result<(), String> {
         if self.is_loading.get_untracked() {
             return Err("Another authentication operation is already in progress.".to_string());
         }
@@ -1482,7 +1493,7 @@ impl AuthContext {
         self.is_loading.set(true);
         self.error.set(None);
 
-        match invoke_login_with_nsec(nsec, name).await {
+        match login.await {
             Ok(result) => {
                 if !self.is_current_auth_flow(generation) {
                     return Ok(());

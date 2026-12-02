@@ -22,7 +22,7 @@ use crate::{
 };
 
 #[path = "../../components/nip49_modal.rs"]
-mod nip49_modal;
+pub(crate) mod nip49_modal;
 use nip49_modal::Nip49Modal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +255,14 @@ pub fn SettingsView(
     let show_export = RwSignal::new(false);
     let export_account = RwSignal::new(String::new());
     let export_status = RwSignal::new(None::<String>);
+    let google_backup_configured = RwSignal::new(false);
+    if !standalone_web {
+        spawn_local(async move {
+            if let Ok(status) = crate::google_backup::status().await {
+                google_backup_configured.set(status.configured);
+            }
+        });
+    }
     let diagnostic_copy_status = RwSignal::new(None::<String>);
     let blossom_settings = RwSignal::new(None::<BlossomServerSettingsDto>);
     let blossom_origin = RwSignal::new(String::new());
@@ -804,12 +812,15 @@ pub fn SettingsView(
                             view! { <button class="v2-btn-primary" disabled=move || auth_stored.get_value().is_loading.get() on:click=move |_| {
                                 export_account.set(auth.npub.get_untracked().unwrap_or_default());
                                 show_export.set(true);
-                            }>"Save encrypted key backup"</button> }.into_any()
+                            }>"Export encrypted key (.ncryptsec)"</button> }.into_any()
                         } else {
                             view! { <p class="v2-settings-muted">"Arcadestr cannot export a key for this sign-in method. Use your signing app or extension to manage its backup."</p> }.into_any()
                         }}
                         {move || export_status.get().map(|status| view! { <p class="v2-settings-alert" role="status">{status}</p> })}
                     </section>
+                    <Show when=move || google_backup_configured.get() && supports_local_export(active_account.get().as_ref(), standalone_web)>
+                        <crate::ui_v2::google_backup_ui::GoogleBackupSettingsCard />
+                    </Show>
                 </Show>
 
                 <Show when=move || availability.native_network>

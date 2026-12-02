@@ -104,7 +104,7 @@ fn activate_local_account(
     Ok(())
 }
 
-async fn auth_operation(
+pub(crate) async fn auth_operation(
     state: &Arc<Mutex<AppSignerState>>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     let gate = { state.lock().await.auth_operations.clone() };
@@ -155,21 +155,48 @@ pub async fn login_with_nsec(
     signer_state: State<'_, Arc<Mutex<AppSignerState>>>,
 ) -> Result<serde_json::Value, String> {
     let _operation = auth_operation(signer_state.inner()).await?;
-    signer_state.lock().await.invalidate_pending_auth();
-    app_state.settlement_recovery.activate(None);
+    prepare_local_login(signer_state.inner(), app_state.inner()).await;
     let account = account_manager
         .login_with_nsec(&nsec)
         .await
         .map_err(|err| err.to_string())?;
+    finish_local_login(
+        account,
+        name,
+        account_manager.inner(),
+        app_state.inner(),
+        signer_state.inner(),
+    )
+    .await
+}
 
+/// First half of a local-key login: drop any pending remote-signer flow.
+/// Callers must hold the auth operation gate.
+pub(crate) async fn prepare_local_login(
+    signer_state: &Arc<Mutex<AppSignerState>>,
+    app_state: &crate::AppState,
+) {
+    signer_state.lock().await.invalidate_pending_auth();
+    app_state.settlement_recovery.activate(None);
+}
+
+/// Second half of a local-key login: label, deactivate any remote signer and
+/// install the stored local key as the active signer.
+pub(crate) async fn finish_local_login(
+    account: Account,
+    name: Option<String>,
+    account_manager: &AccountManager,
+    app_state: &crate::AppState,
+    signer_state: &Arc<Mutex<AppSignerState>>,
+) -> Result<serde_json::Value, String> {
     if let Some(display_name) = name.clone() {
         account_manager
-            .update_profile(&account.id, Some(display_name), None)
+            .update_profile(&account.id, Some(display_name), account.picture.clone())
             .await
             .map_err(|err| err.to_string())?;
     }
 
-    cancel_bunker_retry(signer_state.inner()).await;
+    cancel_bunker_retry(signer_state).await;
     clear_last_active_profile_id();
     {
         let mut signer_guard = signer_state.lock().await;
@@ -181,7 +208,7 @@ pub async fn login_with_nsec(
 
     {
         let mut auth = app_state.auth.lock().await;
-        activate_local_account(account_manager.inner(), &account, &mut auth)?;
+        activate_local_account(account_manager, &account, &mut auth)?;
         app_state
             .settlement_recovery
             .observe(Some(account.pubkey.clone()));

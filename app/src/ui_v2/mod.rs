@@ -1,6 +1,7 @@
 //! UI v2 module for Stitch-based Arcadestr interface.
 
 pub mod components;
+pub mod google_backup_ui;
 pub mod nwc_wallet;
 pub mod payment_activation;
 pub mod receipt_sync;

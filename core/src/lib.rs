@@ -16,6 +16,10 @@ pub mod auth;
 #[cfg(feature = "native")]
 pub mod storage;
 
+// Encrypted key backup to the user's Google Drive app folder (native-only).
+#[cfg(feature = "native")]
+pub mod cloud_backup;
+
 // Deadline-bounded access to the OS credential store (native-only).
 #[cfg(feature = "native")]
 pub mod credential_store;

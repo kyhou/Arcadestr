@@ -68,6 +68,7 @@ pub mod blossom_settings;
 pub mod blossom_upload;
 mod command_contracts;
 mod entitlement_commands;
+mod google_backup_commands;
 mod install;
 mod launcher;
 mod marketplace_stream;
@@ -1936,8 +1937,8 @@ async fn reinstall_retained_package_with_id<R: tauri::Runtime>(
         id: installation_id.clone(),
         game_coordinate: package.game_coordinate.clone(),
         installation_root: final_root.clone(),
-        package_digest: package.package_digest.clone(),
         artifact_id: package.artifact_id.clone(),
+        package_digest: package.package_digest.clone(),
         package_format: package.package_format.clone(),
         resolved_target: package.reinstall.resolved_target.clone(),
         raw_event_json: package.reinstall.raw_event_json.clone(),
@@ -8603,6 +8604,10 @@ fn main() {
 
     builder
         .plugin(tauri_plugin_dialog::init())
+        // Rust-side only (Google authorization in the system browser); no
+        // opener permission is granted to the webview.
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
+        .manage(google_backup_commands::GoogleBackupState::default())
         .manage(
             archive_selection::ArchiveSelectionService::new()
                 .expect("archive staging service should initialize"),
@@ -9161,6 +9166,15 @@ fn main() {
             nip46_commands::retry_credential_store,
             nip46_commands::load_active_account,
             nip46_commands::login_with_nsec,
+            google_backup_commands::google_backup_status,
+            google_backup_commands::google_backup_connect,
+            google_backup_commands::google_backup_cancel,
+            google_backup_commands::google_backup_disconnect,
+            google_backup_commands::google_backup_scan,
+            google_backup_commands::google_backup_create_account,
+            google_backup_commands::google_backup_restore_account,
+            google_backup_commands::google_backup_current_account,
+            google_backup_commands::save_ncryptsec_file,
             nip46_commands::cancel_login,
             nip46_commands::attempt_reconnect,
             #[cfg(debug_assertions)]

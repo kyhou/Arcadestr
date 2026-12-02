@@ -20,6 +20,7 @@ enum LoginPanel {
     Methods,
     Qr,
     Nip49,
+    Google,
 }
 
 /// Actionable notice when the OS credential store cannot be used; `None` when
@@ -43,6 +44,8 @@ fn show_back_button(panel: LoginPanel, has_saved_accounts: bool) -> bool {
         LoginPanel::Accounts => false,
         LoginPanel::Methods => has_saved_accounts,
         LoginPanel::Qr | LoginPanel::Nip49 => true,
+        // The Google flow has its own exit that also drops the Google session.
+        LoginPanel::Google => false,
     }
 }
 
@@ -59,6 +62,8 @@ struct AuthCapabilities {
     nip07: bool,
     nip49: bool,
     local_nsec: bool,
+    /// Desktop only; also requires a Google client ID in the build.
+    google_backup: bool,
 }
 
 fn target_auth_capabilities(standalone_web: bool) -> AuthCapabilities {
@@ -68,6 +73,7 @@ fn target_auth_capabilities(standalone_web: bool) -> AuthCapabilities {
         nip07: standalone_web,
         nip49: !standalone_web,
         local_nsec: true,
+        google_backup: !standalone_web,
     }
 }
 
@@ -194,6 +200,15 @@ pub fn LoginV2View() -> impl IntoView {
 
     let keyring_notice = RwSignal::new(None::<String>);
     let keyring_retrying = RwSignal::new(false);
+
+    let google_configured = RwSignal::new(false);
+    if capabilities.google_backup {
+        spawn_local(async move {
+            if let Ok(status) = crate::google_backup::status().await {
+                google_configured.set(status.configured);
+            }
+        });
+    }
 
     Effect::new(move |_| {
         let auth = auth_stored.get_value();
@@ -647,9 +662,25 @@ pub fn LoginV2View() -> impl IntoView {
                             <header class="v2-auth-heading">
                                 <p class="v2-store-kicker">"Sign in or connect"</p>
                                 <h1 class="v2-display">"Sign in to Arcadestr"</h1>
-                                <p>"Use your Nostr account to continue. A signing app or browser extension lets you approve sign-in without sharing your secret key. If you do not have an account, create one in a compatible Nostr signing app first."</p>
+                                <p>{move || if google_configured.get() {
+                                    "Use your Nostr account to continue. A signing app or browser extension lets you approve sign-in without sharing your secret key. New to Nostr? Create an account here and back it up to your Google Drive."
+                                } else {
+                                    "Use your Nostr account to continue. A signing app or browser extension lets you approve sign-in without sharing your secret key. If you do not have an account, create one in a compatible Nostr signing app first."
+                                }}</p>
                             </header>
                             <div class="v2-auth-method-grid">
+                                <Show when=move || capabilities.google_backup && google_configured.get()>
+                                    <section class="v2-auth-method-card v2-auth-method-featured" data-testid="google-backup-method">
+                                        <span class="material-symbols-outlined v2-auth-method-icon" aria-hidden="true">"cloud_sync"</span>
+                                        <h2>"Create or restore with Google"</h2>
+                                        <p>"New here? Create a Nostr account on this device with an encrypted backup in your Google Drive. Already backed up? Restore it with your passphrase."</p>
+                                        <button class="v2-btn-primary" disabled=move || auth_stored.get_value().is_loading.get() on:click=move |_| {
+                                            auth_stored.get_value().error.set(None);
+                                            flow_status.set(None);
+                                            panel.set(LoginPanel::Google);
+                                        }>"Create or restore an account"</button>
+                                    </section>
+                                </Show>
                                 {if capabilities.nip07 {
                                     view! {
                                         <section class="v2-auth-method-card v2-auth-method-featured">
@@ -768,6 +799,11 @@ pub fn LoginV2View() -> impl IntoView {
                             {move || import_error.get().map(|error| view! { <p class="v2-auth-error" role="alert">{error}</p> })}
                             {move || import_result.get().map(|message| view! { <p class="v2-auth-success" role="status">{message}</p> })}
                         </section>
+                    }.into_any(),
+                    LoginPanel::Google => view! {
+                        <crate::ui_v2::google_backup_ui::GoogleLoginPanel on_exit=Callback::new(move |_| {
+                            panel.set(LoginPanel::Methods);
+                        }) />
                     }.into_any(),
                 }}
             </main>
@@ -1104,10 +1140,24 @@ mod tests {
     }
 
     #[test]
+    fn google_backup_is_desktop_only_and_has_its_own_exit() {
+        assert!(target_auth_capabilities(false).google_backup);
+        assert!(!target_auth_capabilities(true).google_backup);
+        assert!(!show_back_button(LoginPanel::Google, true));
+        let source = include_str!("login.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source precedes the test module");
+        // Offered only when the build carries a Google client ID.
+        assert!(source.contains("capabilities.google_backup && google_configured.get()"));
+    }
+
+    #[test]
     fn unsupported_login_methods_are_absent() {
+        // Google is supported only as an encrypted key backup (create or
+        // restore), never as a Google-held identity; email/seed remain absent.
         let source = include_str!("login.rs");
         for absent in [
-            ["Cloud", " recovery"].concat(),
             ["Sign in with ", "Google"].concat(),
             ["Email", " login"].concat(),
             ["Seed", " backup"].concat(),

@@ -70,6 +70,8 @@ pub fn Nip49Modal(
     let visibility = RwSignal::new(SecretVisibility::Hidden);
     let copy_confirmation = RwSignal::new(false);
     let copy_status = RwSignal::new(None::<String>);
+    let save_status = RwSignal::new(None::<String>);
+    let saving_file = RwSignal::new(false);
     let exporting = RwSignal::new(false);
     let request_generation = RwSignal::new(0_u64);
     let password_ref = NodeRef::<leptos::html::Input>::new();
@@ -77,6 +79,7 @@ pub fn Nip49Modal(
     let reset_form = move || {
         let (cleared_password, cleared_confirmation, cleared_visibility) = cleared_secret_state();
         request_generation.update(|generation| *generation = generation.wrapping_add(1));
+        save_status.set(None);
         password.set(cleared_password);
         confirm_password.set(cleared_confirmation);
         validation_error.set(None);
@@ -183,6 +186,27 @@ pub fn Nip49Modal(
     });
     let export_click_stored = StoredValue::new(on_export_click);
     let confirm_copy_stored = StoredValue::new(on_confirm_copy);
+    #[cfg(not(feature = "web"))]
+    let save_file = move |_| {
+        let Some(result) = export_result.get_untracked() else {
+            return;
+        };
+        saving_file.set(true);
+        save_status.set(None);
+        spawn_local(async move {
+            let result = crate::tauri_invoke::invoke::<bool>(
+                "save_ncryptsec_file",
+                serde_json::json!({ "ncryptsec": result.ncryptsec }),
+            )
+            .await;
+            let _ = saving_file.try_set(false);
+            let _ = save_status.try_set(match result {
+                Ok(true) => Some("Encrypted key file saved.".into()),
+                Ok(false) => None,
+                Err(error) => Some(error),
+            });
+        });
+    };
 
     view! {
         <Dialog
@@ -196,7 +220,7 @@ pub fn Nip49Modal(
             // outright while it runs rather than silently orphaning it.
             policy=export_close_contract().0
             dismissal=export_close_contract().1
-            busy=Signal::derive(move || exporting.get())
+            busy=Signal::derive(move || exporting.get() || saving_file.get())
             initial_focus=DialogInitialFocus::Input(password_ref)
             close_label="Cancel encrypted-key export"
             close_blocked_hint="Encrypting the key. This dialog will remain open until the operation finishes."
@@ -216,7 +240,7 @@ pub fn Nip49Modal(
                     <button
                         type="button"
                         class="nip49-modal-cancel"
-                        disabled=move || exporting.get()
+                        disabled=move || exporting.get() || saving_file.get()
                         on:click={
                             let handle_cancel = handle_cancel.clone();
                             move |_| handle_cancel()
@@ -274,6 +298,17 @@ pub fn Nip49Modal(
                         <div class="nip49-modal-result">
                             <strong>{export_result_label(&result)}</strong>
                             <p class="nip49-modal-result-message">{result.message}</p>
+                            {#[cfg(not(feature = "web"))]
+                            if has_secret {
+                                Some(view! {
+                                    <button type="button" class="nip49-modal-export" disabled=move || saving_file.get() on:click=save_file>
+                                        "Save .ncryptsec file"
+                                    </button>
+                                })
+                            } else {
+                                None
+                            }}
+                            {move || save_status.get().map(|message| view! { <p role="status">{message}</p> })}
                             {if has_secret {
                                 view! {
                                     <div>

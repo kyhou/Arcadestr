@@ -147,6 +147,18 @@ automatically enable payment dispatch.
 On Linux/Wayland, run `bash scripts/install-linux-dev-icon.sh` once to show the
 Arcadestr icon for the development build.
 
+### Optional Google Drive recovery (desktop)
+
+To enable **Continue with Google** and **Settings → Back up to Google Drive**:
+
+1. Enable the Drive API in Arcadestr's Google Cloud project and create an OAuth client of type **Desktop app**. If the consent screen is in Testing, add the Google accounts you will test with.
+2. Set `ARCADESTR_GOOGLE_CLIENT_ID` and `ARCADESTR_GOOGLE_CLIENT_SECRET` when running or building the desktop app. Use the credentials from that Desktop client. Its client secret is not confidential; the installed-app flow uses PKCE. When distributing builds, use the same Google Cloud project so users can recover the same backups.
+3. Keep OAuth access limited to `https://www.googleapis.com/auth/drive.appdata`. Before public distribution, configure the consent-screen branding and publish a privacy policy describing the encrypted backups and how users can delete app data.
+
+Users need a browser, not the Drive desktop client. Arcadestr generates keys and encrypts backups locally; Google stores only the encrypted copy in a hidden app folder. Everyday sign-in and signing do not require Google. For recovery, use the same Google account and backup passphrase. Keep a separate `.ncryptsec` export: Google app data can be deleted, and Arcadestr cannot recover a forgotten passphrase.
+
+To smoke-test a configured build, create a test identity, save its `.ncryptsec` export, and restart Arcadestr to confirm it opens without Google. Then restore from a separate Arcadestr data directory and verify that the public key matches. In **Settings**, also try backing up an existing local test key and confirm it appears in the restore list.
+
 ### Checks and Tests
 
 ```sh
