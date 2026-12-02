@@ -1769,6 +1769,27 @@ fn bound_path_snapshot<T>(path: &ArchivePathDraft<T>) -> BoundPathSnapshot {
 /// live archive selection, and the backend keeps at most four alive.
 pub(crate) const MAX_BUILDS: usize = 4;
 
+/// What one build still needs, most fundamental first, for the build list.
+/// A summary only: publish validation stays the authority on readiness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildStatus {
+    /// A file is being picked, inspected or hashed.
+    Checking,
+    /// The selected file can't be published as it is.
+    FileProblems,
+    NeedsFile,
+    NeedsPlatform,
+    /// Launchable games: some platform of this build has no Play action.
+    NeedsPlay,
+    Ready,
+}
+
+impl BuildStatus {
+    pub(crate) fn needs_attention(self) -> bool {
+        !matches!(self, Self::Ready | Self::Checking)
+    }
+}
+
 /// Coordinates build slots, their archives, and launch bindings while keeping
 /// every pure submodel independently testable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1864,6 +1885,50 @@ impl PublishState {
                 build.draft.existing = Some(existing);
             }
         }
+    }
+
+    /// Status of one build for the build list, or `None` for an unknown row.
+    pub(crate) fn build_status(&self, row: DraftRowId) -> Option<BuildStatus> {
+        let build = self.build(row)?;
+        let archive = &build.archive;
+        let has_selection = archive.selection.is_some();
+        let status = if archive.busy {
+            BuildStatus::Checking
+        } else if has_selection
+            && (archive.error.is_some()
+                || archive
+                    .summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.blocking_hazards))
+        {
+            BuildStatus::FileProblems
+        } else if build_digest(build).is_none() {
+            if has_selection {
+                BuildStatus::Checking
+            } else {
+                BuildStatus::NeedsFile
+            }
+        } else if build.draft.targets.is_empty() {
+            BuildStatus::NeedsPlatform
+        } else if let LaunchMode::Launchable(tier) = &self.launch {
+            let own_profile = |profile_row: DraftRowId| {
+                tier.profiles_for_build(row)
+                    .any(|profile| profile.row_id == profile_row)
+            };
+            let covered = build.draft.targets.iter().all(|target| {
+                tier.publisher_default_assignments.iter().any(|assignment| {
+                    &assignment.target == target && own_profile(assignment.row_id)
+                })
+            });
+            if covered {
+                BuildStatus::Ready
+            } else {
+                BuildStatus::NeedsPlay
+            }
+        } else {
+            BuildStatus::Ready
+        };
+        Some(status)
     }
 
     pub(crate) fn select_build(&mut self, row: DraftRowId) -> bool {
@@ -2352,6 +2417,68 @@ mod tests {
                 .collect(),
             LaunchMode::DownloadOnly => Vec::new(),
         }
+    }
+
+    #[test]
+    fn build_status_reports_the_most_fundamental_missing_piece() {
+        let mut state = PublishState::new(
+            "owner".to_string(),
+            LaunchMode::Launchable(LaunchTierDraft::default()),
+        );
+        let row = state.active_build;
+        assert_eq!(state.build_status(row), Some(BuildStatus::NeedsFile));
+        assert_eq!(state.build_status(DraftRowId(99)), None);
+
+        // Picking or checking a file wins over everything else.
+        state.archive_of_mut(row).expect("build").busy = true;
+        assert_eq!(state.build_status(row), Some(BuildStatus::Checking));
+        state.archive_of_mut(row).expect("build").busy = false;
+
+        // Selected but not hashed yet is still being checked, not missing.
+        state.archive_of_mut(row).expect("build").selection = Some(selection(SELECTION_A, 10));
+        assert_eq!(state.build_status(row), Some(BuildStatus::Checking));
+
+        ready(&mut state, row, SELECTION_A, build(SELECTION_A));
+        assert_eq!(state.build_status(row), Some(BuildStatus::NeedsPlatform));
+
+        state.set_build_targets(row, vec!["linux-x86_64".to_string()]);
+        assert_eq!(state.build_status(row), Some(BuildStatus::NeedsPlay));
+
+        add_game(&mut state, row, "game", SELECTION_A);
+        assert_eq!(state.build_status(row), Some(BuildStatus::Ready));
+        assert!(!BuildStatus::Ready.needs_attention());
+    }
+
+    #[test]
+    fn build_status_flags_blocking_files_and_ignores_play_for_download_only() {
+        let mut state = PublishState::new("owner".to_string(), LaunchMode::DownloadOnly);
+        let row = state.active_build;
+        state.set_build_targets(row, vec!["windows-x86_64".to_string()]);
+        ready(&mut state, row, SELECTION_A, build(SELECTION_A));
+        assert_eq!(state.build_status(row), Some(BuildStatus::Ready));
+
+        if let Some(summary) = state
+            .archive_of_mut(row)
+            .and_then(|archive| archive.summary.as_mut())
+        {
+            summary.blocking_hazards = true;
+        }
+        assert_eq!(state.build_status(row), Some(BuildStatus::FileProblems));
+        assert!(BuildStatus::FileProblems.needs_attention());
+    }
+
+    #[test]
+    fn build_status_needs_play_when_only_another_build_covers_it() {
+        let (mut state, windows, linux) = two_build_state();
+        assert_eq!(state.build_status(windows), Some(BuildStatus::Ready));
+        assert_eq!(state.build_status(linux), Some(BuildStatus::Ready));
+        // A platform moved into the Linux build has no Play action there yet.
+        state.set_build_targets(
+            linux,
+            vec!["linux-x86_64".to_string(), "linux-aarch64".to_string()],
+        );
+        assert_eq!(state.build_status(linux), Some(BuildStatus::NeedsPlay));
+        assert_eq!(state.build_status(windows), Some(BuildStatus::Ready));
     }
 
     #[test]

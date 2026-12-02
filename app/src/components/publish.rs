@@ -18,8 +18,8 @@ use crate::campaign_management::datetime_local_to_unix;
 use crate::models::{AcquisitionPolicy, CampaignPointer, ListingSource, StorePageListingRef};
 use crate::publish_state::{
     partial_retry_payload, prepare_publish, ArchiveSelectionState, ArtifactDraftError,
-    AuthoritativeEditModel, AuthoritativeEditState, BuildDraft, DefectReviewState, LaunchMode,
-    PreparedPublish, ProviderBuildFields, PublishAttempt, PublishDirtySnapshot,
+    AuthoritativeEditModel, AuthoritativeEditState, BuildDraft, DefectReviewState, DraftRowId,
+    LaunchMode, PreparedPublish, ProviderBuildFields, PublishAttempt, PublishDirtySnapshot,
     PublishIdentityOverlay, PublishState, Transition,
 };
 use crate::tauri_bridge::{
@@ -4693,8 +4693,12 @@ pub fn PublishView(
         HubSection::Basics
     }));
     let can_exit = on_back.is_some();
+    // The build whose editor is open inside Delivery & builds; `None` shows
+    // the build list. Opening any section starts from its top level.
+    let editing_build = RwSignal::new(None::<DraftRowId>);
     let open_section = move |section: HubSection| {
         current_section.set(section);
+        editing_build.set(None);
         if let Some(window) = web_sys::window() {
             window.scroll_to_with_x_and_y(0.0, 0.0);
         }
@@ -4711,6 +4715,7 @@ pub fn PublishView(
             // Prefer the control to change; fall back to the message about it.
             let element = [
                 format!("{root} [aria-invalid=\"true\"]:not([disabled])"),
+                format!("{root} .v2-hub-build-row-attention:not([disabled])"),
                 format!("{root} .v2-create-inline-error"),
                 format!("{root} .v2-hub-section-issue"),
             ]
@@ -6509,6 +6514,69 @@ pub fn PublishView(
             }
         }
     };
+    // Open one build's editor. Switching builds mid-check would orphan the
+    // picker result, so the list is disabled while a file is being checked.
+    let open_build = Callback::new(move |row: DraftRowId| {
+        if is_hashing.get_untracked() {
+            return;
+        }
+        if publish_draft
+            .try_update(|state| state.select_build(row))
+            .unwrap_or(false)
+        {
+            editing_build.set(Some(row));
+            if let Some(window) = web_sys::window() {
+                window.scroll_to_with_x_and_y(0.0, 0.0);
+            }
+        }
+    });
+    let close_build = Callback::new(move |()| editing_build.set(None));
+    // A launch-settings defect points at a control by id. Platform and launch
+    // controls live in a build editor, so open the build that needs work first.
+    let open_target = Callback::new(move |target: &'static str| {
+        if target != "publish-launch-builds" {
+            let row = publish_draft.with_untracked(|state| {
+                state
+                    .builds
+                    .iter()
+                    .map(|build| build.draft.row_id)
+                    .find(|row| {
+                        state
+                            .build_status(*row)
+                            .is_some_and(|status| status.needs_attention())
+                    })
+                    .unwrap_or(state.active_build)
+            });
+            open_build.run(row);
+        } else {
+            editing_build.set(None);
+        }
+        after_delay(80, move || {
+            if let Some(element) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id(target))
+            {
+                element.scroll_into_view_with_bool(true);
+            }
+        });
+    });
+    // Whether the distribution service needs nothing more, read untracked:
+    // it only decides whether that block starts collapsed.
+    let distribution_configured = move || {
+        let service_chosen = fulfillment_mode.get_untracked() == FulfillmentMode::Direct
+            || is_http_url(&operator_url.get_untracked());
+        let terms_settled = commercial_mode.get_untracked() != "replace"
+            || (commercial_review.with_untracked(Option::is_some)
+                && commercial_approved.get_untracked());
+        service_chosen && terms_settled && servers.with_untracked(|servers| !servers.is_empty())
+    };
+    // The open editor's build, only while it is still the active one (a
+    // removed build or a restored draft falls back to the list).
+    let editing_row = Memo::new(move |_| {
+        editing_build.get().filter(|row| {
+            publish_draft.with(|state| state.active_build == *row && state.build(*row).is_some())
+        })
+    });
     let section_summary = move |section: HubSection| -> String {
         match section {
             HubSection::Overview => String::new(),
@@ -6558,12 +6626,21 @@ pub fn PublishView(
                 None => "Not chosen yet".to_string(),
                 Some(choice) if choice.uses_build() => {
                     let version = version.get();
-                    let build = if publish_draft.get().archive().selection.is_some() {
-                        "new build selected"
-                    } else if file_hash.get().is_some() {
-                        "current build"
-                    } else {
-                        "no build yet"
+                    let (total, ready) = publish_draft.with(|state| {
+                        let ready = state
+                            .builds
+                            .iter()
+                            .filter(|build| {
+                                state.build_status(build.draft.row_id)
+                                    == Some(crate::publish_state::BuildStatus::Ready)
+                            })
+                            .count();
+                        (state.builds.len(), ready)
+                    });
+                    let build = match (total, ready) {
+                        (1, 1) => "1 build ready".to_string(),
+                        (1, _) => "1 build, not ready".to_string(),
+                        (total, ready) => format!("{ready} of {total} builds ready"),
                     };
                     if version.trim().is_empty() {
                         format!("{} · {build}", choice.title())
@@ -7219,6 +7296,7 @@ pub fn PublishView(
                     <Show when=move || current_section.get() == HubSection::Delivery>
                     <section class="v2-create-stage-panel" id=HubSection::Delivery.dom_id() aria-labelledby="game-hub-delivery-title">
                         {section_header(HubSection::Delivery)}
+                        <Show when=move || editing_row.get().is_none()>
                         <div class="v2-hub-block-heading">
                             <h3 class="v2-hub-block-title">"How players get it"</h3>
                         </div>
@@ -7247,13 +7325,22 @@ pub fn PublishView(
                         </div>
                         {existing_fulfillment_locked.then(|| view! { <p class="v2-create-help">"This game already has a distribution service authorized, so it can't switch back to store page only."</p> })}
 
+                        // Game-wide: the signed launch settings, before any build.
+                        <Show when=move || delivery_chosen.get()>
+                            {move || authoritative_edit.get().map(|model| view! {
+                                <super::publish_launch::AuthoritativeLaunchStatus
+                                    model=model
+                                    defect_review=defect_review
+                                    disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
+                                    on_target=open_target
+                                />
+                            })}
+                        </Show>
+
                         <Show when=move || fulfillment_enabled.get() && delivery_chosen.get()>
                             <div class="v2-hub-block">
-                                <div class="v2-hub-block-heading v2-create-row-between">
-                                    <div>
-                                        <h3 class="v2-hub-block-title">"Your builds"</h3>
-                                        <p class="v2-create-help">"One build per set of platforms, for example a Windows ZIP and a Linux tar.zst. Players only download the build for their system."</p>
-                                    </div>
+                                <div class="v2-hub-block-heading">
+                                    <h3 class="v2-hub-block-title">"Release"</h3>
                                 </div>
                                 <div class="v2-hub-field v2-hub-version">
                                     <label for="publish-version" class="v2-create-field-label">"Version"</label>
@@ -7263,43 +7350,28 @@ pub fn PublishView(
                                         version.set(ev.target().value());
                                         distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
                                     } />
-                                    <p id="publish-version-help" class="v2-create-help">"The version of this release, shown to players. It applies to every build."</p>
+                                    <p id="publish-version-help" class="v2-create-help">"Shown to players. It applies to every build."</p>
                                 </div>
-                                <super::publish_launch::BuildTabs
+                            </div>
+                            <div class="v2-hub-block">
+                                <div class="v2-hub-block-heading">
+                                    <h3 class="v2-hub-block-title">"Builds"</h3>
+                                    <p class="v2-create-help">"One build per set of platforms, for example a Windows ZIP and a Linux tar.zst. Players only download the build for their system. Open a build to choose its file, platforms and what Play starts."</p>
+                                </div>
+                                <super::publish_launch::BuildList
                                     state=publish_draft
                                     distribution_revision=distribution_user_revision
+                                    on_open=open_build
                                     disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
                                 />
-                                <div class="v2-hub-card v2-hub-build-card">
-                                    <div class="v2-hub-field">
-                                            <span id="publish-build-label" class="v2-create-field-label">"Build file"</span>
-                                            <button id="publish-build-file" type="button" aria-labelledby="publish-build-label" aria-describedby="publish-hash-status" class="v2-create-file-button"
-                                                aria-invalid=move || if !is_hashing.get() && file_hash.get().is_none() && publish_draft.get().archive().selection.is_none() { "true" } else { "false" }
-                                                on:click={on_select_file} disabled={move || is_hashing.get() || is_publishing.get()}>
-                                                {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive().selection.clone().map(|selection| selection.safe_filename.as_str().to_string()).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose a file (ZIP, tar.gz or tar.zst)…".to_string() }) }}
-                                            </button>
-                                            <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the file's contents…".to_string() } else if file_hash.get().is_some() { "File checked.".to_string() } else { "The file players on this build's platforms download.".to_string() }}</p>
-                                    </div>
-                                    <super::publish_launch::BuildRemove
-                                        state=publish_draft
-                                        platforms_input=platforms_input
-                                        distribution_revision=distribution_user_revision
-                                        on_remove=Callback::new(move |selection: Option<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>| {
-                                            let owner = publish_draft.with_untracked(|state| state.archive().owner_npub.clone());
-                                            discard_selections(selection.into_iter().collect(), owner);
-                                            platform_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                        })
-                                        disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
-                                    />
-                                </div>
                             </div>
                         </Show>
 
-                        <Show when=move || delivery_chosen.get()>
+                        // A store page without a build still declares its platforms,
+                        // so each one can get system requirements.
+                        <Show when=move || !fulfillment_enabled.get() && delivery_chosen.get()>
                             <super::publish_launch::PublishLaunchEditor
                                 state=publish_draft
-                                authoritative=authoritative_edit
-                                defect_review=defect_review
                                 platforms_input=platforms_input
                                 distribution_revision=distribution_user_revision
                                 platform_revision=platform_user_revision
@@ -7307,13 +7379,66 @@ pub fn PublishView(
                                 disabled=Signal::derive(move || is_publishing.get() || is_hashing.get() || (editing && !operator_initialized.get()))
                             />
                         </Show>
+                        </Show>
 
-                        <Show when=move || fulfillment_enabled.get() && delivery_chosen.get()>
-                            <div class="v2-hub-block" id="publish-distribution">
-                                <div class="v2-hub-block-heading">
-                                    <h3 class="v2-hub-block-title">"Distribution service"</h3>
-                                    <p class="v2-create-help">"Stores your build and gives copies to players who have access, so your own account doesn't need to be online."</p>
+                        <Show when=move || editing_row.get().is_some()>
+                            <div class="v2-hub-build-editor" aria-labelledby="publish-build-editor-title" role="region">
+                                <super::publish_launch::BuildEditorHeader
+                                    state=publish_draft
+                                    platforms_input=platforms_input
+                                    distribution_revision=distribution_user_revision
+                                    on_back=close_build
+                                    on_remove=Callback::new(move |selection: Option<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>| {
+                                        let owner = publish_draft.with_untracked(|state| state.archive().owner_npub.clone());
+                                        discard_selections(selection.into_iter().collect(), owner);
+                                        platform_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                    })
+                                    disabled=Signal::derive(move || is_publishing.get() || is_hashing.get())
+                                />
+                                <super::publish_launch::PublishLaunchEditor
+                                    state=publish_draft
+                                    platforms_input=platforms_input
+                                    distribution_revision=distribution_user_revision
+                                    platform_revision=platform_user_revision
+                                    surfaced_warnings=surfaced_archive_warnings
+                                    disabled=Signal::derive(move || is_publishing.get() || is_hashing.get() || (editing && !operator_initialized.get()))
+                                >
+                                    <div class="v2-hub-card v2-hub-build-card">
+                                        <div class="v2-hub-field">
+                                            <span id="publish-build-label" class="v2-create-field-label">"File"</span>
+                                            <button id="publish-build-file" type="button" aria-labelledby="publish-build-label" aria-describedby="publish-hash-status" class="v2-create-file-button"
+                                                aria-invalid=move || if !is_hashing.get() && file_hash.get().is_none() && publish_draft.get().archive().selection.is_none() { "true" } else { "false" }
+                                                on:click={on_select_file} disabled={move || is_hashing.get() || is_publishing.get()}>
+                                                {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive().selection.clone().map(|selection| format!("{} · choose another file", selection.safe_filename.as_str())).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose a file (ZIP, tar.gz or tar.zst)…".to_string() }) }}
+                                            </button>
+                                            <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the file's contents…".to_string() } else if file_hash.get().is_some() { "File checked.".to_string() } else { "No file chosen yet.".to_string() }}</p>
+                                        </div>
+                                    </div>
+                                </super::publish_launch::PublishLaunchEditor>
+                                <div class="v2-hub-build-editor-foot">
+                                    <p class="v2-create-help">"Changes are kept in your draft as you make them; publish from the overview when every build is ready."</p>
+                                    <button type="button" class="v2-btn-secondary" on:click=move |_| close_build.run(())>"Done >"</button>
                                 </div>
+                            </div>
+                        </Show>
+
+                        <Show when=move || fulfillment_enabled.get() && delivery_chosen.get() && editing_row.get().is_none()>
+                            // Starts collapsed once it is set up; reads are untracked so
+                            // it never snaps shut while the publisher is typing.
+                            <details class="v2-hub-block v2-hub-collapsible" id="publish-distribution" prop:open=move || !distribution_configured()>
+                                <summary class="v2-hub-block-heading">
+                                    <h3 class="v2-hub-block-title">"Distribution service"</h3>
+                                    <p class="v2-create-help">{move || {
+                                        let url = operator_url.get();
+                                        if fulfillment_mode.get() == FulfillmentMode::Direct {
+                                            "Your own account approves each player's access.".to_string()
+                                        } else if is_http_url(&url) {
+                                            format!("Using {} · stores your build and gives copies to players who have access.", url.trim())
+                                        } else {
+                                            "Stores your build and gives copies to players who have access, so your own account doesn't need to be online.".to_string()
+                                        }
+                                    }}</p>
+                                </summary>
                                 <div class="v2-hub-card">
                                     <Show
                                         when=move || fulfillment_mode.get() == FulfillmentMode::Delegate
@@ -7540,7 +7665,7 @@ pub fn PublishView(
                                         </Show>
                                     </div>
                                 </details>
-                            </div>
+                            </details>
                         </Show>
                     </section>
                     </Show>

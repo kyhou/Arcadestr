@@ -9160,8 +9160,7 @@ dialog.v2-confirm-backdrop::backdrop {
 }
 
 .v2-hub-nav-item:focus-visible,
-.v2-hub-issue:focus-visible,
-.v2-hub-segment:focus-visible {
+.v2-hub-issue:focus-visible {
   outline: 2px solid var(--arc-focus-ring);
   outline-offset: 2px;
 }
@@ -9388,60 +9387,194 @@ dialog.v2-confirm-backdrop::backdrop {
   max-width: 280px;
 }
 
-.v2-hub-build-tabs {
+/* Delivery & builds: a list of builds; a row opens that build's editor. */
+.v2-hub-build-list {
+  display: grid;
+  gap: 10px;
+}
+
+.v2-hub-build-rows {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.v2-hub-build-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px 16px;
+  border: 1px solid var(--arc-border-card);
+  border-left: 2px solid var(--arc-success);
+  padding: 12px 14px;
+  background: var(--arc-surface);
+  color: inherit;
+  font-family: var(--arc-font-mono);
+  text-align: left;
+  cursor: pointer;
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
+}
+
+.v2-hub-build-row-attention {
+  border-left-color: var(--arc-warning);
+}
+
+.v2-hub-build-row:hover:not(:disabled) {
+  border-color: var(--arc-border-strong);
+  background: var(--arc-surface-recessed);
+}
+
+.v2-hub-build-row:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.v2-hub-build-row:focus-visible {
+  outline: 2px solid var(--arc-focus-ring);
+  outline-offset: 2px;
+}
+
+.v2-hub-build-row-main {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.v2-hub-build-row-main .v2-create-chip-row,
+.v2-hub-build-row-main .v2-create-help {
+  margin: 0;
+}
+
+.v2-hub-build-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 700 10.5px var(--arc-font-mono);
+  white-space: nowrap;
+}
+
+.v2-hub-build-status-ready {
+  color: var(--arc-success-text);
+}
+
+.v2-hub-build-status-busy {
+  color: var(--arc-text-secondary);
+}
+
+.v2-hub-build-status-attention {
+  color: var(--arc-warning-text);
+}
+
+.v2-hub-build-list-foot {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.v2-hub-build-list-foot .v2-create-help {
+  margin: 0;
+}
+
+@media (max-width: 720px) {
+  .v2-hub-build-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .v2-hub-build-row .v2-hub-build-status {
+    grid-column: 1;
+  }
+}
+
+.v2-hub-build-editor {
+  display: grid;
+  gap: 18px;
+}
+
+.v2-hub-build-editor-head {
+  display: grid;
+  gap: 10px;
+  border-bottom: 1px solid var(--arc-border-card);
+  padding-bottom: 14px;
+}
+
+.v2-hub-build-back {
+  display: flex;
+}
+
+.v2-hub-build-editor-head .v2-create-row-between {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.v2-hub-build-editor-title {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.v2-hub-build-editor-title .v2-hub-card-title {
+  font-size: 16px;
+}
+
+.v2-hub-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-hub-confirm .v2-create-help {
+  margin: 0;
+}
+
+.v2-hub-build-editor-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+  border-top: 1px solid var(--arc-border-card);
+  padding-top: 14px;
 }
 
-.v2-hub-segmented {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.v2-hub-build-editor-foot .v2-create-help {
+  margin: 0;
 }
 
-.v2-hub-segment {
-  border: 1px solid var(--arc-border-card);
-  border-radius: 4px;
-  padding: 7px 12px;
-  background: var(--arc-surface);
-  color: var(--arc-text-secondary);
-  font: 700 11.5px var(--arc-font-mono);
+/* A block that starts collapsed once it is set up. */
+.v2-hub-collapsible > summary {
   cursor: pointer;
+  list-style: none;
 }
 
-.v2-hub-segment:hover:not(:disabled) {
-  border-color: var(--arc-border-strong);
+.v2-hub-collapsible > summary::-webkit-details-marker {
+  display: none;
 }
 
-.v2-hub-segment-active {
-  border-color: var(--arc-accent);
-  background: var(--arc-surface-recessed);
-  color: var(--arc-text-heading);
+.v2-create-workflow .v2-hub-collapsible > summary .v2-hub-block-title::before {
+  content: "▸";
 }
 
-.v2-hub-segment .v2-hub-tab-flag {
-  color: var(--arc-warning-text);
+.v2-create-workflow .v2-hub-collapsible[open] > summary .v2-hub-block-title::before {
+  content: "▾";
+}
+
+.v2-hub-collapsible > summary:focus-visible {
+  outline: 2px solid var(--arc-focus-ring);
+  outline-offset: 2px;
+}
+
+.v2-hub-collapsible[open] > summary {
+  margin-bottom: 12px;
 }
 
 .v2-hub-build-card,
 .v2-hub-profile-card {
   gap: 14px;
-}
-
-.v2-hub-build-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.v2-hub-build-meta .v2-hub-field {
-  flex: 1 1 280px;
-  max-width: 460px;
 }
 
 .v2-hub-platforms {

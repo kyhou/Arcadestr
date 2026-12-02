@@ -21,8 +21,8 @@ use arcadestr_core::distribution::{
 };
 
 use crate::publish_state::{
-    AuthoritativeEditModel, AuthoritativeEditState, BuildState, DefectReviewState, DraftRowId,
-    LaunchMode, LaunchProfileDraft, ProfileDraftError, PublishState, MAX_BUILDS,
+    AuthoritativeEditModel, AuthoritativeEditState, BuildState, BuildStatus, DefectReviewState,
+    DraftRowId, LaunchMode, LaunchProfileDraft, ProfileDraftError, PublishState, MAX_BUILDS,
 };
 use crate::tauri_bridge::{
     invoke_query_archive_candidates, invoke_query_archive_files, invoke_query_archive_hazards,
@@ -892,99 +892,247 @@ fn validated_review_projection(
     })
 }
 
-/// Build slots: one archive per set of platforms (ADP artifacts).
+/// Player-facing name of a canonical `<os>-<arch>` target.
+pub(super) fn platform_display(target: &str) -> String {
+    match target {
+        "windows-x86_64" => "Windows x86_64".into(),
+        "windows-aarch64" => "Windows ARM64".into(),
+        "linux-x86_64" => "Linux x86_64".into(),
+        "linux-aarch64" => "Linux ARM64".into(),
+        "macos-x86_64" => "macOS Intel".into(),
+        "macos-aarch64" => "macOS Apple silicon".into(),
+        other => other.to_string(),
+    }
+}
+
+/// What a build is called in the list and editor: players know builds by
+/// platform, and the artifact ID is internal.
+pub(super) fn build_title(build: &BuildState) -> String {
+    if build.draft.targets.is_empty() {
+        "New build".to_string()
+    } else {
+        build
+            .draft
+            .targets
+            .iter()
+            .map(|target| platform_display(target))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The file line of a build row: the new file, the kept signed one, or none.
+fn build_file_line(build: &BuildState) -> String {
+    let format = build
+        .package_format()
+        .as_ref()
+        .map(package_format_label)
+        .unwrap_or("");
+    match (&build.archive.selection, &build.draft.existing) {
+        (Some(selection), _) if format.is_empty() => selection.safe_filename.as_str().to_string(),
+        (Some(selection), _) => format!("{} · {format}", selection.safe_filename.as_str()),
+        (None, Some(_)) => format!("Current file kept · {format}"),
+        (None, None) => "No file yet".to_string(),
+    }
+}
+
+fn build_status_copy(status: BuildStatus) -> (&'static str, &'static str, &'static str) {
+    match status {
+        BuildStatus::Ready => ("✓", "Ready", "v2-hub-build-status-ready"),
+        BuildStatus::Checking => ("…", "Checking file", "v2-hub-build-status-busy"),
+        BuildStatus::FileProblems => ("!", "File has problems", "v2-hub-build-status-attention"),
+        BuildStatus::NeedsFile => ("!", "Needs a file", "v2-hub-build-status-attention"),
+        BuildStatus::NeedsPlatform => ("!", "Needs a platform", "v2-hub-build-status-attention"),
+        BuildStatus::NeedsPlay => (
+            "!",
+            "Choose what Play starts",
+            "v2-hub-build-status-attention",
+        ),
+    }
+}
+
 #[component]
-pub(super) fn BuildTabs(
+pub(super) fn BuildStatusBadge(status: BuildStatus) -> impl IntoView {
+    let (icon, label, class) = build_status_copy(status);
+    view! {
+        <span class=format!("v2-hub-build-status {class}")>
+            <span aria-hidden="true">{icon}</span>
+            {label}
+        </span>
+    }
+}
+
+/// Every build of the release, one row each; a row opens its editor.
+#[component]
+pub(super) fn BuildList(
     state: RwSignal<PublishState>,
     distribution_revision: RwSignal<u64>,
+    on_open: Callback<DraftRowId>,
     disabled: Signal<bool>,
 ) -> impl IntoView {
-    let bump =
-        move || distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+    let rows = move || {
+        state.with(|state| {
+            state
+                .builds
+                .iter()
+                .map(|build| {
+                    let row = build.draft.row_id;
+                    let status = state.build_status(row).unwrap_or(BuildStatus::NeedsFile);
+                    (
+                        row,
+                        build_title(build),
+                        build.draft.targets.clone(),
+                        build_file_line(build),
+                        status,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let coverage = move || {
+        let targets = state.with(PublishState::declared_targets);
+        if targets.is_empty() {
+            "No platforms yet. Open a build to add the systems it runs on.".to_string()
+        } else {
+            format!(
+                "Players on {} can get your game.",
+                targets
+                    .iter()
+                    .map(|target| platform_display(target))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    let count = move || state.with(|state| state.builds.len());
     view! {
-        <div id="publish-launch-builds" class="v2-hub-build-tabs">
-            <div class="v2-hub-segmented" role="tablist" aria-label="Builds">
-                {move || {
-                    let snapshot = state.get();
-                    let active = snapshot.active_build;
-                    snapshot.builds.iter().map(|build| {
-                        let row = build.draft.row_id;
-                        let selected = row == active;
-                        // Players know builds by platform; the ID is internal.
-                        let label = if build.draft.targets.is_empty() {
-                            "New build · no platform yet".to_string()
-                        } else {
-                            build.draft.targets.join(", ")
-                        };
-                        let invalid = build.draft.targets.is_empty();
-                        view! {
-                            <button type="button" role="tab"
-                                aria-selected=if selected { "true" } else { "false" }
-                                class=if selected { "v2-hub-segment v2-hub-segment-active" } else { "v2-hub-segment" }
+        <div id="publish-launch-builds" class="v2-hub-build-list">
+            <ul class="v2-hub-build-rows" aria-label="Builds">
+                {move || rows().into_iter().map(|(row, title, targets, file_line, status)| {
+                    let attention = status.needs_attention();
+                    let (_, status_label, _) = build_status_copy(status);
+                    view! {
+                        <li>
+                            <button type="button"
+                                class=if attention { "v2-hub-build-row v2-hub-build-row-attention" } else { "v2-hub-build-row" }
+                                aria-label=format!("Edit build {title}, {status_label}")
                                 disabled=move || disabled.get()
-                                on:click=move |_| state.update(|state| { state.select_build(row); })>
-                                {label}
-                                {invalid.then(|| view! { <span class="v2-hub-tab-flag" aria-hidden="true">" !"</span><span class="sr-only">" needs attention"</span> })}
+                                on:click=move |_| on_open.run(row)>
+                                <span class="v2-hub-build-row-main">
+                                    <span class="v2-hub-card-title">{title.clone()}</span>
+                                    {(!targets.is_empty()).then(|| view! {
+                                        <span class="v2-create-chip-row">
+                                            {targets.iter().map(|target| view! { <span class="v2-create-chip">{target.clone()}</span> }).collect_view()}
+                                        </span>
+                                    })}
+                                    <span class="v2-create-help">{file_line}</span>
+                                </span>
+                                <BuildStatusBadge status=status />
+                                <span class="v2-hub-row-action" aria-hidden="true">{if attention { "Fix >" } else { "Edit >" }}</span>
                             </button>
+                        </li>
+                    }
+                }).collect_view()}
+            </ul>
+            <div class="v2-create-row-between v2-hub-build-list-foot">
+                <p class="v2-create-help">{coverage}</p>
+                <button type="button" class="v2-btn-secondary v2-hub-add"
+                    disabled=move || { disabled.get() || count() >= MAX_BUILDS }
+                    on:click=move |_| {
+                        let mut added = None;
+                        state.update(|state| added = state.add_build());
+                        distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+                        if let Some(row) = added {
+                            on_open.run(row);
                         }
-                    }).collect_view()
-                }}
+                    }>
+                    {move || format!("+ Add build ({} of {MAX_BUILDS})", count())}
+                </button>
             </div>
-            <button type="button" class="v2-btn-secondary v2-hub-add"
-                disabled=move || { disabled.get() || state.get().builds.len() >= MAX_BUILDS }
-                on:click=move |_| { state.update(|state| { state.add_build(); }); bump(); }>
-                "+ Add build"
-            </button>
         </div>
     }
 }
 
-/// Removing the active build. Its ID is assigned automatically and never edited.
+/// Top of one build's editor: the way back, its name and status, and removal.
+/// Removal asks first because it also drops the build's launch options.
 #[component]
-pub(super) fn BuildRemove(
+pub(super) fn BuildEditorHeader(
     state: RwSignal<PublishState>,
     platforms_input: RwSignal<String>,
     distribution_revision: RwSignal<u64>,
+    on_back: Callback<()>,
     on_remove: Callback<Option<ArchiveFileSelection>>,
     disabled: Signal<bool>,
 ) -> impl IntoView {
-    let bump =
-        move || distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+    let confirming = RwSignal::new(false);
+    let title = move || state.with(|state| build_title(state.active()));
+    let status = move || {
+        state.with(|state| {
+            state
+                .build_status(state.active_build)
+                .unwrap_or(BuildStatus::NeedsFile)
+        })
+    };
+    let remove = move |_| {
+        let mut removed = None;
+        state.update(|state| {
+            let row = state.active_build;
+            removed = state.remove_build(row);
+            platforms_input.set(state.declared_targets().join(", "));
+        });
+        confirming.set(false);
+        distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
+        if let Some(selection) = removed {
+            on_remove.run(selection);
+        }
+        on_back.run(());
+    };
     view! {
-        <div class="v2-hub-build-meta">
-            <Show when=move || { state.get().builds.len() > 1 }>
-                <button type="button" class="v2-btn-ghost v2-btn-danger"
-                    disabled=move || disabled.get()
-                    on:click=move |_| {
-                        let mut removed = None;
-                        state.update(|state| {
-                            let row = state.active_build;
-                            removed = state.remove_build(row);
-                            platforms_input.set(state.declared_targets().join(", "));
-                        });
-                        if let Some(selection) = removed {
-                            on_remove.run(selection);
+        <div class="v2-hub-build-editor-head">
+            <nav aria-label="Breadcrumb" class="v2-hub-build-back">
+                <button type="button" class="v2-btn-ghost" on:click=move |_| on_back.run(())>"< All builds"</button>
+            </nav>
+            <div class="v2-create-row-between">
+                <div class="v2-hub-build-editor-title">
+                    <h3 id="publish-build-editor-title" class="v2-hub-card-title">{title}</h3>
+                    {move || view! { <BuildStatusBadge status=status() /> }}
+                </div>
+                <Show when=move || state.with(|state| state.builds.len() > 1)>
+                    <Show
+                        when=move || confirming.get()
+                        fallback=move || view! {
+                            <button type="button" class="v2-btn-ghost v2-btn-danger" disabled=move || disabled.get() on:click=move |_| confirming.set(true)>"Remove build"</button>
                         }
-                        bump();
-                    }>
-                    "Remove build"
-                </button>
-            </Show>
+                    >
+                        <div class="v2-hub-confirm" role="group" aria-label="Confirm removing this build">
+                            <span class="v2-create-help">"Remove this build and its launch options?"</span>
+                            <button type="button" class="v2-btn-ghost v2-btn-danger" disabled=move || disabled.get() on:click=remove>"Remove"</button>
+                            <button type="button" class="v2-btn-ghost" on:click=move |_| confirming.set(false)>"Cancel"</button>
+                        </div>
+                    </Show>
+                </Show>
+            </div>
         </div>
     }
 }
 
+/// Editor of the active build, in the order a developer works: its file, the
+/// platforms it runs on, then what Play starts. Without children (a store
+/// page without a build) only the platforms are shown.
 #[component]
 pub(super) fn PublishLaunchEditor(
     state: RwSignal<PublishState>,
-    authoritative: RwSignal<Option<AuthoritativeEditModel>>,
-    defect_review: RwSignal<DefectReviewState>,
     platforms_input: RwSignal<String>,
     distribution_revision: RwSignal<u64>,
     platform_revision: RwSignal<u64>,
     surfaced_warnings: RwSignal<Vec<String>>,
     disabled: Signal<bool>,
+    /// The build file control; the file picker lives with the publish form.
+    #[prop(optional)]
+    children: Option<Children>,
 ) -> impl IntoView {
+    let file_step = children;
+    let has_file_step = file_step.is_some();
     let os_choice = RwSignal::new("windows".to_string());
     let arch_choice = RwSignal::new("x86_64".to_string());
     let picker = RwSignal::new(None::<OpenPicker>);
@@ -1452,30 +1600,45 @@ pub(super) fn PublishLaunchEditor(
         })
     };
 
-    view! {
-        <section class="v2-create-launch v2-hub-block" aria-labelledby="publish-launch-title">
+    let file_step = file_step.map(|children| view! {
+        <div id="publish-build-step-file" class="v2-hub-block">
             <div class="v2-hub-block-heading">
-                <h3 id="publish-launch-title" class="v2-hub-block-title">"Platforms"</h3>
-                <p class="v2-create-help">"The systems this build runs on. Players only see builds for their own system."</p>
+                <h3 class="v2-hub-block-title">"1 · Build file"</h3>
+                <p class="v2-create-help">"The archive players on this build's platforms download: ZIP, tar.gz or tar.zst."</p>
+            </div>
+            {children()}
+            <ArchiveSafety state=state hazard_pages=hazard_pages warning_pages=warning_pages loading=hazard_loading error=hazard_error />
+        </div>
+    });
+    let needs_play_here = move || {
+        state.with(|state| state.build_status(state.active_build) == Some(BuildStatus::NeedsPlay))
+    };
+
+    view! {
+        <section class="v2-create-launch v2-hub-block" aria-label=if has_file_step { "Build settings" } else { "Platforms" }>
+            {file_step}
+
+            <div class="v2-hub-block">
+                <div class="v2-hub-block-heading">
+                    <h3 id="publish-launch-title" class="v2-hub-block-title">{if has_file_step { "2 · Platforms it runs on" } else { "Platforms" }}</h3>
+                    <p class="v2-create-help">{if has_file_step {
+                        "Add every system this build runs on. Players only download the build for their own system."
+                    } else {
+                        "The systems your game will run on. Each one gets its own system requirements on the store page."
+                    }}</p>
+                </div>
+                <PlatformEditor state=state platforms_input=platforms_input distribution_revision=distribution_revision platform_revision=platform_revision os_choice=os_choice arch_choice=arch_choice disabled=disabled />
             </div>
 
-            {move || authoritative.get().map(|model| view! {
-                <AuthoritativeLaunchStatus model=model defect_review=defect_review disabled=disabled />
-            })}
-
-            <PlatformEditor state=state platforms_input=platforms_input distribution_revision=distribution_revision platform_revision=platform_revision os_choice=os_choice arch_choice=arch_choice disabled=disabled />
-
-            <ArchiveSafety state=state hazard_pages=hazard_pages warning_pages=warning_pages loading=hazard_loading error=hazard_error />
-
-            <Show when=move || matches!(state.get().launch, LaunchMode::DownloadOnly)>
-                <p class="v2-create-inline-note">"Players download the file and run it themselves; there's no Play button."</p>
+            <Show when=move || has_file_step && matches!(state.get().launch, LaunchMode::DownloadOnly)>
+                <p class="v2-create-inline-note">"Download only: players download the file and run it themselves; there's no Play button."</p>
             </Show>
 
-            <Show when=launchable>
+            <Show when=move || has_file_step && launchable()>
                 <div id="publish-launch-profiles" class="v2-hub-block">
                     <div class="v2-hub-block-heading v2-create-row-between">
                         <div>
-                            <h3 class="v2-hub-block-title">"What Play starts"</h3>
+                            <h3 class="v2-hub-block-title">"3 · What Play starts"</h3>
                             <p class="v2-create-help">"Pick the program players start with Play. Add more launch options for things like a settings tool or a server."</p>
                         </div>
                         <button type="button" class="v2-btn-secondary v2-hub-add" disabled=move || disabled.get() on:click=move |_| {
@@ -1483,8 +1646,8 @@ pub(super) fn PublishLaunchEditor(
                             distribution_revision.update(|revision| *revision = revision.wrapping_add(1));
                         }>"+ Add launch option"</button>
                     </div>
-                    <Show when=move || matches!(state.get().launch, LaunchMode::Launchable(tier) if !tier.profiles.is_empty() && tier.platforms.iter().any(|target| !tier.publisher_default_assignments.iter().any(|assignment| &assignment.target == target)))>
-                        <p class="v2-create-inline-error" role="alert">"Choose what Play starts on every platform: tick \"Play starts this\" on one launch option."</p>
+                    <Show when=move || needs_play_here() && !profile_rows().is_empty()>
+                        <p class="v2-create-inline-error" role="alert">"Choose what Play starts on every platform of this build: tick \"Play starts this\" on one launch option."</p>
                     </Show>
                     <Show when=move || state.get().archive().summary.is_none() && !profile_rows().is_empty()>
                         <p class="v2-create-help" role="note">"Choose the build file first; then you can pick the program from inside it."</p>
@@ -1960,7 +2123,22 @@ fn PlatformEditor(
                     platform_revision.update(|revision| *revision = revision.wrapping_add(1));
                 }>"+ Add platform"</button>
             </div>
-            <p class="v2-create-help">"A platform belongs to one build; adding it here moves it out of any other build."</p>
+            {move || {
+                let target = format!("{}-{}", os_choice.get(), arch_choice.get());
+                let label = platform_display(&target);
+                state.with(|state| {
+                    if state.active().draft.targets.contains(&target) {
+                        Some(format!("{label} is already in this build."))
+                    } else {
+                        state
+                            .builds
+                            .iter()
+                            .find(|build| build.draft.row_id != state.active_build && build.draft.targets.contains(&target))
+                            .map(|other| format!("{label} is in your {} build. Adding it here moves it.", build_title(other)))
+                    }
+                })
+                .map(|note| view! { <p class="v2-create-help" role="status">{note}</p> })
+            }}
         </div>
     }
 }
@@ -1974,11 +2152,14 @@ fn download_only_capability_copy(reason: &NoLaunchTierReason) -> Option<&'static
     }
 }
 
+/// Game-wide state of the signed launch settings. Defect links call
+/// `on_target` with the control's DOM id, which may live in a build editor.
 #[component]
-fn AuthoritativeLaunchStatus(
+pub(super) fn AuthoritativeLaunchStatus(
     model: AuthoritativeEditModel,
     defect_review: RwSignal<DefectReviewState>,
     disabled: Signal<bool>,
+    on_target: Callback<&'static str>,
 ) -> impl IntoView {
     match model.state {
         AuthoritativeEditState::Loading => view! { <div class="v2-create-alert">"Loading the game's current launch settings…"</div> }.into_any(),
@@ -1995,7 +2176,7 @@ fn AuthoritativeLaunchStatus(
                 .iter()
                 .map(|defect| {
                     let (copy, target) = defect_copy(defect);
-                    view! { <li><a href=format!("#{target}")>{copy}</a></li> }
+                    view! { <li><a href=format!("#{target}") on:click=move |event| { event.prevent_default(); on_target.run(target); }>{copy}</a></li> }
                 })
                 .collect_view();
             view! {
