@@ -5,11 +5,11 @@ use wasm_bindgen_futures::spawn_local;
 use crate::models::{npub_fallback_label, Nip49ExportResult, PlatformInfo};
 use crate::tauri_bridge::{
     invoke_add_blossom_server, invoke_attempt_reconnect, invoke_get_blossom_server_settings,
-    invoke_get_platform_info, invoke_probe_blossom_server_health, invoke_reconnect_relays,
-    invoke_remove_blossom_server, invoke_set_preferred_blossom_server,
-    invoke_update_blossom_server, AddBlossomServerRequest, BlossomServerHealthDto,
-    BlossomServerOriginRequest, BlossomServerSettingsDto, ExpectedBlossomPublisherRequest,
-    SetPreferredBlossomServerRequest, UpdateBlossomServerRequest,
+    invoke_get_platform_info, invoke_import_blossom_server_list,
+    invoke_probe_blossom_server_health, invoke_reconnect_relays, invoke_remove_blossom_server,
+    invoke_set_preferred_blossom_server, invoke_update_blossom_server, AddBlossomServerRequest,
+    BlossomServerHealthDto, BlossomServerOriginRequest, BlossomServerSettingsDto,
+    ExpectedBlossomPublisherRequest, SetPreferredBlossomServerRequest, UpdateBlossomServerRequest,
 };
 use crate::ui_v2::components::blossom_media_upload::{publisher_hex, stable_error_message};
 use crate::ui_v2::components::{
@@ -133,6 +133,25 @@ fn blossom_settings_error_message(code: &str) -> &'static str {
 
 fn is_development_default_blossom_server(origin: &str) -> bool {
     cfg!(debug_assertions) && origin.trim_end_matches('/') == "http://localhost:3000"
+}
+
+/// The Nostr server-list import is offered while the account has no servers of
+/// its own (the built-in development default does not count).
+fn blossom_settings_need_import(settings: &BlossomServerSettingsDto) -> bool {
+    settings
+        .servers
+        .iter()
+        .all(|server| is_development_default_blossom_server(&server.origin))
+}
+
+fn blossom_import_status_message(status: &str, imported_count: usize) -> Option<String> {
+    match (status, imported_count) {
+        ("imported", 1) => Some("Added 1 server from your Nostr Blossom server list.".into()),
+        ("imported", count) => Some(format!(
+            "Added {count} servers from your Nostr Blossom server list."
+        )),
+        _ => None,
+    }
 }
 
 fn blossom_health_presentation(status: &str) -> (&'static str, &'static str) {
@@ -271,6 +290,7 @@ pub fn SettingsView(
     let blossom_status = RwSignal::new(None::<String>);
     let blossom_loading = RwSignal::new(false);
     let blossom_busy = RwSignal::new(false);
+    let blossom_importing = RwSignal::new(false);
     let blossom_generation = RwSignal::new(0_u64);
     let blossom_health = RwSignal::new(HashMap::<String, BlossomServerHealthDto>::new());
     let blossom_health_loading = RwSignal::new(false);
@@ -298,6 +318,7 @@ pub fn SettingsView(
         blossom_generation.update(|value| *value = value.wrapping_add(1));
         let generation = blossom_generation.get_untracked();
         blossom_busy.set(false);
+        blossom_importing.set(false);
         blossom_settings.set(None);
         blossom_error.set(None);
         blossom_status.set(None);
@@ -324,10 +345,14 @@ pub fn SettingsView(
             {
                 return;
             }
+            let mut needs_import = false;
             match result {
                 Ok(settings) => {
                     match verified_blossom_settings(&expected_publisher_hex, settings) {
-                        Ok(settings) => blossom_settings.set(Some(settings)),
+                        Ok(settings) => {
+                            needs_import = blossom_settings_need_import(&settings);
+                            blossom_settings.set(Some(settings));
+                        }
                         Err(error) => blossom_error.set(Some(error)),
                     }
                 }
@@ -336,6 +361,36 @@ pub fn SettingsView(
                 }
             }
             blossom_loading.set(false);
+            if !needs_import {
+                return;
+            }
+            // Look up the account's kind 10063 list without blocking the settings card.
+            blossom_importing.set(true);
+            let result = invoke_import_blossom_server_list(ExpectedBlossomPublisherRequest {
+                expected_publisher_hex: expected_publisher_hex.clone(),
+            })
+            .await;
+            if blossom_generation.get_untracked() != generation
+                || auth.npub.get_untracked().as_deref() != Some(account.as_str())
+            {
+                return;
+            }
+            blossom_importing.set(false);
+            // Import problems are not fatal: the suggestions and manual entry remain available.
+            let Ok(response) = result else {
+                return;
+            };
+            let Some(message) =
+                blossom_import_status_message(&response.status, response.imported_count)
+            else {
+                return;
+            };
+            if let Ok(settings) =
+                verified_blossom_settings(&expected_publisher_hex, response.settings)
+            {
+                blossom_settings.set(Some(settings));
+                blossom_status.set(Some(message));
+            }
         });
     });
 
@@ -503,16 +558,10 @@ pub fn SettingsView(
         });
     };
 
-    let on_add_blossom_server = move |_| {
+    let add_blossom_server_entry = move |origin: String, label: String, from_form: bool| {
         if blossom_loading.get_untracked() || blossom_busy.get_untracked() {
             return;
         }
-        let origin = blossom_origin.get_untracked().trim().to_string();
-        if origin.is_empty() {
-            blossom_error.set(Some("Enter a Blossom server URL.".into()));
-            return;
-        }
-        let label = blossom_label.get_untracked().trim().to_string();
         let Some(account) = auth.npub.get_untracked() else {
             blossom_error.set(Some("Sign in before changing Blossom settings.".into()));
             return;
@@ -542,8 +591,10 @@ pub fn SettingsView(
                     match verified_blossom_settings(&expected_publisher_hex, settings) {
                         Ok(settings) => {
                             blossom_settings.set(Some(settings));
-                            blossom_origin.set(String::new());
-                            blossom_label.set(String::new());
+                            if from_form {
+                                blossom_origin.set(String::new());
+                                blossom_label.set(String::new());
+                            }
                             blossom_status.set(Some("Blossom server added.".into()));
                         }
                         Err(error) => blossom_error.set(Some(error)),
@@ -558,6 +609,21 @@ pub fn SettingsView(
             }
         });
     };
+
+    let on_add_blossom_server = move |_| {
+        let origin = blossom_origin.get_untracked().trim().to_string();
+        if origin.is_empty() {
+            blossom_error.set(Some("Enter a Blossom server URL.".into()));
+            return;
+        }
+        let label = blossom_label.get_untracked().trim().to_string();
+        add_blossom_server_entry(origin, label, true);
+    };
+
+    let on_add_suggested_blossom_server =
+        Callback::new(move |(origin, label): (String, String)| {
+            add_blossom_server_entry(origin, label, false);
+        });
 
     let on_toggle_blossom_server = Callback::new(
         move |(origin, label, enabled): (String, Option<String>, bool)| {
@@ -886,7 +952,29 @@ pub fn SettingsView(
                         {move || blossom_settings.get().map(|settings| {
                             let preferred = settings.preferred_server;
                             if settings.servers.is_empty() {
-                                view! { <p class="v2-settings-muted">"No Blossom servers are configured."</p> }.into_any()
+                                view! {
+                                    <Show
+                                        when=move || !blossom_importing.get()
+                                        fallback=|| view! { <p class="v2-settings-muted" role="status">"Checking your Nostr Blossom server list…"</p> }
+                                    >
+                                        <p class="v2-settings-muted">"No Blossom servers yet. Add one of these public servers or enter your own below."</p>
+                                        <div class="v2-settings-account-list" aria-label="Suggested Blossom servers">
+                                            {arcadestr_core::blossom::SUGGESTED_BLOSSOM_SERVERS.iter().map(|(origin, label)| {
+                                                let origin = (*origin).to_string();
+                                                let label = (*label).to_string();
+                                                let request = (origin.clone(), label.clone());
+                                                view! {
+                                                    <article class="v2-settings-account-row">
+                                                        <div class="v2-settings-server-meta"><strong>{label}</strong><span class="v2-settings-mono">{origin}</span><span>"Suggested public server"</span></div>
+                                                        <div class="v2-settings-row-actions">
+                                                            <button type="button" class="v2-btn-ghost" disabled=move || blossom_busy.get() on:click=move |_| on_add_suggested_blossom_server.run(request.clone())>"Add"</button>
+                                                        </div>
+                                                    </article>
+                                                }
+                                            }).collect::<Vec<_>>()}
+                                        </div>
+                                    </Show>
+                                }.into_any()
                             } else {
                                 view! {
                                     <div class="v2-settings-account-list" aria-label="Configured Blossom servers">
@@ -1041,6 +1129,52 @@ pub fn SettingsView(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tauri_bridge::BlossomServerDto;
+
+    fn blossom_settings_with(origins: &[&str]) -> BlossomServerSettingsDto {
+        BlossomServerSettingsDto {
+            publisher_pubkey: "publisher".into(),
+            servers: origins
+                .iter()
+                .map(|origin| BlossomServerDto {
+                    origin: (*origin).into(),
+                    label: None,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .collect(),
+            preferred_server: None,
+        }
+    }
+
+    #[test]
+    fn nostr_server_list_import_is_offered_only_without_own_servers() {
+        assert!(blossom_settings_need_import(&blossom_settings_with(&[])));
+        assert!(!blossom_settings_need_import(&blossom_settings_with(&[
+            "https://mine.example/"
+        ])));
+        // The development default never blocks the import in debug builds.
+        assert_eq!(
+            blossom_settings_need_import(&blossom_settings_with(&["http://localhost:3000/"])),
+            cfg!(debug_assertions)
+        );
+    }
+
+    #[test]
+    fn nostr_server_list_import_reports_only_real_imports() {
+        assert_eq!(
+            blossom_import_status_message("imported", 1).as_deref(),
+            Some("Added 1 server from your Nostr Blossom server list.")
+        );
+        assert_eq!(
+            blossom_import_status_message("imported", 3).as_deref(),
+            Some("Added 3 servers from your Nostr Blossom server list.")
+        );
+        for status in ["none_found", "failed", "skipped"] {
+            assert_eq!(blossom_import_status_message(status, 0), None);
+        }
+    }
 
     #[test]
     fn the_destructive_removal_confirmation_focuses_the_safe_cancel() {

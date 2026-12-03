@@ -11,7 +11,9 @@ use crate::blossom_upload::{
     BlossomUploadProgress, BlossomUploadRequest, BlossomUploadService,
 };
 use arcadestr_core::auth::AuthState;
-use arcadestr_core::blossom::{validate_blossom_server_origin, BlossomServerOriginPolicy};
+use arcadestr_core::blossom::{
+    parse_blossom_server_list, validate_blossom_server_origin, BlossomServerOriginPolicy,
+};
 use arcadestr_core::nip46::AppSignerState;
 use arcadestr_core::signers::NostrSigner;
 use async_trait::async_trait;
@@ -289,6 +291,16 @@ pub struct ResolveBlossomServerCandidatesRequest {
     pub expected_publisher_hex: String,
     pub explicit_server: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlossomServerListImportResponse {
+    /// `imported`, `none_found`, `skipped`, or `failed`.
+    pub status: String,
+    pub imported_count: usize,
+    pub settings: BlossomServerSettingsDto,
+}
+
+const SERVER_LIST_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[cfg(debug_assertions)]
 fn origin_policy() -> BlossomServerOriginPolicy {
@@ -1167,6 +1179,68 @@ pub async fn set_preferred_blossom_server(
         .await
         .map_err(map_settings_error)?;
     load_settings(state.inner(), publisher).await
+}
+
+/// Imports the account's kind 10063 Blossom server list once, when it has no
+/// servers of its own. Relay failures leave the account eligible for a retry.
+#[tauri::command]
+pub async fn import_blossom_server_list(
+    state: tauri::State<'_, BlossomManagedState>,
+    app_state: tauri::State<'_, crate::AppState>,
+    request: ExpectedBlossomPublisherRequest,
+) -> Result<BlossomServerListImportResponse, BlossomCommandError> {
+    let publisher = parse_publisher(&request.expected_publisher_hex)?;
+    let respond = |status: &str, imported_count: usize, settings| BlossomServerListImportResponse {
+        status: status.to_owned(),
+        imported_count,
+        settings,
+    };
+    if !state
+        .settings
+        .needs_server_list_import(publisher)
+        .await
+        .map_err(map_settings_error)?
+    {
+        let settings = load_settings(state.inner(), publisher).await?;
+        return Ok(respond("skipped", 0, settings));
+    }
+
+    let client = { app_state.nostr.lock().await.clone() };
+    let lookup = tokio::time::timeout(
+        SERVER_LIST_FETCH_TIMEOUT,
+        client.fetch_blossom_server_list(publisher),
+    )
+    .await;
+    let event = match lookup {
+        Ok(Ok(event)) => event,
+        Ok(Err(error)) => {
+            tracing::debug!("Blossom server list lookup failed: {error}");
+            let settings = load_settings(state.inner(), publisher).await?;
+            return Ok(respond("failed", 0, settings));
+        }
+        Err(_) => {
+            tracing::debug!("Blossom server list lookup timed out");
+            let settings = load_settings(state.inner(), publisher).await?;
+            return Ok(respond("failed", 0, settings));
+        }
+    };
+    let Some(event) = event else {
+        let settings = load_settings(state.inner(), publisher).await?;
+        return Ok(respond("none_found", 0, settings));
+    };
+    let origins = parse_blossom_server_list(&event, origin_policy());
+    let imported = state
+        .settings
+        .import_server_list(publisher, &origins, &event.id.to_hex())
+        .await
+        .map_err(map_settings_error)?;
+    let settings = load_settings(state.inner(), publisher).await?;
+    let status = if imported > 0 {
+        "imported"
+    } else {
+        "none_found"
+    };
+    Ok(respond(status, imported, settings))
 }
 
 #[tauri::command]

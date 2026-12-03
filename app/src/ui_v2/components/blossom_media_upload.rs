@@ -15,12 +15,13 @@ use wasm_bindgen_futures::spawn_local;
 use crate::tauri_bridge::{
     invoke_add_blossom_server, invoke_cancel_blossom_upload,
     invoke_discard_blossom_media_selection, invoke_get_blossom_server_settings,
-    invoke_remove_blossom_server, invoke_retry_blossom_upload, invoke_select_blossom_media_file,
-    invoke_select_blossom_media_files, invoke_set_preferred_blossom_server,
-    invoke_start_blossom_upload, listen_blossom_upload_progress, AddBlossomServerRequest,
-    BlossomMediaSelectionDto, BlossomServerOriginRequest, BlossomServerSettingsDto,
-    BlossomUploadProgressDto, BlossomUploadResponse, CancelBlossomUploadRequest,
-    DiscardBlossomMediaRequest, ExpectedBlossomPublisherRequest, SelectBlossomMediaFilesRequest,
+    invoke_import_blossom_server_list, invoke_remove_blossom_server, invoke_retry_blossom_upload,
+    invoke_select_blossom_media_file, invoke_select_blossom_media_files,
+    invoke_set_preferred_blossom_server, invoke_start_blossom_upload,
+    listen_blossom_upload_progress, AddBlossomServerRequest, BlossomMediaSelectionDto,
+    BlossomServerOriginRequest, BlossomServerSettingsDto, BlossomUploadProgressDto,
+    BlossomUploadResponse, CancelBlossomUploadRequest, DiscardBlossomMediaRequest,
+    ExpectedBlossomPublisherRequest, SelectBlossomMediaFilesRequest,
     SetPreferredBlossomServerRequest, StartBlossomUploadRequest,
 };
 
@@ -704,8 +705,30 @@ pub fn BlossomMediaUpload(
                 .await
                 {
                     Ok(value) if value.publisher_pubkey == publisher_hex => {
+                        let empty = value.servers.is_empty();
                         selected_server.set(preferred_candidate(&value));
                         settings.set(Some(value));
+                        if empty {
+                            // First upload with no servers: try the account's Nostr
+                            // (kind 10063) Blossom server list before asking the user.
+                            status.set(Some("Checking your Nostr Blossom server list…".into()));
+                            let imported = invoke_import_blossom_server_list(
+                                ExpectedBlossomPublisherRequest {
+                                    expected_publisher_hex: publisher_hex.clone(),
+                                },
+                            )
+                            .await;
+                            status.set(None);
+                            if let Ok(response) = imported {
+                                if response.settings.publisher_pubkey == publisher_hex
+                                    && response.imported_count > 0
+                                    && captured_account.get_untracked().is_some()
+                                {
+                                    selected_server.set(preferred_candidate(&response.settings));
+                                    settings.set(Some(response.settings));
+                                }
+                            }
+                        }
                     }
                     Ok(_) => error.set(Some(stable_error_message("publisher_mismatch").into())),
                     Err(command_error) => {
@@ -1298,7 +1321,7 @@ pub fn BlossomMediaUpload(
             <section class="v2-store-card"><h3>"Upload server"</h3>
                 {move || {
                     let enabled = settings.get().map(|value| value.servers.into_iter().filter(|server| server.enabled).collect::<Vec<_>>()).unwrap_or_default();
-                    if enabled.is_empty() { view! { <p class="v2-store-alert">"No enabled Blossom servers are configured. Add one below."</p> }.into_any() } else { view! { <label>"Server"<select class="v2-input" prop:value=move || selected_server.get().unwrap_or_default() on:change=move |event| selected_server.set(Some(event_target_value(&event)))>{enabled.into_iter().map(|server| { let origin = server.origin.clone(); let label = server.label.map(|label| format!("{label} — {origin}")).unwrap_or_else(|| origin.clone()); view! { <option value=origin>{label}</option> } }).collect_view()}</select></label> }.into_any() }
+                    if enabled.is_empty() { view! { <p class="v2-store-alert">"No enabled Blossom servers are configured. Add one under \"Configure servers\" below, or pick a suggested server in Settings → Media hosting."</p> }.into_any() } else { view! { <label>"Server"<select class="v2-input" prop:value=move || selected_server.get().unwrap_or_default() on:change=move |event| selected_server.set(Some(event_target_value(&event)))>{enabled.into_iter().map(|server| { let origin = server.origin.clone(); let label = server.label.map(|label| format!("{label} — {origin}")).unwrap_or_else(|| origin.clone()); view! { <option value=origin>{label}</option> } }).collect_view()}</select></label> }.into_any() }
                 }}
                 <details><summary>"Configure servers"</summary><div class="v2-store-form-grid"><label>"Origin"<input class="v2-input" placeholder="https://blossom.example" prop:value=move || server_origin.get() on:input=move |event| server_origin.set(event_target_value(&event)) /></label><label>"Optional label"<input class="v2-input" prop:value=move || server_label.get() on:input=move |event| server_label.set(event_target_value(&event)) /></label><button type="button" class="v2-btn-secondary" on:click=move |_| add_server.run(())>"Add server"</button></div>
                     {move || settings.get().map(|value| { let preferred = value.preferred_server; value.servers.into_iter().map(|server| { let origin_remove = server.origin.clone(); let origin_preferred = server.origin.clone(); let is_preferred = preferred.as_deref() == Some(server.origin.as_str()); view! { <div class="v2-store-card"><strong>{server.label.unwrap_or_else(|| server.origin.clone())}</strong><p class="v2-store-mono">{server.origin}</p><p>{if server.enabled { "Enabled" } else { "Disabled" }}</p><div class="v2-store-card-actions"><button type="button" disabled=is_preferred on:click=move |_| make_preferred.run(origin_preferred.clone())>{if is_preferred { "Preferred" } else { "Make preferred" }}</button><button type="button" on:click=move |_| remove_server.run(origin_remove.clone())>"Remove"</button></div></div> } }).collect_view() })}

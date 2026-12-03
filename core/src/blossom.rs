@@ -226,6 +226,51 @@ pub fn validate_blossom_server_origin(
     })
 }
 
+/// Maximum number of servers taken from a kind 10063 list.
+pub const BLOSSOM_SERVER_LIST_MAX_SERVERS: usize = 10;
+
+/// Public Blossom servers offered as one-click suggestions when a publisher has
+/// none configured. None of them is privileged or added without user action.
+/// Mirrors Amethyst's `DEFAULT_MEDIA_SERVERS` (Blossom entries, same order),
+/// minus Satellite, whose upload endpoint no longer responds.
+pub const SUGGESTED_BLOSSOM_SERVERS: &[(&str, &str)] = &[
+    ("https://blossom.band/", "Nostr.Build"),
+    ("https://cdn.nostrcheck.me/", "Nostrcheck.me"),
+    ("https://24242.io/", "24242.io"),
+    ("https://blossom.azzamo.media/", "Azzamo"),
+    ("https://blossom.yakihonne.com/", "YakiHonne"),
+    ("https://blossom.primal.net/", "Primal"),
+    ("https://files.sovbit.host/", "Sovbit"),
+    ("https://nostr.download/", "Nostr.Download"),
+    ("https://nostrmedia.com/", "NostrMedia (Paid)"),
+];
+
+/// Extracts the ordered, validated, de-duplicated server origins from a
+/// BUD-03 user server list (kind 10063). Invalid or unsafe entries are skipped.
+pub fn parse_blossom_server_list(event: &Event, policy: BlossomServerOriginPolicy) -> Vec<String> {
+    if event.kind != Kind::from(BLOSSOM_USER_SERVER_LIST_KIND) {
+        return Vec::new();
+    }
+    let mut origins: Vec<String> = Vec::new();
+    for tag in event.tags.iter() {
+        let values = tag.as_slice();
+        if values.len() < 2 || values[0] != "server" {
+            continue;
+        }
+        let Ok(origin) = validate_blossom_server_origin(values[1].trim(), policy) else {
+            continue;
+        };
+        let origin = origin.as_str().to_string();
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+        if origins.len() == BLOSSOM_SERVER_LIST_MAX_SERVERS {
+            break;
+        }
+    }
+    origins
+}
+
 pub fn build_upload_authorization(
     input: &UploadAuthorizationInput,
 ) -> Result<UnsignedEvent, BlossomError> {
@@ -642,6 +687,76 @@ mod tests {
             let mut missing = value.clone();
             missing.as_object_mut().expect("object").remove(field);
             assert!(parse_blob_descriptor(&missing.to_string()).is_err());
+        }
+    }
+
+    fn server_list_event(kind: u16, servers: &[&str]) -> Event {
+        let keys = Keys::generate();
+        let tags = servers
+            .iter()
+            .map(|server| Tag::parse(["server", server]).expect("server tag"))
+            .collect::<Vec<_>>();
+        EventBuilder::new(Kind::from(kind), "")
+            .tags(tags)
+            .sign_with_keys(&keys)
+            .expect("signed server list")
+    }
+
+    #[test]
+    fn server_list_keeps_order_and_drops_invalid_or_duplicate_entries() {
+        let event = server_list_event(
+            BLOSSOM_USER_SERVER_LIST_KIND,
+            &[
+                "https://B.example",
+                "http://insecure.example",
+                "https://a.example/",
+                "https://b.example/",
+                "https://c.example/with/path",
+                "not a url",
+                "http://localhost:3000",
+            ],
+        );
+        assert_eq!(
+            parse_blossom_server_list(&event, BlossomServerOriginPolicy::HttpsOnly),
+            vec![
+                "https://b.example/".to_string(),
+                "https://a.example/".to_string()
+            ]
+        );
+        assert_eq!(
+            parse_blossom_server_list(&event, BlossomServerOriginPolicy::AllowHttpLoopback),
+            vec![
+                "https://b.example/".to_string(),
+                "https://a.example/".to_string(),
+                "http://localhost:3000/".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn server_list_ignores_other_kinds_and_caps_length() {
+        let other = server_list_event(10_002, &["https://a.example"]);
+        assert!(parse_blossom_server_list(&other, BlossomServerOriginPolicy::HttpsOnly).is_empty());
+
+        let many = (0..20)
+            .map(|index| format!("https://s{index}.example"))
+            .collect::<Vec<_>>();
+        let refs = many.iter().map(String::as_str).collect::<Vec<_>>();
+        let event = server_list_event(BLOSSOM_USER_SERVER_LIST_KIND, &refs);
+        assert_eq!(
+            parse_blossom_server_list(&event, BlossomServerOriginPolicy::HttpsOnly).len(),
+            BLOSSOM_SERVER_LIST_MAX_SERVERS
+        );
+    }
+
+    #[test]
+    fn suggested_servers_are_valid_https_origins() {
+        for (origin, label) in SUGGESTED_BLOSSOM_SERVERS {
+            let validated =
+                validate_blossom_server_origin(origin, BlossomServerOriginPolicy::HttpsOnly)
+                    .expect("suggested origin");
+            assert_eq!(validated.as_str(), *origin);
+            assert!(!label.is_empty());
         }
     }
 }

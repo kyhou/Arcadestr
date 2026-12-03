@@ -12,6 +12,7 @@ use thiserror::Error;
 
 const MAX_LABEL_CHARS: usize = 100;
 const DEVELOPMENT_DEFAULT_SERVER: &str = "http://localhost:3000/";
+pub const IMPORTED_SERVER_LABEL: &str = "From your Nostr server list";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredBlossomServer {
@@ -448,6 +449,124 @@ impl BlossomServerSettingsRepository {
             .map_err(storage)?;
         }
         self.commit_if_account_matches(tx, expected_publisher).await
+    }
+
+    /// Whether the account should look up its Nostr (kind 10063) server list:
+    /// it was never imported before and it has no servers of its own (the
+    /// built-in development default does not count).
+    pub async fn needs_server_list_import(
+        &self,
+        expected_publisher: PublicKey,
+    ) -> Result<bool, BlossomSettingsError> {
+        self.verify_account(expected_publisher).await?;
+        let publisher = expected_publisher.to_hex();
+        let mut tx = self.begin().await?;
+        let needed = self.import_needed_in(&mut tx, &publisher).await?;
+        tx.rollback().await.map_err(storage)?;
+        Ok(needed)
+    }
+
+    /// Adds the servers from the account's Nostr server list in their published
+    /// order and records the import so it never runs again for this account.
+    /// The first imported server becomes preferred unless one is already set.
+    /// Returns the number of servers added; a no-op if an import is not needed.
+    pub async fn import_server_list(
+        &self,
+        expected_publisher: PublicKey,
+        origins: &[String],
+        source_event_id: &str,
+    ) -> Result<usize, BlossomSettingsError> {
+        self.verify_account(expected_publisher).await?;
+        let publisher = expected_publisher.to_hex();
+        let mut normalized: Vec<String> = Vec::with_capacity(origins.len());
+        for origin in origins {
+            if let Ok(origin) = self.normalize_origin(origin) {
+                if !normalized.contains(&origin) {
+                    normalized.push(origin);
+                }
+            }
+        }
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+        let now = unix_now()?;
+        let mut tx = self.begin().await?;
+        if !self.import_needed_in(&mut tx, &publisher).await? {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(0);
+        }
+        let (mut sort_order, has_preferred): (i64, bool) = sqlx::query_as(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1, COALESCE(MAX(is_preferred), 0) = 1 FROM blossom_server_settings WHERE publisher_pubkey = ?",
+        )
+        .bind(&publisher)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let mut added = 0usize;
+        for origin in &normalized {
+            let result = sqlx::query(
+                "INSERT INTO blossom_server_settings (publisher_pubkey, origin, label, enabled, sort_order, is_preferred, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+            )
+            .bind(&publisher)
+            .bind(origin)
+            .bind(IMPORTED_SERVER_LABEL)
+            .bind(sort_order)
+            .bind(!has_preferred && added == 0)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await;
+            match result {
+                Ok(_) => {
+                    added += 1;
+                    sort_order += 1;
+                }
+                Err(error) if is_unique_violation(&error) => {}
+                Err(error) => {
+                    tx.rollback().await.map_err(storage)?;
+                    return Err(storage(error));
+                }
+            }
+        }
+        sqlx::query(
+            "INSERT INTO blossom_server_list_imports (publisher_pubkey, source_event_id, imported_count, imported_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&publisher)
+        .bind(source_event_id)
+        .bind(i64::try_from(added).map_err(|_| BlossomSettingsError::InvalidOrder)?)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        self.commit_if_account_matches(tx, expected_publisher)
+            .await
+            .map(|()| added)
+    }
+
+    async fn import_needed_in(
+        &self,
+        tx: &mut Transaction<'static, Sqlite>,
+        publisher: &str,
+    ) -> Result<bool, BlossomSettingsError> {
+        let (already_imported,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM blossom_server_list_imports WHERE publisher_pubkey = ?",
+        )
+        .bind(publisher)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(storage)?;
+        if already_imported > 0 {
+            return Ok(false);
+        }
+        let (own_servers,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM blossom_server_settings WHERE publisher_pubkey = ? AND origin IS NOT ?",
+        )
+        .bind(publisher)
+        .bind(self.default_server)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(storage)?;
+        Ok(own_servers == 0)
     }
 
     async fn list_for_publisher(
@@ -1065,6 +1184,175 @@ mod tests {
             .expect("rolled back")
             .servers
             .is_empty());
+    }
+
+    fn origins(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn blossom_server_list_import_keeps_order_and_prefers_first() {
+        let (_directory, _database, _provider, repository, publisher) = fixture().await;
+        assert!(repository
+            .needs_server_list_import(publisher)
+            .await
+            .expect("needs import"));
+        let added = repository
+            .import_server_list(
+                publisher,
+                &origins(&[
+                    "https://two.example",
+                    "http://insecure.example",
+                    "https://one.example/",
+                    "https://TWO.example/",
+                ]),
+                "event-id",
+            )
+            .await
+            .expect("import");
+        assert_eq!(added, 2);
+        let settings = repository.list(publisher).await.expect("list");
+        let listed = settings
+            .servers
+            .iter()
+            .map(|server| server.origin.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(listed, vec!["https://two.example/", "https://one.example/"]);
+        assert!(
+            settings
+                .servers
+                .iter()
+                .all(|server| server.enabled
+                    && server.label.as_deref() == Some(IMPORTED_SERVER_LABEL))
+        );
+        assert_eq!(
+            settings.preferred_server.as_deref(),
+            Some("https://two.example/")
+        );
+    }
+
+    #[tokio::test]
+    async fn blossom_server_list_import_runs_once_even_after_servers_are_removed() {
+        let (_directory, _database, _provider, repository, publisher) = fixture().await;
+        repository
+            .import_server_list(publisher, &origins(&["https://one.example"]), "event-id")
+            .await
+            .expect("import");
+        repository
+            .remove_server(publisher, "https://one.example/")
+            .await
+            .expect("remove");
+        assert!(!repository
+            .needs_server_list_import(publisher)
+            .await
+            .expect("already imported"));
+        assert_eq!(
+            repository
+                .import_server_list(publisher, &origins(&["https://one.example"]), "event-2")
+                .await
+                .expect("second import is a no-op"),
+            0
+        );
+        assert!(repository
+            .list(publisher)
+            .await
+            .expect("list")
+            .servers
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn blossom_server_list_import_skips_accounts_with_servers() {
+        let (_directory, _database, _provider, repository, publisher) = fixture().await;
+        repository
+            .add_server(publisher, "https://mine.example", None)
+            .await
+            .expect("add");
+        assert!(!repository
+            .needs_server_list_import(publisher)
+            .await
+            .expect("has servers"));
+        assert_eq!(
+            repository
+                .import_server_list(publisher, &origins(&["https://other.example"]), "event-id")
+                .await
+                .expect("no-op"),
+            0
+        );
+        assert_eq!(
+            repository
+                .list(publisher)
+                .await
+                .expect("list")
+                .servers
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn blossom_server_list_import_with_no_valid_servers_does_not_record() {
+        let (_directory, _database, _provider, repository, publisher) = fixture().await;
+        assert_eq!(
+            repository
+                .import_server_list(
+                    publisher,
+                    &origins(&["http://insecure.example"]),
+                    "event-id"
+                )
+                .await
+                .expect("nothing to import"),
+            0
+        );
+        assert!(repository
+            .needs_server_list_import(publisher)
+            .await
+            .expect("still eligible"));
+    }
+
+    #[tokio::test]
+    async fn blossom_server_list_import_rolls_back_when_account_changes() {
+        let (_directory, _database, provider, repository, first) = fixture().await;
+        provider.switch_on_call(2, publisher());
+        assert_eq!(
+            repository
+                .import_server_list(first, &origins(&["https://one.example"]), "event-id")
+                .await,
+            Err(BlossomSettingsError::AccountMismatch)
+        );
+        provider.set_publisher(Some(first));
+        assert!(repository
+            .needs_server_list_import(first)
+            .await
+            .expect("rolled back"));
+        assert!(repository
+            .list(first)
+            .await
+            .expect("list")
+            .servers
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn blossom_server_list_import_in_development_keeps_local_default_preferred() {
+        let (_directory, database, provider, _production, publisher) = fixture().await;
+        let development = BlossomServerSettingsRepository::development_loopback(database, provider);
+        development.list(publisher).await.expect("seed default");
+        assert!(development
+            .needs_server_list_import(publisher)
+            .await
+            .expect("default does not count"));
+        development
+            .import_server_list(publisher, &origins(&["https://one.example"]), "event-id")
+            .await
+            .expect("import");
+        let settings = development.list(publisher).await.expect("list");
+        assert_eq!(settings.servers.len(), 2);
+        assert_eq!(settings.servers[1].origin, "https://one.example/");
+        assert_eq!(
+            settings.preferred_server.as_deref(),
+            Some(DEVELOPMENT_DEFAULT_SERVER)
+        );
     }
 
     #[test]

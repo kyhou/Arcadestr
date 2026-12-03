@@ -187,6 +187,8 @@ const MIGRATION_28_REFUND_ADDRESS_PREFERENCES: &str =
     include_str!("../../migrations/028_refund_address_preferences.sql");
 const MIGRATION_29_INSTALLATION_ARTIFACT_IDS: &str =
     include_str!("../../migrations/029_installation_artifact_ids.sql");
+const MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS: &str =
+    include_str!("../../migrations/030_blossom_server_list_imports.sql");
 
 #[cfg(test)]
 const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
@@ -282,6 +284,11 @@ const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
         29,
         "029_installation_artifact_ids.sql",
         MIGRATION_29_INSTALLATION_ARTIFACT_IDS,
+    ),
+    (
+        30,
+        "030_blossom_server_list_imports.sql",
+        MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS,
     ),
 ];
 
@@ -408,6 +415,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         name: "029_installation_artifact_ids.sql",
         sql: MIGRATION_29_INSTALLATION_ARTIFACT_IDS,
+    },
+    Migration {
+        name: "030_blossom_server_list_imports.sql",
+        sql: MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS,
     },
 ];
 
@@ -1425,6 +1436,7 @@ mod tests {
             "adp_provisioning",
             "badge_awards",
             "badge_definitions",
+            "blossom_server_list_imports",
             "blossom_server_settings",
             "client_refund_attempts",
             "client_settlement_progress",

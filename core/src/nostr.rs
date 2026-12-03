@@ -1388,6 +1388,42 @@ impl NostrClient {
         Ok(relay_list)
     }
 
+    /// Fetch the newest verified Kind 10063 (BUD-03 Blossom server list) for a pubkey.
+    /// Returns `Ok(None)` when the relays returned no list for that author.
+    pub async fn fetch_blossom_server_list(
+        &self,
+        pubkey: PublicKey,
+    ) -> Result<Option<Event>, NostrError> {
+        if self.blocked_discovery_relays().await.is_some() {
+            return Err(NostrError::RelayError(
+                "relay discovery is blocked by debug relay configuration".to_string(),
+            ));
+        }
+
+        let kind = Kind::from_u16(crate::blossom::BLOSSOM_USER_SERVER_LIST_KIND);
+        let filter = Filter::new().kind(kind).author(pubkey).limit(1);
+        let events = {
+            let manager = { self.relay_manager.lock().await.clone() };
+            manager
+                .fetch_events_best_effort(filter)
+                .await
+                .map_err(|e| {
+                    NostrError::RelayError(format!("Failed to fetch Blossom server list: {}", e))
+                })?
+        };
+
+        Ok(events
+            .into_iter()
+            .filter(|event| event.pubkey == pubkey && event.kind == kind && event.verify().is_ok())
+            .reduce(|current, candidate| {
+                if crate::profile_metadata::metadata_event_is_newer(&candidate, &current) {
+                    candidate
+                } else {
+                    current
+                }
+            }))
+    }
+
     /// Fetch Kind 3 (follow list) for a pubkey
     /// Uses unified relay pool through RelayManager
     pub async fn fetch_follow_list(&self, npub: &str) -> Result<Vec<String>, NostrError> {

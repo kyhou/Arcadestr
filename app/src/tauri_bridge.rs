@@ -2822,6 +2822,14 @@ pub struct BlossomServerSettingsDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlossomServerListImportResponse {
+    /// `imported`, `none_found`, `skipped`, or `failed`.
+    pub status: String,
+    pub imported_count: usize,
+    pub settings: BlossomServerSettingsDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlossomServerHealthDto {
     pub origin: String,
     pub status: String,
@@ -2992,6 +3000,12 @@ blossom_native_wrapper!(
     "set_preferred_blossom_server",
     SetPreferredBlossomServerRequest,
     BlossomServerSettingsDto
+);
+blossom_native_wrapper!(
+    invoke_import_blossom_server_list,
+    "import_blossom_server_list",
+    ExpectedBlossomPublisherRequest,
+    BlossomServerListImportResponse
 );
 blossom_native_wrapper!(
     invoke_resolve_blossom_server_candidates,

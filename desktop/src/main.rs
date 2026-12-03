@@ -9031,6 +9031,7 @@ fn main() {
             blossom_commands::reorder_blossom_servers,
             blossom_commands::set_preferred_blossom_server,
             blossom_commands::resolve_blossom_server_candidates,
+            blossom_commands::import_blossom_server_list,
             adp_commands::check_adp_server,
             adp_commands::preview_publisher_terms,
             publisher_commands::save_publisher_draft,
