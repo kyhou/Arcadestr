@@ -11404,6 +11404,69 @@ dialog.v2-confirm-backdrop::backdrop {
   margin-top: 10px;
 }
 
+/* Trailer poster: preview, source and actions inside the media card. */
+.v2-store-poster {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px dashed oklch(0.4 0.03 60 / .3);
+  border-radius: 6px;
+  background: #141417;
+}
+
+.v2-store-poster .v2-store-media-thumb {
+  margin: 0;
+  align-items: flex-start;
+}
+
+.v2-store-poster-frame {
+  position: relative;
+  display: block;
+  flex: none;
+}
+
+.v2-store-poster-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border: 1px solid oklch(0.45 0.13 195);
+  border-radius: 3px;
+  background: rgba(11, 11, 13, .85);
+  color: oklch(0.8 0.14 195);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.v2-store-poster-title {
+  display: block;
+  margin-bottom: 4px;
+  color: oklch(0.8 0.16 60);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+}
+
+.v2-store-poster-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.v2-store-poster-picker video {
+  width: 100%;
+  max-width: 640px;
+  aspect-ratio: 16 / 9;
+  border: 1px solid oklch(0.32 0.01 60);
+  border-radius: 4px;
+  background: #0b0b0d;
+}
+
+.v2-store-poster-error {
+  color: oklch(0.65 0.18 25);
+}
+
 .v2-store-media-more > summary {
   cursor: pointer;
   color: oklch(0.8 0.13 210);

@@ -1027,6 +1027,11 @@ fn show_local_media(
             media.url = previews.preview(&item.url).unwrap_or_default();
             media.thumbnail_url = None;
         }
+        if let Some(poster) = item.thumbnail_url.as_deref() {
+            if arcadestr_core::store_page::pending_media_id(poster).is_some() {
+                media.thumbnail_url = previews.preview(poster);
+            }
+        }
     }
 }
 
@@ -1037,6 +1042,14 @@ fn page_with_local_media(page: &StorePageDraft, previews: &PendingMediaPreviews)
     for item in &mut page.content.media {
         if arcadestr_core::store_page::pending_media_id(&item.url).is_some() {
             item.url = previews.preview(&item.url).unwrap_or_default();
+        }
+        let local_poster = item
+            .thumbnail_url
+            .as_deref()
+            .filter(|poster| arcadestr_core::store_page::pending_media_id(poster).is_some())
+            .map(|poster| previews.preview(poster));
+        if let Some(local_poster) = local_poster {
+            item.thumbnail_url = local_poster;
         }
     }
     page
@@ -4093,6 +4106,42 @@ mod buyer_preview_tests {
     }
 
     #[test]
+    fn a_poster_not_uploaded_yet_previews_from_this_device_only() {
+        let mut draft = page("");
+        let mut trailer = pending_capsule("unused");
+        trailer.id = "trailer".into();
+        trailer.media_type = "video".into();
+        trailer.role = "trailer".into();
+        trailer.url = "https://cdn.example.org/trailer.mp4".into();
+        trailer.mime_type = None;
+        trailer.size = None;
+        trailer.thumbnail_url = Some(arcadestr_core::store_page::pending_media_url("poster-1"));
+        draft.content.media.push(trailer);
+        let previews = PendingMediaPreviews::new();
+        previews.0.update(|items| {
+            items.insert(
+                "poster-1".into(),
+                PendingPreview::Ready(Some("data:image/webp;base64,AA==".into())),
+            );
+        });
+        let (live, omitted) = live_page_presentation(&draft, &[], &previews);
+        assert!(omitted.is_empty());
+        assert_eq!(
+            live.media[0].thumbnail_url.as_deref(),
+            Some("data:image/webp;base64,AA==")
+        );
+        let local = page_with_local_media(&draft, &previews);
+        assert_eq!(
+            local.content.media[0].thumbnail_url.as_deref(),
+            Some("data:image/webp;base64,AA==")
+        );
+        // Without a preview the poster is simply absent, never the stand-in.
+        let (live, _) = live_page_presentation(&draft, &[], &PendingMediaPreviews::new());
+        assert_eq!(live.media[0].thumbnail_url, None);
+        assert!(!format!("{live:?}").contains("pending.invalid"));
+    }
+
+    #[test]
     fn a_pending_file_without_a_local_preview_shows_no_address_at_all() {
         let mut draft = page("");
         draft.content.media.push(pending_capsule("staged-2"));
@@ -4760,14 +4809,8 @@ pub fn PublishView(
     // each file again to show it, or flag it when it moved or changed.
     let restore_attempted = StoredValue::new(std::collections::HashSet::<String>::new());
     Effect::new(move |_| {
-        let staged_ids = store_page_draft.with(|page| {
-            page.content
-                .media
-                .iter()
-                .filter_map(|item| arcadestr_core::store_page::pending_media_id(&item.url))
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        });
+        let staged_ids = store_page_draft
+            .with(crate::ui_v2::components::blossom_media_upload::pending_staged_ids);
         let Some(hex) = auth.npub.get().as_deref().and_then(publisher_hex) else {
             return;
         };
@@ -4820,12 +4863,13 @@ pub fn PublishView(
     let unavailable_media = move || -> Option<String> {
         store_page_draft.with(|page| {
             page.content.media.iter().find_map(|item| {
-                let staged_id = arcadestr_core::store_page::pending_media_id(&item.url)?;
-                pending_previews.0.with(|items| match items.get(staged_id) {
-                    Some(PendingPreview::Unavailable(reason)) => {
-                        Some(format!("Media ‘{}’: {reason}", item.id))
-                    }
-                    _ => None,
+                arcadestr_core::store_page::pending_staged_ids(item).find_map(|staged_id| {
+                    pending_previews.0.with(|items| match items.get(staged_id) {
+                        Some(PendingPreview::Unavailable(reason)) => {
+                            Some(format!("Media ‘{}’: {reason}", item.id))
+                        }
+                        _ => None,
+                    })
                 })
             })
         })
@@ -6776,15 +6820,9 @@ pub fn PublishView(
                     // Media added since the last autosave isn't in the stored
                     // draft that was just discarded.
                     let staged = store_page_draft
-                        .try_with_untracked(|page| {
-                            crate::ui_v2::components::blossom_media_upload::pending_media(page)
-                                .iter()
-                                .filter_map(|item| {
-                                    arcadestr_core::store_page::pending_media_id(&item.url)
-                                        .map(str::to_string)
-                                })
-                                .collect::<Vec<_>>()
-                        })
+                        .try_with_untracked(
+                            crate::ui_v2::components::blossom_media_upload::pending_staged_ids,
+                        )
                         .unwrap_or_default();
                     let staged_publisher = publisher.clone();
                     spawn_local(async move {
@@ -7422,9 +7460,19 @@ pub fn PublishView(
         // Media added to the page uploads now, before anything is signed. If
         // any file fails, nothing is published and finished files stay
         // uploaded, so trying again only uploads what is left.
-        let pending = store_page_draft
-            .with_untracked(crate::ui_v2::components::blossom_media_upload::pending_media);
-        if pending.is_empty() {
+        use crate::ui_v2::components::blossom_media_upload as media_upload;
+        let pending = store_page_draft.with_untracked(media_upload::pending_uploads);
+        // Trailers without a poster get their automatic frame as one, so
+        // cards and other clients show an image instead of a black player.
+        // Only the desktop can keep and upload a captured frame.
+        let auto_posters = cfg!(not(feature = "web"))
+            && store_page_draft.with_untracked(|page| {
+                page.content
+                    .media
+                    .iter()
+                    .any(|item| item.media_type == "video")
+            });
+        if pending.is_empty() && !auto_posters {
             publish();
             return;
         }
@@ -7437,7 +7485,11 @@ pub fn PublishView(
             .as_deref()
             .and_then(publisher_hex)
         else {
-            error_message.set(Some("Sign in before publishing.".into()));
+            if pending.is_empty() {
+                publish();
+            } else {
+                error_message.set(Some("Sign in before publishing.".into()));
+            }
             return;
         };
         uploading_media.set(true);
@@ -7447,38 +7499,115 @@ pub fn PublishView(
             message: Some("Uploading your images…".into()),
             ..PublicationState::default()
         });
+        let on_progress = move |current: usize, total: usize| {
+            let _ = publication_state.try_update(|state| {
+                state.message = Some(if total == 1 {
+                    "Uploading your image…".to_string()
+                } else {
+                    format!("Uploading image {current} of {total}…")
+                });
+            });
+        };
+        let on_uploaded = move |uploaded: media_upload::UploadedMedia| {
+            // The editor treats a changed URL as a hand edit and drops its
+            // integrity data, unless the change is marked as coming from an
+            // upload.
+            let _ = store_page_upload_generation
+                .try_update(|generation| *generation = generation.wrapping_add(1));
+            let _ =
+                store_page_draft.try_update(|page| media_upload::apply_uploaded(page, uploaded));
+        };
         spawn_local(async move {
-            let result = crate::ui_v2::components::blossom_media_upload::upload_pending_media(
-                &hex,
-                pending,
-                move |current, total| {
-                    let _ = publication_state.try_update(|state| {
-                        state.message = Some(if total == 1 {
-                            "Uploading your image…".to_string()
-                        } else {
-                            format!("Uploading image {current} of {total}…")
+            // Automatic posters are captured first, from the trailer as it
+            // plays here (staged or hosted), so they upload with the rest. A
+            // frame that can't be read or kept never blocks publishing.
+            let staged_auto = StoredValue::new(Vec::<String>::new());
+            let mut failed = Vec::new();
+            let trailers = if auto_posters {
+                store_page_draft
+                    .try_with_untracked(|page| {
+                        media_upload::trailers_needing_poster(page, |url| {
+                            pending_previews.preview(url)
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !trailers.is_empty() {
+                let _ = publication_state.try_update(|state| {
+                    state.message = Some("Making trailer posters…".into());
+                });
+                failed = media_upload::stage_auto_posters(
+                    &hex,
+                    trailers,
+                    move |item_id, staged_id, preview| {
+                        let poster = arcadestr_core::store_page::pending_media_url(&staged_id);
+                        let _ = pending_previews.0.try_update(|items| {
+                            items.insert(staged_id.clone(), PendingPreview::Ready(preview));
                         });
+                        staged_auto.update_value(|staged| staged.push(staged_id));
+                        let _ = store_page_draft.try_update(|page| {
+                            if let Some(item) = page
+                                .content
+                                .media
+                                .iter_mut()
+                                .find(|item| item.id == item_id)
+                            {
+                                if media_upload::lacks_poster(item) {
+                                    item.thumbnail_url = Some(poster);
+                                }
+                            }
+                        });
+                    },
+                )
+                .await;
+            }
+            let pending = store_page_draft
+                .try_with_untracked(media_upload::pending_uploads)
+                .unwrap_or_default();
+            let mut result =
+                media_upload::upload_pending_media(&hex, pending, on_progress, on_uploaded).await;
+            if result.is_err() {
+                // An automatic poster is optional. When only automatic
+                // posters are left, take them back and publish without them.
+                let staged_auto = staged_auto.get_value();
+                let remaining = store_page_draft
+                    .try_with_untracked(media_upload::pending_uploads)
+                    .unwrap_or_default();
+                let only_auto = !remaining.is_empty()
+                    && remaining.iter().all(|upload| {
+                        matches!(
+                            upload,
+                            media_upload::PendingUpload::Poster { staged_id, .. }
+                                if staged_auto.contains(staged_id)
+                        )
                     });
-                },
-                move |uploaded| {
-                    // The editor treats a changed URL as a hand edit and
-                    // drops its integrity data, unless the change is marked
-                    // as coming from an upload.
-                    let _ = store_page_upload_generation
-                        .try_update(|generation| *generation = generation.wrapping_add(1));
+                if only_auto {
                     let _ = store_page_draft.try_update(|page| {
-                        if let Some(item) = page
-                            .content
-                            .media
-                            .iter_mut()
-                            .find(|item| item.id == uploaded.id)
-                        {
-                            *item = uploaded;
+                        for item in &mut page.content.media {
+                            let is_auto = arcadestr_core::store_page::pending_thumbnail_id(item)
+                                .is_some_and(|id| staged_auto.iter().any(|auto| auto == id));
+                            if is_auto {
+                                item.thumbnail_url = None;
+                                failed.push(item.id.clone());
+                            }
                         }
                     });
-                },
-            )
-            .await;
+                    media_upload::discard_staged_ids(&hex, staged_auto).await;
+                    result = Ok(());
+                }
+            }
+            if !failed.is_empty() {
+                let _ = store_page_note.try_set(Some(format!(
+                    "No poster could be made for {}; it shows a placeholder until you add one.",
+                    failed
+                        .iter()
+                        .map(|id| format!("trailer ‘{id}’"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
             let _ = uploading_media.try_set(false);
             match result {
                 Ok(()) => {

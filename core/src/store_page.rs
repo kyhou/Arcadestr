@@ -638,11 +638,24 @@ pub fn pending_media_id(url: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// The staged id of an item's pending poster, if its thumbnail was picked or
+/// captured on this device and not uploaded yet.
+pub fn pending_thumbnail_id(item: &StorePageMediaItem) -> Option<&str> {
+    item.thumbnail_url.as_deref().and_then(pending_media_id)
+}
+
+/// Every staged id an item still holds: its media file and its poster.
+pub fn pending_staged_ids(item: &StorePageMediaItem) -> impl Iterator<Item = &str> {
+    pending_media_id(&item.url)
+        .into_iter()
+        .chain(pending_thumbnail_id(item))
+}
+
 pub fn has_pending_media(content: &StorePageContentV1) -> bool {
     content
         .media
         .iter()
-        .any(|item| pending_media_id(&item.url).is_some())
+        .any(|item| pending_staged_ids(item).next().is_some())
 }
 
 /// The content as it will read once its pending media is uploaded: each
@@ -664,6 +677,11 @@ pub fn with_pending_media_as_uploaded(content: &StorePageContentV1) -> StorePage
             item.sha256 = None;
             item.mime_type = None;
             item.size = None;
+        }
+        let pending_poster = pending_thumbnail_id(item)
+            .map(|staged_id| format!("https://pending.invalid/poster-{staged_id}"));
+        if pending_poster.is_some() {
+            item.thumbnail_url = pending_poster;
         }
     }
     content
@@ -1933,6 +1951,93 @@ mod tests {
         let validated = validate_store_page_draft(&resolved).expect("valid once uploaded");
         assert_eq!(validated.sanitized_content().media.len(), 1);
         assert!(!has_pending_media(&resolved.content));
+    }
+
+    fn hosted_trailer(id: &str) -> StorePageMediaItem {
+        let mut trailer = media(id, "trailer", "https://cdn.example.org/trailer.mp4");
+        trailer.media_type = "video".into();
+        trailer
+    }
+
+    #[test]
+    fn a_page_with_a_poster_not_uploaded_yet_can_never_be_signed() {
+        let keys = Keys::generate();
+        let mut page = content("Game");
+        let mut trailer = hosted_trailer("trailer");
+        trailer.thumbnail_url = Some(pending_media_url("poster-1"));
+        page.media.push(trailer);
+        let params = StorePageBuildParams {
+            publisher: keys.public_key(),
+            presentation_id: "game".into(),
+            listing_coordinates: vec![coordinate(&keys, "game")],
+            content: page.clone(),
+            compact_tags: StorePageCompactTags::default(),
+        };
+        assert!(has_pending_media(&page));
+        assert!(matches!(
+            validate_store_page_draft(&params),
+            Err(StorePageError::InvalidContent(_))
+        ));
+        assert!(build_store_page_event_builder(&params).is_err());
+
+        let resolved = StorePageBuildParams {
+            content: with_pending_media_as_uploaded(&page),
+            ..params
+        };
+        assert!(!has_pending_media(&resolved.content));
+        let validated = validate_store_page_draft(&resolved).expect("valid once uploaded");
+        let kept = &validated.sanitized_content().media[0];
+        assert_eq!(kept.url, "https://cdn.example.org/trailer.mp4");
+        assert!(kept
+            .thumbnail_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://")));
+    }
+
+    #[test]
+    fn staged_ids_cover_the_media_file_and_its_poster() {
+        let mut trailer = hosted_trailer("trailer");
+        assert_eq!(pending_staged_ids(&trailer).count(), 0);
+        trailer.url = pending_media_url("video-1");
+        trailer.thumbnail_url = Some(pending_media_url("poster-1"));
+        assert_eq!(
+            pending_staged_ids(&trailer).collect::<Vec<_>>(),
+            vec!["video-1", "poster-1"]
+        );
+        // A marker with no id, or another scheme, is never a staged poster.
+        trailer.thumbnail_url = Some("arcadestr-pending:".into());
+        assert_eq!(pending_thumbnail_id(&trailer), None);
+        trailer.thumbnail_url = Some("https://cdn.example.org/poster.webp".into());
+        assert_eq!(pending_thumbnail_id(&trailer), None);
+    }
+
+    #[test]
+    fn a_hosted_poster_survives_and_a_malformed_one_is_dropped() {
+        let mut page = content("Game");
+        let mut good = hosted_trailer("good");
+        good.thumbnail_url = Some("https://cdn.example.org/poster.webp".into());
+        let mut bad = hosted_trailer("bad");
+        bad.thumbnail_url = Some("javascript:alert(1)".into());
+        page.media.extend([good, bad]);
+        let preview = preview_store_page_content(&page);
+        let poster = |id: &str| {
+            preview
+                .content
+                .media
+                .iter()
+                .find(|item| item.id == id)
+                .and_then(|item| item.thumbnail_url.clone())
+        };
+        assert_eq!(
+            poster("good").as_deref(),
+            Some("https://cdn.example.org/poster.webp")
+        );
+        assert_eq!(poster("bad"), None);
+
+        // The poster is part of the stored page and round-trips with it.
+        let json = serde_json::to_string(&page).expect("serializes");
+        let restored: StorePageContentV1 = serde_json::from_str(&json).expect("parses");
+        assert_eq!(restored.media[0].thumbnail_url, page.media[0].thumbnail_url);
     }
 
     #[test]

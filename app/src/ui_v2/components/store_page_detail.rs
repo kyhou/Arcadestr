@@ -8,6 +8,7 @@ use crate::models::{
     StorePageRequirementTier,
 };
 use crate::ui_v2::components::aria::aria_bool;
+use crate::ui_v2::components::video_frame;
 use crate::ui_v2::components::{
     Dialog, DialogCloseAction, DialogClosePolicy, DialogCloseRequest, DialogDismissal,
     DialogInitialFocus, DialogWidth,
@@ -118,11 +119,36 @@ fn media_close_contract() -> (DialogClosePolicy, DialogDismissal) {
     )
 }
 
-fn media_view(item: StorePageMedia) -> AnyView {
+/// The poster a video shows: the publisher's own, else a frame taken from
+/// the video once it can be read. Images have none.
+pub(crate) fn media_poster(item: &StorePageMedia) -> Signal<Option<String>> {
+    match (&item.thumbnail_url, item.media_type == "video") {
+        (Some(thumbnail), _) => {
+            let thumbnail = thumbnail.clone();
+            Signal::derive(move || Some(thumbnail.clone()))
+        }
+        (None, true) => video_frame::use_auto_poster(item.url.clone(), item.id.clone()).into(),
+        (None, false) => Signal::derive(|| None),
+    }
+}
+
+/// The image a gallery thumbnail shows: the poster when there is one, the
+/// image itself, or the placeholder for a video without a readable frame.
+pub(crate) fn gallery_thumbnail(item: &StorePageMedia, poster: Option<String>) -> String {
+    poster.unwrap_or_else(|| {
+        if item.media_type == "video" {
+            VIDEO_THUMBNAIL_FALLBACK.to_string()
+        } else {
+            item.url.clone()
+        }
+    })
+}
+
+fn media_view(item: StorePageMedia, poster: Signal<Option<String>>) -> AnyView {
     if item.media_type == "video" {
         view! {
             <figure class="v2-detail-rich-media v2-detail-rich-media-video">
-                <video controls preload="metadata" poster=item.thumbnail_url.clone()>
+                <video controls preload="metadata" poster=move || poster.get()>
                     <source src=item.url />
                     "This direct video cannot be played."
                 </video>
@@ -169,10 +195,17 @@ pub fn StorePageGallery(media: Vec<StorePageMedia>) -> impl IntoView {
     let expanded = RwSignal::new(false);
     let close_media_ref = NodeRef::<leptos::html::Button>::new();
     let selected_media = StoredValue::new(media.clone());
+    let posters = StoredValue::new(media.iter().map(media_poster).collect::<Vec<_>>());
+    let selected_view = move || {
+        let index = selected.get();
+        let item = selected_media.with_value(|media| media.get(index).cloned())?;
+        let poster = posters.with_value(|posters| posters.get(index).copied())?;
+        Some(media_view(item, poster))
+    };
     (!media.is_empty()).then(|| view! {
         <section class="v2-detail-section" aria-labelledby="store-page-media-title">
             <p class="v2-store-kicker">"Media"</p><h2 id="store-page-media-title">"Gallery"</h2>
-            <div class="v2-detail-media-stage">{move || selected_media.get_value().get(selected.get()).cloned().map(media_view)}</div>
+            <div class="v2-detail-media-stage">{selected_view}</div>
             <button type="button" class="v2-btn-secondary v2-detail-expand-media" on:click=move |_| expanded.set(true)>"Expand media"</button>
             <Dialog
                 id="store-page-media"
@@ -200,17 +233,13 @@ pub fn StorePageGallery(media: Vec<StorePageMedia>) -> impl IntoView {
                     >"Close media"</button>
                 }
             >
-                <div>{move || selected_media.get_value().get(selected.get()).cloned().map(media_view)}</div>
+                <div>{selected_view}</div>
             </Dialog>
             <div class="v2-detail-media-thumbs" role="list" aria-label="Select game media">
                 {media.clone().into_iter().enumerate().map(|(index, item)| {
-                    let thumbnail = item.thumbnail_url.clone().unwrap_or_else(|| {
-                        if item.media_type == "video" {
-                            VIDEO_THUMBNAIL_FALLBACK.to_string()
-                        } else {
-                            item.url.clone()
-                        }
-                    });
+                    let poster = posters.with_value(|posters| posters.get(index).copied());
+                    let thumb_item = item.clone();
+                    let thumbnail = move || gallery_thumbnail(&thumb_item, poster.and_then(|poster| poster.get()));
                     view! { <button type="button" class="v2-detail-media-thumb" class:active=move || selected.get() == index aria-pressed=move || aria_bool(selected.get() == index) on:click=move |_| selected.set(index)>
                         <img src=thumbnail alt=item.alt.unwrap_or_else(|| format!("Select {}", label(&item.role))) on:error=use_fallback_cover />
                     </button> }
@@ -250,9 +279,9 @@ pub fn StorePageSections(
         let media_before = (section.layout == "media-left").then(|| media.clone()).flatten();
         let media_after = (section.layout != "media-left").then_some(media).flatten();
         view! { <section class=class>
-            {media_before.map(media_view)}
+            {media_before.map(|item| { let poster = media_poster(&item); media_view(item, poster) })}
             <div><h2>{section.heading}</h2><SafeStorePageContent html=section.body_html preview=preview /></div>
-            {media_after.map(media_view)}
+            {media_after.map(|item| { let poster = media_poster(&item); media_view(item, poster) })}
         </section> }
     }).collect_view()
 }

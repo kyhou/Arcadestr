@@ -78,6 +78,7 @@ mod publisher_commands;
 mod publisher_management;
 mod receipt_commands;
 mod settlement_ui;
+pub mod staged_media_protocol;
 mod startup_runtime;
 mod store_page_commands;
 #[cfg(test)]
@@ -8609,6 +8610,19 @@ fn main() {
     }));
 
     builder
+        // Staged draft media plays locally before it is uploaded.
+        .register_asynchronous_uri_scheme_protocol(
+            staged_media_protocol::STAGED_MEDIA_SCHEME,
+            |context, request, responder| {
+                let app = context.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    responder.respond(staged_media_protocol::serve(&app, &request).await);
+                });
+            },
+        )
+        .on_page_load(|webview, _payload| {
+            staged_media_protocol::enable_cors_for_webview(webview);
+        })
         .plugin(tauri_plugin_dialog::init())
         // Rust-side only (Google authorization in the system browser); no
         // opener permission is granted to the webview.
@@ -9031,6 +9045,7 @@ fn main() {
             blossom_commands::stage_blossom_media,
             blossom_commands::restore_blossom_media,
             blossom_commands::discard_staged_blossom_media,
+            blossom_commands::capture_blossom_media,
             blossom_commands::get_blossom_server_settings,
             blossom_commands::probe_blossom_server_health,
             blossom_commands::replace_blossom_server_settings,

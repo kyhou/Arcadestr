@@ -393,6 +393,218 @@ pub(crate) fn pending_media(draft: &StorePageDraft) -> Vec<StorePageMediaItem> {
         .collect()
 }
 
+/// Every staged id a draft still holds, media files and posters alike.
+pub(crate) fn pending_staged_ids(draft: &StorePageDraft) -> Vec<String> {
+    draft
+        .content
+        .media
+        .iter()
+        .flat_map(arcadestr_core::store_page::pending_staged_ids)
+        .map(str::to_string)
+        .collect()
+}
+
+/// One file a draft uploads when it is published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingUpload {
+    /// A media item's own file.
+    Media(StorePageMediaItem),
+    /// The poster of the item with this id.
+    Poster { item_id: String, staged_id: String },
+}
+
+/// A finished upload, to apply to the draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UploadedMedia {
+    Media(StorePageMediaItem),
+    Poster { item_id: String, url: String },
+}
+
+/// What a draft uploads when published: media files first, so a trailer is
+/// hosted before its poster, then posters, each in page order.
+pub(crate) fn pending_uploads(draft: &StorePageDraft) -> Vec<PendingUpload> {
+    let media = pending_media(draft).into_iter().map(PendingUpload::Media);
+    let posters = draft.content.media.iter().filter_map(|item| {
+        arcadestr_core::store_page::pending_thumbnail_id(item).map(|staged_id| {
+            PendingUpload::Poster {
+                item_id: item.id.clone(),
+                staged_id: staged_id.to_string(),
+            }
+        })
+    });
+    media.chain(posters).collect()
+}
+
+/// The hosted URL of an uploaded poster. A poster must be a still image.
+pub(crate) fn uploaded_poster_url(response: &BlossomUploadResponse) -> Option<String> {
+    (matches!(
+        response.mime_type.as_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    ) && !response.url.trim().is_empty()
+        && !response.sha256.trim().is_empty())
+    .then(|| response.url.clone())
+}
+
+/// Apply a finished upload to the draft. An item removed meanwhile is left
+/// alone, and a poster replaced meanwhile is not overwritten.
+pub(crate) fn apply_uploaded(draft: &mut StorePageDraft, uploaded: UploadedMedia) {
+    match uploaded {
+        UploadedMedia::Media(uploaded) => {
+            if let Some(item) = draft
+                .content
+                .media
+                .iter_mut()
+                .find(|item| item.id == uploaded.id)
+            {
+                *item = uploaded;
+            }
+        }
+        UploadedMedia::Poster { item_id, url } => {
+            if let Some(item) = draft
+                .content
+                .media
+                .iter_mut()
+                .find(|item| item.id == item_id)
+            {
+                if arcadestr_core::store_page::pending_thumbnail_id(item).is_some() {
+                    item.thumbnail_url = Some(url);
+                }
+            }
+        }
+    }
+}
+
+/// Keep a selected file as a staged poster: the staged id and its local
+/// preview. The selection itself is released either way.
+async fn stage_poster_selection(
+    publisher_hex: &str,
+    selection: BlossomMediaSelectionDto,
+) -> Result<(String, Option<String>), String> {
+    if !matches!(
+        selection.detected_mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    ) {
+        discard_selections(vec![selection], publisher_hex.to_string()).await;
+        return Err("A poster must be a PNG, JPEG or WebP image.".into());
+    }
+    let staged = invoke_stage_blossom_media(StageBlossomMediaRequest {
+        selection_id: selection.selection_id.clone(),
+        expected_publisher_hex: publisher_hex.to_string(),
+    })
+    .await;
+    let preview = selection.preview_data_url.clone();
+    discard_selections(vec![selection], publisher_hex.to_string()).await;
+    staged
+        .map(|staged| (staged.staged_id, preview))
+        .map_err(|error| stable_error_message(&error.code).to_string())
+}
+
+/// Pick an image file from this device as a poster, staged to upload when
+/// the page is published. `Ok(None)` when the picker was closed.
+pub(crate) async fn pick_poster_file(
+    publisher_hex: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let picked = invoke_select_blossom_media_file(ExpectedBlossomPublisherRequest {
+        expected_publisher_hex: publisher_hex.to_string(),
+    })
+    .await
+    .map_err(|error| stable_error_message(&error.code).to_string())?;
+    match picked {
+        Some(selection) => stage_poster_selection(publisher_hex, selection)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Keep a captured video frame (an image data URL) as a staged poster.
+pub(crate) async fn stage_poster_frame(
+    publisher_hex: &str,
+    data_url: &str,
+) -> Result<(String, Option<String>), String> {
+    let Some((mime_type, data_base64)) =
+        crate::ui_v2::components::video_frame::image_data_url_parts(data_url)
+    else {
+        return Err(stable_error_message("unsupported_media").to_string());
+    };
+    let selection = crate::tauri_bridge::invoke_capture_blossom_media(
+        crate::tauri_bridge::CaptureBlossomMediaRequest {
+            expected_publisher_hex: publisher_hex.to_string(),
+            mime_type: mime_type.to_string(),
+            data_base64: data_base64.to_string(),
+        },
+    )
+    .await
+    .map_err(|error| stable_error_message(&error.code).to_string())?;
+    stage_poster_selection(publisher_hex, selection).await
+}
+
+/// Forget staged files no draft references anymore. Best effort.
+pub(crate) async fn discard_staged_ids(publisher_hex: &str, staged_ids: Vec<String>) {
+    for staged_id in staged_ids {
+        let _ = crate::tauri_bridge::invoke_discard_staged_blossom_media(
+            crate::tauri_bridge::StagedBlossomMediaRequest {
+                staged_id,
+                expected_publisher_hex: publisher_hex.to_string(),
+            },
+        )
+        .await;
+    }
+}
+
+/// Capture the automatic frame of each trailer and stage it as its poster,
+/// handing each staged poster to `on_staged(item id, staged id, preview)`.
+/// Returns the ids of trailers whose frame couldn't be read or kept; they
+/// publish without a poster, as before.
+pub(crate) async fn stage_auto_posters(
+    publisher_hex: &str,
+    trailers: Vec<(String, String)>,
+    on_staged: impl Fn(String, String, Option<String>),
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    for (item_id, url) in trailers {
+        let Some(frame) =
+            crate::ui_v2::components::video_frame::auto_poster_frame(&url, &item_id).await
+        else {
+            failed.push(item_id);
+            continue;
+        };
+        match stage_poster_frame(publisher_hex, &frame).await {
+            Ok((staged_id, preview)) => on_staged(item_id, staged_id, preview),
+            Err(_) => failed.push(item_id),
+        }
+    }
+    failed
+}
+
+/// Whether an item has no poster of its own, hosted or staged.
+pub(crate) fn lacks_poster(item: &StorePageMediaItem) -> bool {
+    item.thumbnail_url
+        .as_deref()
+        .is_none_or(|url| url.trim().is_empty())
+}
+
+/// Trailers that would publish without a poster and can be read for a
+/// frame: `(item id, playable URL)`, in page order. A trailer staged on this
+/// device plays from `preview`, its local address.
+pub(crate) fn trailers_needing_poster(
+    draft: &StorePageDraft,
+    preview: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    draft
+        .content
+        .media
+        .iter()
+        .filter(|item| item.media_type == "video" && lacks_poster(item))
+        .filter_map(|item| {
+            let url =
+                crate::ui_v2::components::trailer_poster::playable_video_url(&item.url, &preview);
+            crate::ui_v2::components::video_frame::frame_readable(&url)
+                .then(|| (item.id.clone(), url))
+        })
+        .collect()
+}
+
 fn media_label(item: &StorePageMediaItem) -> String {
     match item.role.as_str() {
         "hero" => "The hero image".to_string(),
@@ -410,9 +622,9 @@ fn media_label(item: &StorePageMediaItem) -> String {
 /// here; the caller publishes only after every file succeeded.
 pub(crate) async fn upload_pending_media(
     publisher_hex: &str,
-    pending: Vec<StorePageMediaItem>,
+    pending: Vec<PendingUpload>,
     on_progress: impl Fn(usize, usize),
-    on_uploaded: impl Fn(StorePageMediaItem),
+    on_uploaded: impl Fn(UploadedMedia),
 ) -> Result<(), String> {
     use crate::tauri_bridge::{
         invoke_discard_staged_blossom_media, invoke_restore_blossom_media,
@@ -441,14 +653,22 @@ pub(crate) async fn upload_pending_media(
         );
     };
     let total = pending.len();
-    for (index, item) in pending.into_iter().enumerate() {
+    for (index, upload) in pending.into_iter().enumerate() {
         on_progress(index + 1, total);
-        let label = media_label(&item);
-        let Some(staged_id) = arcadestr_core::store_page::pending_media_id(&item.url) else {
-            continue;
+        let (label, staged_id) = match &upload {
+            PendingUpload::Media(item) => {
+                let Some(staged_id) = arcadestr_core::store_page::pending_media_id(&item.url)
+                else {
+                    continue;
+                };
+                (media_label(item), staged_id.to_string())
+            }
+            PendingUpload::Poster { item_id, staged_id } => {
+                (format!("The poster of ‘{item_id}’"), staged_id.clone())
+            }
         };
         let staged = StagedBlossomMediaRequest {
-            staged_id: staged_id.to_string(),
+            staged_id,
             expected_publisher_hex: publisher_hex.to_string(),
         };
         let selection = invoke_restore_blossom_media(staged.clone())
@@ -470,13 +690,21 @@ pub(crate) async fn upload_pending_media(
                 stable_error_message(&error.code)
             )
         })?;
-        let Some(item) = uploaded_media_item(&item, &response) else {
+        let uploaded = match upload {
+            PendingUpload::Media(item) => {
+                uploaded_media_item(&item, &response).map(UploadedMedia::Media)
+            }
+            PendingUpload::Poster { item_id, .. } => {
+                uploaded_poster_url(&response).map(|url| UploadedMedia::Poster { item_id, url })
+            }
+        };
+        let Some(uploaded) = uploaded else {
             return Err(format!(
                 "{label} didn't upload: {}",
                 stable_error_message("integrity_mismatch")
             ));
         };
-        on_uploaded(item);
+        on_uploaded(uploaded);
         let _ = invoke_discard_staged_blossom_media(staged).await;
     }
     Ok(())
@@ -1305,7 +1533,12 @@ pub fn BlossomMediaUpload(
                                 previews.0.update(|items| {
                                     items.insert(
                                         staged.staged_id.clone(),
-                                        PendingPreview::Ready(selection.preview_data_url.clone()),
+                                        PendingPreview::Ready(
+                                            staged
+                                                .preview_url
+                                                .clone()
+                                                .or_else(|| selection.preview_data_url.clone()),
+                                        ),
                                     );
                                 });
                             }
@@ -1704,6 +1937,161 @@ mod tests {
             uploaded: 42,
             was_existing: false,
         }
+    }
+
+    fn trailer(id: &str, url: &str, thumbnail: Option<&str>) -> StorePageMediaItem {
+        StorePageMediaItem {
+            id: id.into(),
+            media_type: "video".into(),
+            role: "trailer".into(),
+            url: url.into(),
+            sha256: None,
+            mime_type: None,
+            size: None,
+            thumbnail_url: thumbnail.map(str::to_string),
+            alt: None,
+            caption: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    fn page_of(media: Vec<StorePageMediaItem>) -> StorePageDraft {
+        let mut draft = StorePageDraft::new("game".into(), Vec::new());
+        draft.content.media = media;
+        draft
+    }
+
+    #[test]
+    fn media_files_upload_before_posters_and_every_staged_id_is_known() {
+        let pending = arcadestr_core::store_page::pending_media_url;
+        let draft = page_of(vec![
+            trailer("a", "https://cdn.example/a.mp4", Some(&pending("poster-a"))),
+            trailer("b", &pending("video-b"), Some(&pending("poster-b"))),
+            trailer(
+                "c",
+                "https://cdn.example/c.mp4",
+                Some("https://cdn.example/c.webp"),
+            ),
+        ]);
+        let uploads = pending_uploads(&draft);
+        assert!(matches!(&uploads[0], PendingUpload::Media(item) if item.id == "b"));
+        assert_eq!(
+            uploads[1..].to_vec(),
+            vec![
+                PendingUpload::Poster {
+                    item_id: "a".into(),
+                    staged_id: "poster-a".into()
+                },
+                PendingUpload::Poster {
+                    item_id: "b".into(),
+                    staged_id: "poster-b".into()
+                },
+            ]
+        );
+        assert_eq!(
+            pending_staged_ids(&draft),
+            vec!["poster-a", "video-b", "poster-b"]
+        );
+    }
+
+    #[test]
+    fn an_uploaded_poster_must_be_a_still_image() {
+        assert_eq!(
+            uploaded_poster_url(&response("image/webp")).as_deref(),
+            Some("https://cdn.example/hash.png")
+        );
+        assert_eq!(uploaded_poster_url(&response("video/mp4")), None);
+        assert_eq!(uploaded_poster_url(&response("image/svg+xml")), None);
+        let mut unhashed = response("image/png");
+        unhashed.sha256 = " ".into();
+        assert_eq!(uploaded_poster_url(&unhashed), None);
+    }
+
+    #[test]
+    fn an_uploaded_poster_never_overwrites_one_replaced_meanwhile() {
+        let pending = arcadestr_core::store_page::pending_media_url;
+        let mut draft = page_of(vec![
+            trailer("a", "https://cdn.example/a.mp4", Some(&pending("poster-a"))),
+            trailer(
+                "b",
+                "https://cdn.example/b.mp4",
+                Some("https://cdn.example/mine.webp"),
+            ),
+        ]);
+        apply_uploaded(
+            &mut draft,
+            UploadedMedia::Poster {
+                item_id: "a".into(),
+                url: "https://cdn.example/a.webp".into(),
+            },
+        );
+        apply_uploaded(
+            &mut draft,
+            UploadedMedia::Poster {
+                item_id: "b".into(),
+                url: "https://cdn.example/stale.webp".into(),
+            },
+        );
+        // An item removed meanwhile is simply skipped.
+        apply_uploaded(
+            &mut draft,
+            UploadedMedia::Poster {
+                item_id: "gone".into(),
+                url: "https://cdn.example/gone.webp".into(),
+            },
+        );
+        let posters = draft
+            .content
+            .media
+            .iter()
+            .map(|item| item.thumbnail_url.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posters,
+            vec![
+                Some("https://cdn.example/a.webp"),
+                Some("https://cdn.example/mine.webp")
+            ]
+        );
+    }
+
+    #[test]
+    fn only_readable_trailers_without_a_poster_get_an_automatic_one() {
+        let pending = arcadestr_core::store_page::pending_media_url;
+        let mut image = trailer("shot", "https://cdn.example/shot.png", None);
+        image.media_type = "image".into();
+        image.role = "screenshot".into();
+        let draft = page_of(vec![
+            trailer("none", "https://cdn.example/none.mp4", None),
+            trailer("blank", "https://cdn.example/blank.mp4", Some("  ")),
+            trailer(
+                "own",
+                "https://cdn.example/own.mp4",
+                Some("https://cdn.example/p.webp"),
+            ),
+            trailer(
+                "staged",
+                "https://cdn.example/s.mp4",
+                Some(&pending("poster")),
+            ),
+            trailer("local", &pending("video"), None),
+            trailer("gone", &pending("missing"), None),
+            image,
+        ]);
+        // Staged trailers play from this device; a missing file is skipped.
+        let local = |url: &str| {
+            (url == pending("video")).then(|| "arcadestr-media://localhost/staged/video".into())
+        };
+        let id_and_url = |id: &str, url: &str| (id.to_string(), url.to_string());
+        assert_eq!(
+            trailers_needing_poster(&draft, local),
+            vec![
+                id_and_url("none", "https://cdn.example/none.mp4"),
+                id_and_url("blank", "https://cdn.example/blank.mp4"),
+                id_and_url("local", "arcadestr-media://localhost/staged/video"),
+            ]
+        );
     }
 
     #[test]

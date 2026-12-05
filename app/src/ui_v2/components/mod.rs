@@ -22,8 +22,10 @@ pub mod status_chip;
 pub mod store_page_detail;
 pub mod tabs;
 pub mod topbar;
+pub mod trailer_poster;
 pub mod transient;
 pub mod unsaved_changes_dialog;
+pub mod video_frame;
 
 pub use aria::aria_bool;
 pub use blossom_media_upload::BlossomMediaUpload;

@@ -730,6 +730,18 @@ pub struct StagedBlossomMediaDto {
     pub size: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Where the webview plays a staged video locally; `None` for images,
+    /// whose preview is the selection's data URL.
+    #[serde(default)]
+    pub preview_url: Option<String>,
+}
+
+/// The local playback address of a staged file, for videos only. It names
+/// the staged id, never the file location.
+fn staged_video_preview_url(mime_type: &str, staged_id: &str) -> Option<String> {
+    mime_type
+        .starts_with("video/")
+        .then(|| crate::staged_media_protocol::staged_media_url(staged_id))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -787,6 +799,7 @@ pub async fn stage_blossom_media(
         .await
         .map_err(map_staged_error)?;
     Ok(StagedBlossomMediaDto {
+        preview_url: staged_video_preview_url(&record.mime_type, &record.staged_id.to_string()),
         staged_id: record.staged_id.to_string(),
         filename: record.filename,
         mime_type: record.mime_type,
@@ -823,29 +836,147 @@ pub async fn restore_blossom_media(
     if !metadata.is_file() || !file_unchanged(&record, metadata.len(), metadata.modified().ok()) {
         return Err(changed());
     }
-    let selection = register_media_selection(&state, record.path.clone(), publisher).await?;
+    let mut selection = register_media_selection(&state, record.path.clone(), publisher).await?;
     if selection.detected_mime != record.mime_type || selection.size != record.size {
         if let Ok(id) = Uuid::parse_str(&selection.selection_id) {
             let _ = state.upload_service.cleanup_selection(id);
         }
         return Err(changed());
     }
+    // A staged video previews through the staged-media protocol, since it is
+    // too large to inline the way an image preview is.
+    if let Some(url) = staged_video_preview_url(&record.mime_type, &record.staged_id.to_string()) {
+        selection.preview_data_url = Some(url);
+    }
     Ok(selection)
 }
 
-/// Forget a staged file: it was uploaded, or removed from the draft.
+/// Forget a staged file: it was uploaded, or removed from the draft. A frame
+/// Arcadestr captured itself is deleted with its entry; a file the publisher
+/// picked is never touched.
 #[tauri::command]
 pub async fn discard_staged_blossom_media(
+    app: tauri::AppHandle,
     state: tauri::State<'_, BlossomManagedState>,
     request: StagedBlossomMediaRequest,
 ) -> Result<bool, BlossomCommandError> {
     let publisher = parse_publisher(&request.expected_publisher_hex)?;
     let staged_id = parse_uuid(&request.staged_id, "staged id")?;
-    state
+    let record = state.staged.get(staged_id, &publisher.to_hex()).await.ok();
+    let removed = state
         .staged
         .remove(staged_id, &publisher.to_hex())
         .await
-        .map_err(map_staged_error)
+        .map_err(map_staged_error)?;
+    if let (Some(record), Ok(directory)) = (record, captures_directory(&app)) {
+        if is_captured_frame(&directory, &record.path) {
+            let _ = tokio::fs::remove_file(&record.path).await;
+        }
+    }
+    Ok(removed)
+}
+
+/// Largest captured video frame accepted, decoded.
+pub(crate) const MAX_CAPTURED_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureBlossomMediaRequest {
+    pub expected_publisher_hex: String,
+    /// The image type the webview encoded the frame as.
+    pub mime_type: String,
+    /// The encoded image, base64 without a data-URL prefix.
+    pub data_base64: String,
+}
+
+fn captures_directory(app: &tauri::AppHandle) -> Result<PathBuf, BlossomCommandError> {
+    use tauri::Manager;
+    app.path()
+        .app_data_dir()
+        .map(|directory| directory.join("blossom-captures"))
+        .map_err(|_| {
+            BlossomCommandError::new("storage_failure", "The capture folder is unavailable.")
+        })
+}
+
+/// Whether `path` is a frame Arcadestr wrote, so it may be deleted.
+fn is_captured_frame(directory: &std::path::Path, path: &std::path::Path) -> bool {
+    path.parent() == Some(directory)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("frame-"))
+}
+
+/// The decoded frame and its file extension, or why it is refused. Only the
+/// still-image types a poster may use are accepted, and the bytes must start
+/// like that type; the upload inspects the file again.
+fn decode_captured_frame(
+    mime_type: &str,
+    data_base64: &str,
+) -> Result<(Vec<u8>, &'static str), BlossomCommandError> {
+    let unsupported = || {
+        BlossomCommandError::new(
+            "unsupported_media",
+            "The captured frame is not a supported image.",
+        )
+    };
+    let extension = match mime_type {
+        "image/webp" => "webp",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        _ => return Err(unsupported()),
+    };
+    if data_base64.len() > MAX_CAPTURED_FRAME_BYTES.div_ceil(3) * 4 {
+        return Err(BlossomCommandError::new(
+            "file_too_large",
+            "The captured frame is too large.",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|_| unsupported())?;
+    if bytes.is_empty() || bytes.len() > MAX_CAPTURED_FRAME_BYTES {
+        return Err(unsupported());
+    }
+    let signature_matches = match extension {
+        "webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        _ => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+    };
+    if !signature_matches {
+        return Err(unsupported());
+    }
+    Ok((bytes, extension))
+}
+
+/// Keep a video frame the webview captured as a media file Arcadestr owns,
+/// selected for upload exactly like a picked file.
+#[tauri::command]
+pub async fn capture_blossom_media(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, BlossomManagedState>,
+    request: CaptureBlossomMediaRequest,
+) -> Result<BlossomMediaSelectionDto, BlossomCommandError> {
+    let publisher = parse_publisher(&request.expected_publisher_hex)?;
+    verify_publisher(&state.upload_service, publisher).await?;
+    let (bytes, extension) = decode_captured_frame(&request.mime_type, &request.data_base64)?;
+    let directory = captures_directory(&app)?;
+    let storage_failure =
+        || BlossomCommandError::new("storage_failure", "The captured frame couldn't be saved.");
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(|_| storage_failure())?;
+    let path = directory.join(format!("frame-{}.{extension}", Uuid::new_v4()));
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|_| storage_failure())?;
+    match register_media_selection(&state, path.clone(), publisher).await {
+        Ok(selection) => Ok(selection),
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            Err(error)
+        }
+    }
 }
 
 /// The paths a batch registers, in picked order, and how many were left out.
@@ -1417,6 +1548,69 @@ mod tests {
             MAX_BATCH_SELECTION
                 < crate::blossom_upload::BlossomUploadConfig::default().max_selections
         );
+    }
+
+    fn encoded(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn a_captured_frame_must_be_a_still_image_of_its_declared_type() {
+        let webp = [b"RIFF".as_slice(), &[0, 0, 0, 0], b"WEBPVP8 "].concat();
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0];
+        let png = b"\x89PNG\r\n\x1a\n\0\0".to_vec();
+        assert_eq!(
+            decode_captured_frame("image/webp", &encoded(&webp)).map(|(_, ext)| ext),
+            Ok("webp")
+        );
+        assert_eq!(
+            decode_captured_frame("image/jpeg", &encoded(&jpeg)).map(|(_, ext)| ext),
+            Ok("jpg")
+        );
+        assert_eq!(
+            decode_captured_frame("image/png", &encoded(&png)).map(|(_, ext)| ext),
+            Ok("png")
+        );
+        let code = |mime: &str, data: &str| decode_captured_frame(mime, data).map_err(|e| e.code);
+        // Declared type and content disagree.
+        assert_eq!(
+            code("image/webp", &encoded(&jpeg)),
+            Err("unsupported_media".into())
+        );
+        // Not a poster type at all.
+        assert_eq!(
+            code("video/mp4", &encoded(&jpeg)),
+            Err("unsupported_media".into())
+        );
+        assert_eq!(
+            code("image/svg+xml", &encoded(b"<svg/>")),
+            Err("unsupported_media".into())
+        );
+        // Malformed or empty payloads.
+        assert_eq!(code("image/png", "%%%"), Err("unsupported_media".into()));
+        assert_eq!(code("image/png", ""), Err("unsupported_media".into()));
+        // Oversized payloads are refused before decoding.
+        let huge = "A".repeat(MAX_CAPTURED_FRAME_BYTES.div_ceil(3) * 4 + 4);
+        assert_eq!(code("image/png", &huge), Err("file_too_large".into()));
+    }
+
+    #[test]
+    fn only_frames_arcadestr_wrote_are_deleted_with_their_entry() {
+        let directory = PathBuf::from("/data/arcadestr/blossom-captures");
+        assert!(is_captured_frame(
+            &directory,
+            &directory.join("frame-1234.webp")
+        ));
+        // A picked file elsewhere, or a look-alike outside the folder.
+        assert!(!is_captured_frame(
+            &directory,
+            &PathBuf::from("/home/user/frame-1.webp")
+        ));
+        assert!(!is_captured_frame(&directory, &directory.join("hero.png")));
+        assert!(!is_captured_frame(
+            &directory,
+            &directory.join("nested").join("frame-1.webp")
+        ));
     }
     use arcadestr_core::signers::LocalSigner;
     use nostr::Keys;

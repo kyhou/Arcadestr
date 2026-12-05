@@ -33,7 +33,7 @@
         "script-src": "'self' 'wasm-unsafe-eval'",
         "style-src": "'self' 'unsafe-inline'",
         "img-src": "'self' https: data: blob:",
-        "media-src": "'self' https: blob:",
+        "media-src": "'self' https: blob: arcadestr-media: http://arcadestr-media.localhost",
         "font-src": "'self' data:",
         "connect-src": "'self' ipc: http://ipc.localhost",
         "object-src": "'none'",

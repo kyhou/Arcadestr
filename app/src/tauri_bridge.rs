@@ -2821,12 +2821,23 @@ pub struct StagedBlossomMediaDto {
     pub size: u64,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Local playback address of a staged video; images preview inline.
+    #[serde(default)]
+    pub preview_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StagedBlossomMediaRequest {
     pub staged_id: String,
     pub expected_publisher_hex: String,
+}
+
+/// A video frame captured in the webview, to keep as a media file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureBlossomMediaRequest {
+    pub expected_publisher_hex: String,
+    pub mime_type: String,
+    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2963,6 +2974,12 @@ blossom_native_wrapper!(
     invoke_restore_blossom_media,
     "restore_blossom_media",
     StagedBlossomMediaRequest,
+    BlossomMediaSelectionDto
+);
+blossom_native_wrapper!(
+    invoke_capture_blossom_media,
+    "capture_blossom_media",
+    CaptureBlossomMediaRequest,
     BlossomMediaSelectionDto
 );
 blossom_native_wrapper!(
