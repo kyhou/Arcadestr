@@ -2806,6 +2806,30 @@ pub struct DiscardBlossomMediaResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageBlossomMediaRequest {
+    pub selection_id: String,
+    pub expected_publisher_hex: String,
+}
+
+/// A picked file kept in a draft until the page is published. Only an opaque
+/// id; the file location stays on the desktop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedBlossomMediaDto {
+    pub staged_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedBlossomMediaRequest {
+    pub staged_id: String,
+    pub expected_publisher_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlossomServerDto {
     pub origin: String,
     pub label: Option<String>,
@@ -2928,6 +2952,24 @@ blossom_native_wrapper!(
     "select_blossom_media_files",
     SelectBlossomMediaFilesRequest,
     BlossomMediaBatchSelectionDto
+);
+blossom_native_wrapper!(
+    invoke_stage_blossom_media,
+    "stage_blossom_media",
+    StageBlossomMediaRequest,
+    StagedBlossomMediaDto
+);
+blossom_native_wrapper!(
+    invoke_restore_blossom_media,
+    "restore_blossom_media",
+    StagedBlossomMediaRequest,
+    BlossomMediaSelectionDto
+);
+blossom_native_wrapper!(
+    invoke_discard_staged_blossom_media,
+    "discard_staged_blossom_media",
+    StagedBlossomMediaRequest,
+    bool
 );
 blossom_native_wrapper!(
     invoke_start_blossom_upload,

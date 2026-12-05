@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use arcadestr_core::store_page::{StorePageDraft, StorePageMediaItem};
@@ -17,12 +18,12 @@ use crate::tauri_bridge::{
     invoke_discard_blossom_media_selection, invoke_get_blossom_server_settings,
     invoke_import_blossom_server_list, invoke_remove_blossom_server, invoke_retry_blossom_upload,
     invoke_select_blossom_media_file, invoke_select_blossom_media_files,
-    invoke_set_preferred_blossom_server, invoke_start_blossom_upload,
+    invoke_set_preferred_blossom_server, invoke_stage_blossom_media, invoke_start_blossom_upload,
     listen_blossom_upload_progress, AddBlossomServerRequest, BlossomMediaSelectionDto,
     BlossomServerOriginRequest, BlossomServerSettingsDto, BlossomUploadProgressDto,
     BlossomUploadResponse, CancelBlossomUploadRequest, DiscardBlossomMediaRequest,
     ExpectedBlossomPublisherRequest, SelectBlossomMediaFilesRequest,
-    SetPreferredBlossomServerRequest, StartBlossomUploadRequest,
+    SetPreferredBlossomServerRequest, StageBlossomMediaRequest, StartBlossomUploadRequest,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -214,6 +215,9 @@ pub(crate) fn stable_error_message(code: &str) -> &'static str {
             "The selected file is no longer available to Arcadestr. Select it again."
         }
         "selection_busy" => "This file already has an active upload.",
+        "staged_media_missing" | "staged_media_changed" => {
+            "This file was moved, changed or deleted since you added it. Remove it and add it again."
+        }
         _ => "The Blossom operation could not be completed.",
     }
 }
@@ -286,6 +290,196 @@ pub(crate) fn accepts_completion(
         && active_role == Some(expected_role)
         && active_selection_id == Some(expected.selection_id)
         && active_request_id == Some(expected.request_id)
+}
+
+/// What this device knows about one draft media file not uploaded yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingPreview {
+    /// Still the file that was picked; a local preview when it is an image.
+    Ready(Option<String>),
+    /// Moved, changed or deleted since it was picked.
+    Unavailable(String),
+}
+
+/// Local state of draft media that uploads when the page is published, by
+/// staged id. Provided by the game editor; previews never leave the device.
+#[derive(Clone, Copy)]
+pub struct PendingMediaPreviews(pub RwSignal<HashMap<String, PendingPreview>>);
+
+impl PendingMediaPreviews {
+    pub fn new() -> Self {
+        Self(RwSignal::new(HashMap::new()))
+    }
+
+    /// The local preview for a pending media URL, if there is one.
+    pub fn preview(&self, url: &str) -> Option<String> {
+        let staged_id = arcadestr_core::store_page::pending_media_id(url)?;
+        self.0.with(|items| match items.get(staged_id) {
+            Some(PendingPreview::Ready(preview)) => preview.clone(),
+            _ => None,
+        })
+    }
+}
+
+impl Default for PendingMediaPreviews {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A picked file added to the page, to upload when the page is published.
+/// It carries what the picker verified, so the upload can be checked against
+/// it; no URL or hash exists until then.
+pub(crate) fn pending_media_item(
+    role: &str,
+    selection: &BlossomMediaSelectionDto,
+    staged_id: &str,
+    id: String,
+) -> Option<StorePageMediaItem> {
+    if !role_accepts_mime(role, &selection.detected_mime) || staged_id.trim().is_empty() {
+        return None;
+    }
+    Some(StorePageMediaItem {
+        id,
+        media_type: if selection.detected_mime.starts_with("video/") {
+            "video".into()
+        } else {
+            "image".into()
+        },
+        role: role.into(),
+        url: arcadestr_core::store_page::pending_media_url(staged_id),
+        sha256: None,
+        mime_type: Some(selection.detected_mime.clone()),
+        size: Some(selection.size),
+        thumbnail_url: None,
+        alt: None,
+        caption: None,
+        width: selection.width,
+        height: selection.height,
+    })
+}
+
+/// The pending item once its file is uploaded: same id, role and text, with
+/// the URL and integrity data of the upload. A response for a different
+/// file type or size than the one picked is rejected.
+pub(crate) fn uploaded_media_item(
+    pending: &StorePageMediaItem,
+    response: &BlossomUploadResponse,
+) -> Option<StorePageMediaItem> {
+    if response.url.trim().is_empty()
+        || response.sha256.trim().is_empty()
+        || pending.mime_type.as_deref() != Some(response.mime_type.as_str())
+        || pending.size.is_some_and(|size| size != response.size)
+    {
+        return None;
+    }
+    Some(StorePageMediaItem {
+        url: response.url.clone(),
+        sha256: Some(response.sha256.clone()),
+        mime_type: Some(response.mime_type.clone()),
+        size: Some(response.size),
+        ..pending.clone()
+    })
+}
+
+/// The pending media items of a draft, in page order.
+pub(crate) fn pending_media(draft: &StorePageDraft) -> Vec<StorePageMediaItem> {
+    draft
+        .content
+        .media
+        .iter()
+        .filter(|item| arcadestr_core::store_page::pending_media_id(&item.url).is_some())
+        .cloned()
+        .collect()
+}
+
+fn media_label(item: &StorePageMediaItem) -> String {
+    match item.role.as_str() {
+        "hero" => "The hero image".to_string(),
+        "capsule" => "The capsule image".to_string(),
+        "trailer" => format!("Trailer ‘{}’", item.id),
+        "feature" => format!("Feature image ‘{}’", item.id),
+        _ => format!("Screenshot ‘{}’", item.id),
+    }
+}
+
+/// Upload a draft's pending media before the page is published, one file at
+/// a time in page order, to the publisher's preferred Blossom server. Each
+/// finished file is handed to `on_uploaded` at once, so if a later file
+/// fails, a retry uploads only what is still pending. Nothing is published
+/// here; the caller publishes only after every file succeeded.
+pub(crate) async fn upload_pending_media(
+    publisher_hex: &str,
+    pending: Vec<StorePageMediaItem>,
+    on_progress: impl Fn(usize, usize),
+    on_uploaded: impl Fn(StorePageMediaItem),
+) -> Result<(), String> {
+    use crate::tauri_bridge::{
+        invoke_discard_staged_blossom_media, invoke_restore_blossom_media,
+        StagedBlossomMediaRequest,
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let publisher = || ExpectedBlossomPublisherRequest {
+        expected_publisher_hex: publisher_hex.to_string(),
+    };
+    let mut settings = invoke_get_blossom_server_settings(publisher())
+        .await
+        .map_err(|error| stable_error_message(&error.code).to_string())?;
+    if preferred_candidate(&settings).is_none() {
+        // Same as the first upload from the dialog: try the account's Nostr
+        // Blossom server list before giving up.
+        if let Ok(imported) = invoke_import_blossom_server_list(publisher()).await {
+            settings = imported.settings;
+        }
+    }
+    let Some(server) = preferred_candidate(&settings) else {
+        return Err(
+            "Add a Blossom server in Settings → Media hosting so your images can be uploaded."
+                .to_string(),
+        );
+    };
+    let total = pending.len();
+    for (index, item) in pending.into_iter().enumerate() {
+        on_progress(index + 1, total);
+        let label = media_label(&item);
+        let Some(staged_id) = arcadestr_core::store_page::pending_media_id(&item.url) else {
+            continue;
+        };
+        let staged = StagedBlossomMediaRequest {
+            staged_id: staged_id.to_string(),
+            expected_publisher_hex: publisher_hex.to_string(),
+        };
+        let selection = invoke_restore_blossom_media(staged.clone())
+            .await
+            .map_err(|error| format!("{label}: {}", stable_error_message(&error.code)))?;
+        let request_id = fresh_request_id(js_sys::Date::now().max(0.0) as u64, index as u64);
+        let uploaded = invoke_start_blossom_upload(StartBlossomUploadRequest {
+            selection_id: selection.selection_id.clone(),
+            expected_publisher_hex: publisher_hex.to_string(),
+            selected_server: Some(server.clone()),
+            preflight: true,
+            request_id,
+        })
+        .await;
+        discard_selections(vec![selection], publisher_hex.to_string()).await;
+        let response = uploaded.map_err(|error| {
+            format!(
+                "{label} didn't upload: {}",
+                stable_error_message(&error.code)
+            )
+        })?;
+        let Some(item) = uploaded_media_item(&item, &response) else {
+            return Err(format!(
+                "{label} didn't upload: {}",
+                stable_error_message("integrity_mismatch")
+            ));
+        };
+        on_uploaded(item);
+        let _ = invoke_discard_staged_blossom_media(staged).await;
+    }
+    Ok(())
 }
 
 pub(crate) fn unique_media_id<'a>(role: &str, existing: impl Iterator<Item = &'a str>) -> String {
@@ -545,8 +739,13 @@ pub fn BlossomMediaUpload(
     context_generation: RwSignal<u64>,
     draft: RwSignal<StorePageDraft>,
     input_dirty: RwSignal<bool>,
+    /// Add picked files to the page now and upload them when it is
+    /// published, instead of uploading them from this dialog.
+    #[prop(optional)]
+    defer_uploads: bool,
 ) -> impl IntoView {
     let auth = use_context::<crate::AuthContext>().expect("AuthContext not provided");
+    let pending_previews = use_context::<PendingMediaPreviews>();
     let session = RwSignal::new(0_u64);
     let opened_role = RwSignal::new(None::<String>);
     let captured_account = RwSignal::new(None::<String>);
@@ -1036,6 +1235,119 @@ pub fn BlossomMediaUpload(
         }
     });
 
+    // Deferred uploads: each picked file is kept on this device and joins the
+    // page right away with its local preview; publishing uploads it.
+    let add_to_page = UnsyncCallback::new({
+        let publisher_hex = publisher_hex.clone();
+        move |()| {
+            let Some(role) = dialog_role.get_untracked() else {
+                return;
+            };
+            let expected_session = session.get_untracked();
+            let publisher_hex = publisher_hex.clone();
+            state.set(UploadState::Uploading);
+            error.set(None);
+            spawn_local(async move {
+                for item in queue.get_untracked() {
+                    if session.get_untracked() != expected_session {
+                        return;
+                    }
+                    if !matches!(item.status, QueuedStatus::Ready | QueuedStatus::Failed(_)) {
+                        continue;
+                    }
+                    let selection = item.selection.clone();
+                    let status_id = selection.selection_id.clone();
+                    let set_status = move |status: QueuedStatus| {
+                        queue.update(|items| {
+                            if let Some(item) = items
+                                .iter_mut()
+                                .find(|item| item.selection.selection_id == status_id)
+                            {
+                                item.status = status;
+                            }
+                        });
+                    };
+                    if !role_available(&draft.get_untracked(), &role) {
+                        set_status(QueuedStatus::Failed(format!(
+                            "A {role} item already exists in this draft."
+                        )));
+                        continue;
+                    }
+                    let staged = invoke_stage_blossom_media(StageBlossomMediaRequest {
+                        selection_id: selection.selection_id.clone(),
+                        expected_publisher_hex: publisher_hex.clone(),
+                    })
+                    .await;
+                    if session.get_untracked() != expected_session {
+                        return;
+                    }
+                    let staged = match staged {
+                        Ok(staged) => staged,
+                        Err(command_error) => {
+                            set_status(QueuedStatus::Failed(
+                                stable_error_message(&command_error.code).into(),
+                            ));
+                            continue;
+                        }
+                    };
+                    let id = unique_media_id(
+                        &role,
+                        draft
+                            .get_untracked()
+                            .content
+                            .media
+                            .iter()
+                            .map(|item| item.id.as_str()),
+                    );
+                    match pending_media_item(&role, &selection, &staged.staged_id, id) {
+                        Some(media) => {
+                            if let Some(previews) = pending_previews {
+                                previews.0.update(|items| {
+                                    items.insert(
+                                        staged.staged_id.clone(),
+                                        PendingPreview::Ready(selection.preview_data_url.clone()),
+                                    );
+                                });
+                            }
+                            draft.update(|value| value.content.media.push(media));
+                            input_dirty.set(true);
+                            set_status(QueuedStatus::Uploaded);
+                        }
+                        None => set_status(QueuedStatus::Failed(
+                            stable_error_message("mime_mismatch").into(),
+                        )),
+                    }
+                }
+                let items = queue.get_untracked();
+                // Added files are kept by their staged entry now; their
+                // selections are no longer needed.
+                let added = items
+                    .iter()
+                    .filter(|item| item.status == QueuedStatus::Uploaded)
+                    .map(|item| item.selection.clone())
+                    .collect::<Vec<_>>();
+                discard_selections(added, publisher_hex).await;
+                if items
+                    .iter()
+                    .all(|item| item.status == QueuedStatus::Uploaded)
+                {
+                    queue.set(Vec::new());
+                    state.set(UploadState::Idle);
+                    dialog_role.set(None);
+                } else {
+                    let failed = items
+                        .iter()
+                        .filter(|item| matches!(item.status, QueuedStatus::Failed(_)))
+                        .count();
+                    state.set(UploadState::Failed);
+                    error.set(Some(format!(
+                        "{failed} file(s) couldn't be added. Try again or remove them from the list."
+                    )));
+                }
+            });
+        }
+    });
+
     let cancel_upload = UnsyncCallback::new({
         let listener_cleanup = Rc::clone(&listener_cleanup);
         let listener_alive = Rc::clone(&listener_alive);
@@ -1234,7 +1546,7 @@ pub fn BlossomMediaUpload(
         <Dialog
             id="blossom-upload"
             open=Signal::derive(move || dialog_role.get().is_some())
-            title=Signal::derive(move || dialog_role.get().map(|role| role_title(&role)).unwrap_or_else(|| "Upload media".into()))
+            title=Signal::derive(move || dialog_role.get().map(|role| if defer_uploads { role_title(&role).replacen("Upload", "Add", 1) } else { role_title(&role) }).unwrap_or_else(|| "Upload media".into()))
             kicker="Store Page media"
             width=DialogWidth::Standard
             // An in-flight upload is never abandoned silently: the existing
@@ -1255,9 +1567,20 @@ pub fn BlossomMediaUpload(
                 }
             })
             actions=move || view! {
-                <button type="button" class="v2-btn-primary" disabled=move || next_upload(&queue.get(), false).is_none() || selected_server.get().is_none() || state.get() == UploadState::Uploading on:click=move |_| upload.run(false)>{upload_label}</button>
-                <Show when=move || state.get() != UploadState::Uploading && queue.get().iter().any(|item| matches!(item.status, QueuedStatus::Failed(_)))><button type="button" class="v2-btn-secondary" disabled=move || selected_server.get().is_none() on:click=move |_| upload.run(true)>"Retry failed"</button></Show>
-                <Show when=move || state.get() == UploadState::Uploading><button type="button" class="v2-btn-secondary" on:click=move |_| cancel_upload.run(false)>"Cancel upload"</button></Show>
+                {if defer_uploads {
+                    view! {
+                        <button type="button" class="v2-btn-primary" disabled=move || next_upload(&queue.get(), true).is_none() || state.get() == UploadState::Uploading on:click=move |_| add_to_page.run(())>{move || {
+                            let waiting = queue.get().iter().filter(|item| matches!(item.status, QueuedStatus::Ready | QueuedStatus::Failed(_))).count();
+                            if waiting > 1 { format!("Add {waiting} files to the page") } else { "Add to the page".to_string() }
+                        }}</button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button type="button" class="v2-btn-primary" disabled=move || next_upload(&queue.get(), false).is_none() || selected_server.get().is_none() || state.get() == UploadState::Uploading on:click=move |_| upload.run(false)>{upload_label}</button>
+                        <Show when=move || state.get() != UploadState::Uploading && queue.get().iter().any(|item| matches!(item.status, QueuedStatus::Failed(_)))><button type="button" class="v2-btn-secondary" disabled=move || selected_server.get().is_none() on:click=move |_| upload.run(true)>"Retry failed"</button></Show>
+                        <Show when=move || state.get() == UploadState::Uploading><button type="button" class="v2-btn-secondary" on:click=move |_| cancel_upload.run(false)>"Cancel upload"</button></Show>
+                    }.into_any()
+                }}
             }
         >
             <Show when=move || close_confirmation.get()>
@@ -1270,7 +1593,11 @@ pub fn BlossomMediaUpload(
                         let uploading = item.status == QueuedStatus::Uploading;
                         let failed = matches!(item.status, QueuedStatus::Failed(_));
                         let removable = item.status != QueuedStatus::Uploaded && !uploading;
-                        let status_label = item.status.label();
+                        let status_label = if defer_uploads && item.status == QueuedStatus::Uploaded {
+                            "Added to the page".to_string()
+                        } else {
+                            item.status.label()
+                        };
                         let detail = format!(
                             "{} · {}{}",
                             item.selection.detected_mime,
@@ -1318,6 +1645,10 @@ pub fn BlossomMediaUpload(
                 <ul class="v2-store-help" role="status">{move || notes.get().into_iter().map(|note| view! { <li>{note}</li> }).collect_view()}</ul>
             </Show>
 
+            {defer_uploads.then(|| view! {
+                <p class="v2-store-help">"Files stay on this device for now. When you publish, they upload to your preferred Blossom server (change it in Settings → Media hosting)."</p>
+            })}
+            <Show when=move || !defer_uploads>
             <section class="v2-store-card"><h3>"Upload server"</h3>
                 {move || {
                     let enabled = settings.get().map(|value| value.servers.into_iter().filter(|server| server.enabled).collect::<Vec<_>>()).unwrap_or_default();
@@ -1327,6 +1658,7 @@ pub fn BlossomMediaUpload(
                     {move || settings.get().map(|value| { let preferred = value.preferred_server; value.servers.into_iter().map(|server| { let origin_remove = server.origin.clone(); let origin_preferred = server.origin.clone(); let is_preferred = preferred.as_deref() == Some(server.origin.as_str()); view! { <div class="v2-store-card"><strong>{server.label.unwrap_or_else(|| server.origin.clone())}</strong><p class="v2-store-mono">{server.origin}</p><p>{if server.enabled { "Enabled" } else { "Disabled" }}</p><div class="v2-store-card-actions"><button type="button" disabled=is_preferred on:click=move |_| make_preferred.run(origin_preferred.clone())>{if is_preferred { "Preferred" } else { "Make preferred" }}</button><button type="button" on:click=move |_| remove_server.run(origin_remove.clone())>"Remove"</button></div></div> } }).collect_view() })}
                 </details>
             </section>
+            </Show>
             <div class="v2-blossom-status">
                 {move || { let presentation = upload_presentation(state.get(), has_pending(), error.get().as_deref(), status.get().as_deref()); view! { <StatusChip label=presentation.label() variant=presentation.variant() icon=None size=StatusChipSize::Compact /> } }}
                 {move || status.get().map(|value| view! { <span class="v2-blossom-phase" role="status">{value}</span> })}
@@ -1340,7 +1672,7 @@ pub fn BlossomMediaUpload(
                 } }}
             </Show>
             {move || error.get().map(|value| view! { <p class="v2-store-alert" role="alert">{value}</p> })}
-            <p class="v2-store-help">"A completed upload stores the file on the Blossom server. It becomes part of the Store Page only when you publish."</p>
+            {(!defer_uploads).then(|| view! { <p class="v2-store-help">"A completed upload stores the file on the Blossom server. It becomes part of the Store Page only when you publish."</p> })}
         </Dialog>
     }
 }
@@ -1372,6 +1704,86 @@ mod tests {
             uploaded: 42,
             was_existing: false,
         }
+    }
+
+    #[test]
+    fn a_picked_file_joins_the_page_as_pending_with_no_address_or_hash() {
+        let item = pending_media_item("hero", &selection("image/png"), "staged-1", "hero".into())
+            .expect("pending item");
+        assert_eq!(
+            arcadestr_core::store_page::pending_media_id(&item.url),
+            Some("staged-1")
+        );
+        assert_eq!(item.sha256, None);
+        assert_eq!(item.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(item.size, Some(42));
+        assert_eq!((item.width, item.height), (Some(1200), Some(600)));
+        // A file the role can't hold, or no staged entry, is never added.
+        assert!(
+            pending_media_item("hero", &selection("video/mp4"), "staged-1", "x".into()).is_none()
+        );
+        assert!(pending_media_item("hero", &selection("image/png"), " ", "x".into()).is_none());
+    }
+
+    #[test]
+    fn an_upload_fills_in_the_pending_item_only_when_it_is_the_picked_file() {
+        let mut pending =
+            pending_media_item("hero", &selection("image/png"), "staged-1", "hero".into())
+                .expect("pending item");
+        pending.alt = Some("Neon skyline".into());
+        let uploaded = uploaded_media_item(&pending, &response("image/png")).expect("uploaded");
+        assert_eq!(uploaded.id, "hero");
+        assert_eq!(uploaded.role, "hero");
+        assert_eq!(uploaded.alt.as_deref(), Some("Neon skyline"));
+        assert_eq!(uploaded.url, "https://cdn.example/hash.png");
+        assert_eq!(uploaded.sha256.as_deref(), Some("abc123"));
+        // Another type, another size, or a response without a hash is not
+        // the file that was picked.
+        assert!(uploaded_media_item(&pending, &response("image/webp")).is_none());
+        let mut resized = response("image/png");
+        resized.size = 43;
+        assert!(uploaded_media_item(&pending, &resized).is_none());
+        let mut unhashed = response("image/png");
+        unhashed.sha256 = String::new();
+        assert!(uploaded_media_item(&pending, &unhashed).is_none());
+    }
+
+    #[test]
+    fn only_pending_items_are_uploaded_on_publish() {
+        let mut draft = StorePageDraft::new("game".into(), Vec::new());
+        draft.content.media.push(
+            pending_media_item("hero", &selection("image/png"), "staged-1", "hero".into())
+                .expect("pending item"),
+        );
+        let mut hosted = draft.content.media[0].clone();
+        hosted.id = "shot".into();
+        hosted.url = "https://cdn.example/shot.png".into();
+        draft.content.media.push(hosted);
+        let ids = pending_media(&draft)
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["hero"]);
+    }
+
+    #[test]
+    fn a_pending_preview_is_found_only_for_a_ready_file() {
+        let previews = PendingMediaPreviews(RwSignal::new(HashMap::from([
+            (
+                "ready".to_string(),
+                PendingPreview::Ready(Some("data:image/png;base64,AA==".into())),
+            ),
+            (
+                "gone".to_string(),
+                PendingPreview::Unavailable("moved".into()),
+            ),
+        ])));
+        assert_eq!(
+            previews.preview("arcadestr-pending:ready").as_deref(),
+            Some("data:image/png;base64,AA==")
+        );
+        assert_eq!(previews.preview("arcadestr-pending:gone"), None);
+        assert_eq!(previews.preview("https://cdn.example/a.png"), None);
     }
 
     fn settings(preferred: Option<&str>, servers: &[(&str, bool)]) -> BlossomServerSettingsDto {

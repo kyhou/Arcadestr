@@ -35,7 +35,9 @@ use crate::tauri_bridge::{
     SelectArchiveRequest,
 };
 use crate::ui_v2::components::aria::aria_bool;
-use crate::ui_v2::components::blossom_media_upload::publisher_hex;
+use crate::ui_v2::components::blossom_media_upload::{
+    publisher_hex, PendingMediaPreviews, PendingPreview,
+};
 use crate::ui_v2::components::{
     Button, ButtonVariant, Dialog, DialogCloseAction, DialogClosePolicy, DialogCloseRequest,
     DialogDismissal, DialogInitialFocus, DialogTone, DialogWidth, GameCard, GameCardPresentation,
@@ -43,6 +45,9 @@ use crate::ui_v2::components::{
 };
 use crate::ui_v2::views::publish::{
     publisher_signer_state, signer_can_publish, PublisherSignerState,
+};
+use crate::ui_v2::views::publish_page::{
+    PageCanvasContext, PageRegion, PublishBuyPanel, PublishPageCanvas,
 };
 use crate::ui_v2::views::store_page_publish::{embedded_readiness, StorePageContentEditor};
 use crate::{AuthContext, GameListing};
@@ -143,16 +148,20 @@ impl HubSection {
     }
 }
 
-/// Tabs of the Store page section, each with the field groups it renders.
-const STORE_PAGE_TABS: [(&str, &str, &[&str]); 7] = [
-    ("description", "Description", &["description"]),
-    ("media", "Media", &["media"]),
-    ("sections", "Feature sections", &["sections"]),
-    ("requirements", "System requirements", &["requirements"]),
-    ("languages", "Languages", &["languages"]),
-    ("accessibility", "Accessibility", &["accessibility"]),
-    ("links", "Links", &["links"]),
-];
+/// The page region a section's problem is fixed in. Listing basics split by
+/// field; Store page problems go to the region owning their field group.
+fn region_for_issue(section: HubSection, message: &str) -> PageRegion {
+    match section {
+        HubSection::Basics if message.starts_with("Title") => PageRegion::Hero,
+        HubSection::Basics if message.starts_with("Summary") => PageRegion::About,
+        HubSection::Basics | HubSection::StorePage => PageRegion::for_store_group(
+            crate::ui_v2::views::store_page_publish::diagnostic_tab(message),
+        ),
+        HubSection::PriceAccess => PageRegion::Price,
+        HubSection::Delivery => PageRegion::Delivery,
+        HubSection::Overview => PageRegion::Hero,
+    }
+}
 
 /// Truthful state of one checklist row. A section is only `Ready` when its
 /// current values validate; having been visited never counts.
@@ -196,14 +205,6 @@ impl SectionStatus {
             Self::Ready => "✓",
             Self::Suggestions => "○",
             Self::NeedsAttention => "!",
-        }
-    }
-
-    fn action(self) -> &'static str {
-        match self {
-            Self::Ready => "Edit >",
-            Self::Suggestions => "Improve >",
-            Self::NeedsAttention => "Fix >",
         }
     }
 }
@@ -937,6 +938,9 @@ fn store_page_problems(page: &StorePageDraft, publisher_hex: &str) -> Vec<String
         return vec!["The active publisher key is invalid.".to_string()];
     };
     let mut page = page.clone();
+    // Pending media uploads when the page is published; check the rest of
+    // the page as it will read then.
+    page.content = arcadestr_core::store_page::with_pending_media_as_uploaded(&page.content);
     if page.presentation_id.trim().is_empty() {
         page.presentation_id = "preview".to_string();
     }
@@ -963,15 +967,13 @@ fn buyer_preview_page(
     page: &StorePageDraft,
     publisher_hex: &str,
     platforms: &[String],
+    previews: &PendingMediaPreviews,
 ) -> Result<crate::models::GameDetailPresentation, String> {
-    use crate::models::{
-        GameDetailPresentation, SafeStorePageHtml, StorePageAccessibility, StorePageDetailSection,
-        StorePageLanguage, StorePageLinks, StorePageMedia, StorePagePlatformRequirements,
-        StorePageRequirementTier,
-    };
     let publisher = nostr::PublicKey::from_hex(publisher_hex)
         .map_err(|_| "The active publisher key is invalid.".to_string())?;
+    let draft = page;
     let mut page = page.clone();
+    page.content = arcadestr_core::store_page::with_pending_media_as_uploaded(&page.content);
     if page.presentation_id.trim().is_empty() {
         page.presentation_id = "preview".to_string();
     }
@@ -989,9 +991,83 @@ fn buyer_preview_page(
     {
         return Err(problem.describe());
     }
-    let content = &params.content;
     let normalized = &validated.normalized;
-    let sanitized = validated.sanitized_content();
+    let mut presentation = detail_presentation(
+        &page.listing_coordinates[0],
+        "draft-preview",
+        &params.content,
+        DetailBasics {
+            title: normalized.title.clone(),
+            summary: normalized.summary.clone(),
+            developer: normalized.developer.clone(),
+            publisher: normalized.publisher.clone(),
+            release_date: normalized.release_date.clone(),
+            genres: normalized.genres.clone(),
+            features: normalized.features.clone(),
+        },
+        validated.sanitized_content(),
+        platforms,
+    );
+    show_local_media(&mut presentation, draft, previews);
+    Ok(presentation)
+}
+
+/// Media not uploaded yet shows from its local preview on this device; no
+/// preview leaves the device or reaches a published event.
+fn show_local_media(
+    presentation: &mut crate::models::GameDetailPresentation,
+    draft: &StorePageDraft,
+    previews: &PendingMediaPreviews,
+) {
+    for media in &mut presentation.media {
+        let Some(item) = draft.content.media.iter().find(|item| item.id == media.id) else {
+            continue;
+        };
+        if arcadestr_core::store_page::pending_media_id(&item.url).is_some() {
+            media.url = previews.preview(&item.url).unwrap_or_default();
+            media.thumbnail_url = None;
+        }
+    }
+}
+
+/// The page with each pending media URL swapped for its local preview, for
+/// on-device display only (the game card preview).
+fn page_with_local_media(page: &StorePageDraft, previews: &PendingMediaPreviews) -> StorePageDraft {
+    let mut page = page.clone();
+    for item in &mut page.content.media {
+        if arcadestr_core::store_page::pending_media_id(&item.url).is_some() {
+            item.url = previews.preview(&item.url).unwrap_or_default();
+        }
+    }
+    page
+}
+
+/// The plain-text page fields a buyer sees, already normalized.
+struct DetailBasics {
+    title: Option<String>,
+    summary: Option<String>,
+    developer: Option<String>,
+    publisher: Option<String>,
+    release_date: Option<String>,
+    genres: Vec<String>,
+    features: Vec<String>,
+}
+
+/// Map sanitized Store Page content to the presentation the buyer page
+/// renders. Requirements only show for platforms the game declares.
+fn detail_presentation(
+    listing_coordinate: &str,
+    event_id: &str,
+    content: &arcadestr_core::store_page::StorePageContentV1,
+    basics: DetailBasics,
+    sanitized: &arcadestr_core::store_page::SanitizedStorePageContent,
+    platforms: &[String],
+) -> crate::models::GameDetailPresentation {
+    use crate::models::{
+        GameDetailPresentation, SafeStorePageHtml, StorePageAccessibility, StorePageDetailSection,
+        StorePageLanguage, StorePageLinks, StorePageMedia, StorePagePlatformRequirements,
+        StorePageRequirementTier,
+    };
     let tier = |tier: &arcadestr_core::store_page::RequirementTier| StorePageRequirementTier {
         os: tier.os.clone(),
         processor: tier.processor.clone(),
@@ -1000,13 +1076,13 @@ fn buyer_preview_page(
         storage: tier.storage.clone(),
         additional: tier.additional.clone(),
     };
-    Ok(GameDetailPresentation {
-        listing_coordinate: page.listing_coordinates[0].clone(),
+    GameDetailPresentation {
+        listing_coordinate: listing_coordinate.to_string(),
         listing_event_id: String::new(),
         store_page_coordinate: String::new(),
-        event_id: "draft-preview".to_string(),
-        title: normalized.title.clone(),
-        summary: normalized.summary.clone(),
+        event_id: event_id.to_string(),
+        title: basics.title,
+        summary: basics.summary,
         description_html: (!sanitized.description_html.as_str().is_empty()).then(|| {
             SafeStorePageHtml::from_backend(sanitized.description_html.as_str().to_string())
         }),
@@ -1034,8 +1110,8 @@ fn buyer_preview_page(
                 layout: section.layout.clone(),
             })
             .collect(),
-        genres: normalized.genres.clone(),
-        features: normalized.features.clone(),
+        genres: basics.genres,
+        features: basics.features,
         languages: content
             .languages
             .clone()
@@ -1075,10 +1151,61 @@ fn buyer_preview_page(
             community: sanitized.links.community.clone(),
             privacy_policy: sanitized.links.privacy_policy.clone(),
         },
-        developer: normalized.developer.clone(),
-        publisher: normalized.publisher.clone(),
-        release_date: normalized.release_date.clone(),
-    })
+        developer: basics.developer,
+        publisher: basics.publisher,
+        release_date: basics.release_date,
+    }
+}
+
+/// The page as it reads right now, for the live editor: the same sanitizer
+/// as publishing, but nothing blocks rendering. A field over its size limit
+/// is left out and returned with the reason, so it can be flagged in place.
+fn live_page_presentation(
+    page: &StorePageDraft,
+    platforms: &[String],
+    previews: &PendingMediaPreviews,
+) -> (crate::models::GameDetailPresentation, Vec<(String, String)>) {
+    let preview = arcadestr_core::store_page::preview_store_page_content(
+        &arcadestr_core::store_page::with_pending_media_as_uploaded(&page.content),
+    );
+    let text = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let list = |values: &Option<Vec<String>>| {
+        values
+            .iter()
+            .flatten()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let basic = &page.content.basic;
+    let mut presentation = detail_presentation(
+        page.listing_coordinates
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default(),
+        "draft-live",
+        &page.content,
+        DetailBasics {
+            title: text(&basic.title),
+            summary: text(&basic.summary),
+            developer: text(&basic.developer),
+            publisher: text(&basic.publisher),
+            release_date: text(&basic.release_date),
+            genres: list(&page.content.discovery.genres),
+            features: list(&page.content.discovery.features),
+        },
+        &preview.content,
+        platforms,
+    );
+    show_local_media(&mut presentation, page, previews);
+    (presentation, preview.omitted)
 }
 
 /// The game card buyers see in the store and search results, built from the
@@ -1285,13 +1412,60 @@ pub(crate) async fn discard_listing_draft(
     let Some(revision) = stored_listing_draft_revision(&state.drafts, &draft_id) else {
         return Ok(());
     };
+    let staged = state
+        .drafts
+        .iter()
+        .find(|draft| draft.draft_id == draft_id)
+        .map(|draft| pending_staged_ids(&draft.payload))
+        .unwrap_or_default();
     crate::tauri_bridge::invoke_delete_publisher_draft(
-        publisher,
+        publisher.clone(),
         draft_id,
         "listing".into(),
         revision,
     )
-    .await
+    .await?;
+    discard_staged_media(&publisher, staged).await;
+    Ok(())
+}
+
+/// Staged ids of the media a saved draft still holds pending, wherever the
+/// draft keeps its store page.
+pub(crate) fn pending_staged_ids(payload: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, ids: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Some(id) = arcadestr_core::store_page::pending_media_id(text) {
+                    if !ids.iter().any(|known| known == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, ids)),
+            serde_json::Value::Object(fields) => fields.values().for_each(|item| walk(item, ids)),
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    walk(payload, &mut ids);
+    ids
+}
+
+/// Forget media that will never be uploaded: removed from its draft, or its
+/// draft discarded. Best effort; anything missed expires on the desktop.
+pub(crate) async fn discard_staged_media(publisher_npub: &str, staged_ids: Vec<String>) {
+    let Some(hex) = publisher_hex(publisher_npub) else {
+        return;
+    };
+    for staged_id in staged_ids {
+        let _ = crate::tauri_bridge::invoke_discard_staged_blossom_media(
+            crate::tauri_bridge::StagedBlossomMediaRequest {
+                staged_id,
+                expected_publisher_hex: hex.clone(),
+            },
+        )
+        .await;
+    }
 }
 
 fn stored_listing_draft_revision(
@@ -3021,27 +3195,57 @@ mod tests {
     }
 
     #[test]
-    fn store_page_tabs_cover_every_store_page_group_once() {
-        let mut groups = STORE_PAGE_TABS
-            .iter()
-            .flat_map(|(_, _, groups)| groups.iter().copied())
-            .collect::<Vec<_>>();
-        groups.sort_unstable();
+    fn a_discarded_draft_releases_only_its_pending_media() {
+        let payload = serde_json::json!({
+            "title": "Overdrain",
+            "store_page": { "content": { "media": [
+                { "id": "hero", "url": "arcadestr-pending:staged-1" },
+                { "id": "shot", "url": "https://cdn.example/shot.png" },
+                { "id": "shot-2", "url": "arcadestr-pending:staged-2" },
+                { "id": "copy", "url": "arcadestr-pending:staged-1" }
+            ]}},
+            "notes": ["arcadestr-pending:"]
+        });
+        assert_eq!(pending_staged_ids(&payload), ["staged-1", "staged-2"]);
+        assert!(pending_staged_ids(&serde_json::json!({ "title": "x" })).is_empty());
+    }
+
+    #[test]
+    fn every_problem_opens_the_page_region_that_fixes_it() {
         assert_eq!(
-            groups,
-            [
-                "accessibility",
-                "description",
-                "languages",
-                "links",
-                "media",
-                "requirements",
-                "sections"
-            ]
+            region_for_issue(HubSection::Basics, "Title is required"),
+            PageRegion::Hero
         );
-        for (id, _, groups) in STORE_PAGE_TABS {
-            assert_eq!(groups, [id]);
-        }
+        assert_eq!(
+            region_for_issue(HubSection::Basics, "Summary is required"),
+            PageRegion::About
+        );
+        assert_eq!(
+            region_for_issue(HubSection::Basics, "The release date is invalid"),
+            PageRegion::Details
+        );
+        assert_eq!(
+            region_for_issue(HubSection::StorePage, "The media item ‘hero’ needs a URL"),
+            PageRegion::Gallery
+        );
+        assert_eq!(
+            region_for_issue(
+                HubSection::StorePage,
+                "Add requirements for linked platforms"
+            ),
+            PageRegion::Requirements
+        );
+        assert_eq!(
+            region_for_issue(
+                HubSection::PriceAccess,
+                "Lightning address is required when paid purchase is enabled"
+            ),
+            PageRegion::Price
+        );
+        assert_eq!(
+            region_for_issue(HubSection::Delivery, "Choose a file for every build"),
+            PageRegion::Delivery
+        );
     }
 
     #[test]
@@ -3764,6 +3968,7 @@ mod buyer_preview_tests {
             &page("**Fast** cars <script>alert(1)</script>"),
             PUBLISHER_HEX,
             &[],
+            &PendingMediaPreviews::new(),
         )
         .expect("previewable page");
         assert_eq!(preview.title.as_deref(), Some("Neon Drifter"));
@@ -3787,8 +3992,13 @@ mod buyer_preview_tests {
                 ..Default::default()
             });
         }
-        let preview = buyer_preview_page(&draft, PUBLISHER_HEX, &["linux-x86_64".to_string()])
-            .expect("previewable page");
+        let preview = buyer_preview_page(
+            &draft,
+            PUBLISHER_HEX,
+            &["linux-x86_64".to_string()],
+            &PendingMediaPreviews::new(),
+        )
+        .expect("previewable page");
         assert_eq!(preview.requirements.len(), 1);
         assert_eq!(preview.requirements[0].platform, "linux-x86_64");
     }
@@ -3818,7 +4028,8 @@ mod buyer_preview_tests {
                 width: None,
                 height: None,
             });
-        let preview = buyer_preview_page(&draft, PUBLISHER_HEX, &[]).expect("page");
+        let preview = buyer_preview_page(&draft, PUBLISHER_HEX, &[], &PendingMediaPreviews::new())
+            .expect("page");
         let (listing, card) = buyer_preview_card(
             &npub,
             " Neon Drifter ",
@@ -3839,11 +4050,65 @@ mod buyer_preview_tests {
         );
     }
 
+    fn pending_capsule(staged_id: &str) -> arcadestr_core::store_page::StorePageMediaItem {
+        arcadestr_core::store_page::StorePageMediaItem {
+            id: "capsule".into(),
+            media_type: "image".into(),
+            role: "capsule".into(),
+            url: arcadestr_core::store_page::pending_media_url(staged_id),
+            sha256: None,
+            mime_type: Some("image/png".into()),
+            size: Some(42),
+            thumbnail_url: None,
+            alt: None,
+            caption: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn media_not_uploaded_yet_previews_from_this_device_and_blocks_nothing() {
+        let mut draft = page("");
+        draft.content.media.push(pending_capsule("staged-1"));
+        let previews = PendingMediaPreviews::new();
+        previews.0.update(|items| {
+            items.insert(
+                "staged-1".into(),
+                PendingPreview::Ready(Some("data:image/png;base64,AA==".into())),
+            );
+        });
+        assert_eq!(
+            store_page_problems(&draft, PUBLISHER_HEX),
+            Vec::<String>::new()
+        );
+        let preview = buyer_preview_page(&draft, PUBLISHER_HEX, &[], &previews).expect("page");
+        assert_eq!(preview.media.len(), 1);
+        assert_eq!(preview.media[0].url, "data:image/png;base64,AA==");
+        let (live, omitted) = live_page_presentation(&draft, &[], &previews);
+        assert!(omitted.is_empty());
+        assert_eq!(live.media[0].url, "data:image/png;base64,AA==");
+        // The stand-in used for checking never shows up anywhere.
+        assert!(!format!("{preview:?}{live:?}").contains("pending.invalid"));
+    }
+
+    #[test]
+    fn a_pending_file_without_a_local_preview_shows_no_address_at_all() {
+        let mut draft = page("");
+        draft.content.media.push(pending_capsule("staged-2"));
+        let (live, _) = live_page_presentation(&draft, &[], &PendingMediaPreviews::new());
+        assert_eq!(live.media[0].url, "");
+        let local = page_with_local_media(&draft, &PendingMediaPreviews::new());
+        assert_eq!(local.content.media[0].url, "");
+    }
+
     #[test]
     fn a_store_page_that_would_be_rejected_has_no_preview() {
         let mut draft = page("");
         draft.content.links.website = Some("http://not-https.test".into());
-        assert!(buyer_preview_page(&draft, PUBLISHER_HEX, &[]).is_err());
+        assert!(
+            buyer_preview_page(&draft, PUBLISHER_HEX, &[], &PendingMediaPreviews::new()).is_err()
+        );
     }
 
     #[test]
@@ -4476,6 +4741,11 @@ pub fn PublishView(
     // editor: the listing images are derived from it at publication, and the
     // page itself is published in the same operation.
     let store_page_draft = RwSignal::new(StorePageDraft::new(String::new(), Vec::new()));
+    // Media added to the page uploads only when it is published. Until then
+    // it lives on this device: its previews are kept here, by staged id.
+    let pending_previews = PendingMediaPreviews::new();
+    provide_context(pending_previews);
+    let uploading_media = RwSignal::new(false);
     let store_page_baseline = RwSignal::new(store_page_draft.get_untracked());
     // `None` while an existing game's page loads; publishing waits for it so
     // the listing images are never derived from an empty page.
@@ -4486,6 +4756,80 @@ pub fn PublishView(
     let store_page_diagnostics = RwSignal::new(Vec::<String>::new());
     let store_page_form_error = RwSignal::new(None::<String>);
     let store_page_upload_generation = RwSignal::new(0_u64);
+    // A draft reopened after a restart still holds its pending media: find
+    // each file again to show it, or flag it when it moved or changed.
+    let restore_attempted = StoredValue::new(std::collections::HashSet::<String>::new());
+    Effect::new(move |_| {
+        let staged_ids = store_page_draft.with(|page| {
+            page.content
+                .media
+                .iter()
+                .filter_map(|item| arcadestr_core::store_page::pending_media_id(&item.url))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+        let Some(hex) = auth.npub.get().as_deref().and_then(publisher_hex) else {
+            return;
+        };
+        for staged_id in staged_ids {
+            let known = pending_previews
+                .0
+                .with_untracked(|items| items.contains_key(&staged_id))
+                || restore_attempted.with_value(|attempted| attempted.contains(&staged_id));
+            if known {
+                continue;
+            }
+            restore_attempted.update_value(|attempted| {
+                attempted.insert(staged_id.clone());
+            });
+            let hex = hex.clone();
+            spawn_local(async move {
+                let request = crate::tauri_bridge::StagedBlossomMediaRequest {
+                    staged_id: staged_id.clone(),
+                    expected_publisher_hex: hex.clone(),
+                };
+                let entry = match crate::tauri_bridge::invoke_restore_blossom_media(request).await {
+                    Ok(selection) => {
+                        let preview = selection.preview_data_url.clone();
+                        // Only the preview is needed now; publishing selects
+                        // the file again right before uploading it.
+                        let _ = crate::tauri_bridge::invoke_discard_blossom_media_selection(
+                            crate::tauri_bridge::DiscardBlossomMediaRequest {
+                                selection_id: selection.selection_id,
+                                expected_publisher_hex: hex,
+                            },
+                        )
+                        .await;
+                        PendingPreview::Ready(preview)
+                    }
+                    Err(error) => PendingPreview::Unavailable(
+                        crate::ui_v2::components::blossom_media_upload::stable_error_message(
+                            &error.code,
+                        )
+                        .to_string(),
+                    ),
+                };
+                let _ = pending_previews.0.try_update(|items| {
+                    items.insert(staged_id, entry);
+                });
+            });
+        }
+    });
+    // Pending media whose file can't be found anymore blocks publishing, on
+    // the region that holds it.
+    let unavailable_media = move || -> Option<String> {
+        store_page_draft.with(|page| {
+            page.content.media.iter().find_map(|item| {
+                let staged_id = arcadestr_core::store_page::pending_media_id(&item.url)?;
+                pending_previews.0.with(|items| match items.get(staged_id) {
+                    Some(PendingPreview::Unavailable(reason)) => {
+                        Some(format!("Media ‘{}’: {reason}", item.id))
+                    }
+                    _ => None,
+                })
+            })
+        })
+    };
     // The store page is published and the game already points to it, so a
     // store-page-only edit can be published without touching the game.
     let store_page_linked = RwSignal::new(false);
@@ -4593,6 +4937,30 @@ pub fn PublishView(
             .unwrap_or_default(),
     );
     let acquisition_kind = RwSignal::new(acquisition_kind(&initial_acquisition));
+    // A paid game is paid to the Lightning address on the account's Nostr
+    // profile unless the publisher enters another. It is only filled in while
+    // the field is empty and untouched: a value the publisher typed, or
+    // cleared on purpose, is never replaced. A restored draft without one
+    // gets it too, since the check runs again whenever the field is empty.
+    let lud16_touched = RwSignal::new(false);
+    let profile_lud16 = Signal::derive(move || {
+        auth.profile
+            .get()
+            .and_then(|profile| profile.lud16)
+            .map(|address| address.trim().to_string())
+            .filter(|address| !address.is_empty())
+    });
+    Effect::new(move |_| {
+        if acquisition_kind.get() != AcquisitionKind::Gated
+            || lud16_touched.get()
+            || !lud16.with(|value| value.trim().is_empty())
+        {
+            return;
+        }
+        if let Some(address) = profile_lud16.get() {
+            lud16.set(address);
+        }
+    });
     let acquisition_starts_at = RwSignal::new(match &initial_acquisition {
         AcquisitionPolicy::TimedAccess { starts_at, .. } => datetime_local_value(*starts_at),
         _ => String::new(),
@@ -4692,6 +5060,15 @@ pub fn PublishView(
     } else {
         HubSection::Basics
     }));
+    // The page is the editor: the region whose fields are open in place, and
+    // whether the page is shown exactly as buyers get it.
+    let editing_region = RwSignal::new(match initial_section {
+        Some(HubSection::Basics) => Some(PageRegion::Hero),
+        Some(HubSection::PriceAccess) => Some(PageRegion::Price),
+        None if !(editing || restoring_draft) => Some(PageRegion::Hero),
+        _ => None,
+    });
+    let buyer_view = RwSignal::new(false);
     let can_exit = on_back.is_some();
     // The build whose editor is open inside Delivery & builds; `None` shows
     // the build list. Opening any section starts from its top level.
@@ -4703,21 +5080,49 @@ pub fn PublishView(
             window.scroll_to_with_x_and_y(0.0, 0.0);
         }
     };
-    // Open a section and bring its first problem into view, so "Fix >" lands
-    // on the field to change instead of the top of a long form.
-    let focus_problem = move |section: HubSection| {
-        open_section(section);
-        after_delay(80, move || {
+    // Open a page region in place and bring it into view. Regions set
+    // elsewhere (platforms, delivery) open the Delivery & builds settings.
+    let open_region = move |region: PageRegion| {
+        if region.opens_settings() {
+            editing_region.set(None);
+            open_section(HubSection::Delivery);
+            return;
+        }
+        current_section.set(HubSection::Overview);
+        editing_build.set(None);
+        buyer_view.set(false);
+        editing_region.set(Some(region));
+        after_delay(40, move || {
+            if let Some(element) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id(region.dom_id()))
+            {
+                element.scroll_into_view_with_bool(true);
+            }
+        });
+    };
+    // Open where a problem lives and bring its first problem into view, so
+    // "Fix >" lands on the field to change instead of the top of the page.
+    let focus_problem = move |section: HubSection, message: String| {
+        let region = region_for_issue(section, &message);
+        let root = if region.opens_settings() {
+            HubSection::Delivery.dom_id()
+        } else {
+            region.dom_id()
+        };
+        open_region(region);
+        after_delay(120, move || {
             let Some(document) = web_sys::window().and_then(|window| window.document()) else {
                 return;
             };
-            let root = format!("#{}", section.dom_id());
+            let root = format!("#{root}");
             // Prefer the control to change; fall back to the message about it.
             let element = [
                 format!("{root} [aria-invalid=\"true\"]:not([disabled])"),
                 format!("{root} .v2-hub-build-row-attention:not([disabled])"),
                 format!("{root} .v2-create-inline-error"),
                 format!("{root} .v2-hub-section-issue"),
+                format!("{root} .v2-page-region-issue"),
             ]
             .iter()
             .find_map(|selector| document.query_selector(selector).ok().flatten());
@@ -5195,7 +5600,10 @@ pub fn PublishView(
             HubSection::StorePage => match store_page_status.get() {
                 None => Err("The store page is still loading.".into()),
                 Some(Err(error)) => Err(format!("The store page did not load: {error}")),
-                Some(Ok(())) => store_page_blocker(HubSection::StorePage),
+                Some(Ok(())) => match unavailable_media() {
+                    Some(problem) => Err(problem),
+                    None => store_page_blocker(HubSection::StorePage),
+                },
             },
             HubSection::PriceAccess => {
                 price_for_acquisition(acquisition_kind.get(), &price_input.get(), &lud16.get())
@@ -6026,12 +6434,7 @@ pub fn PublishView(
                 return;
             }
             Err(PublishBlocked::StorePage(problem)) => {
-                let tab = crate::ui_v2::views::store_page_publish::diagnostic_tab(&problem);
-                let section = HubSection::for_store_page_group(tab);
-                if section == HubSection::StorePage {
-                    store_page_tab.set(tab);
-                }
-                current_section.set(section);
+                open_region(region_for_issue(HubSection::StorePage, &problem));
                 error_message.set(Some(format!("Store page: {problem}")));
                 return;
             }
@@ -6370,6 +6773,23 @@ pub fn PublishView(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
+                    // Media added since the last autosave isn't in the stored
+                    // draft that was just discarded.
+                    let staged = store_page_draft
+                        .try_with_untracked(|page| {
+                            crate::ui_v2::components::blossom_media_upload::pending_media(page)
+                                .iter()
+                                .filter_map(|item| {
+                                    arcadestr_core::store_page::pending_media_id(&item.url)
+                                        .map(str::to_string)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let staged_publisher = publisher.clone();
+                    spawn_local(async move {
+                        discard_staged_media(&staged_publisher, staged).await;
+                    });
                     discard_selections(selections, publisher);
                     crate::ui_v2::components::set_publish_game_dirty(false);
                     let _ = discard_open.try_set(false);
@@ -6577,86 +6997,229 @@ pub fn PublishView(
             publish_draft.with(|state| state.active_build == *row && state.build(*row).is_some())
         })
     });
-    let section_summary = move |section: HubSection| -> String {
-        match section {
-            HubSection::Overview => String::new(),
-            HubSection::Basics => {
-                let tags = parse_csv_values(&tag_input.get()).len();
-                format!(
-                    "{} · {}",
-                    header_title(),
-                    match tags {
-                        0 => "no tags".to_string(),
-                        1 => "1 tag".to_string(),
-                        count => format!("{count} tags"),
-                    }
-                )
-            }
-            HubSection::StorePage => {
-                let page = store_page_draft.get();
-                let media = page.content.media.len();
-                let has_description = !page.content.description_markdown.trim().is_empty();
-                format!(
-                    "{} · {}",
-                    if has_description {
-                        "Description written"
+    // The page as buyers will see it, rebuilt live from every edit.
+    let page_platforms =
+        Memo::new(move |_| parse_platform_tags(&platforms_input.get()).unwrap_or_default());
+    let live_page = Memo::new(move |_| {
+        let page = synced_store_page(
+            store_page_draft.get(),
+            &title.get(),
+            &description.get(),
+            &tag_input.get(),
+        );
+        live_page_presentation(&page, &page_platforms.get(), &pending_previews)
+    });
+    // Every blocking problem, plus fields the live page had to leave out,
+    // placed on the region that fixes it.
+    let page_issues = Signal::derive(move || {
+        let mut issues = blocking_issues()
+            .into_iter()
+            .map(|(section, message)| (region_for_issue(section, &message), message))
+            .collect::<Vec<_>>();
+        issues.extend(live_page.with(|(_, omitted)| {
+            omitted
+                .iter()
+                .map(|(field, reason)| {
+                    let region = if field.starts_with("sections") {
+                        PageRegion::Sections
                     } else {
-                        "No description yet"
-                    },
-                    match media {
-                        0 => "no images or videos".to_string(),
-                        1 => "1 image or video".to_string(),
-                        count => format!("{count} images and videos"),
-                    }
-                )
-            }
-            HubSection::PriceAccess => match acquisition_kind.get() {
-                AcquisitionKind::Gated => {
-                    let price = price_input.get();
-                    if price.trim().is_empty() {
-                        "Paid · no price set yet".to_string()
-                    } else {
-                        format!("Paid · {} sats", price.trim())
-                    }
-                }
-                AcquisitionKind::Public => "Free".to_string(),
-                AcquisitionKind::TimedAccess => "Free for a limited time".to_string(),
-            },
-            HubSection::Delivery => match current_delivery() {
-                None => "Not chosen yet".to_string(),
-                Some(choice) if choice.uses_build() => {
-                    let version = version.get();
-                    let (total, ready) = publish_draft.with(|state| {
-                        let ready = state
-                            .builds
-                            .iter()
-                            .filter(|build| {
-                                state.build_status(build.draft.row_id)
-                                    == Some(crate::publish_state::BuildStatus::Ready)
-                            })
-                            .count();
-                        (state.builds.len(), ready)
-                    });
-                    let build = match (total, ready) {
-                        (1, 1) => "1 build ready".to_string(),
-                        (1, _) => "1 build, not ready".to_string(),
-                        (total, ready) => format!("{ready} of {total} builds ready"),
+                        PageRegion::Description
                     };
-                    if version.trim().is_empty() {
-                        format!("{} · {build}", choice.title())
-                    } else {
-                        format!("{} · v{} · {build}", choice.title(), version.trim())
-                    }
-                }
-                Some(choice) => choice.title().to_string(),
-            },
+                    (region, format!("Not shown: {reason}"))
+                })
+                .collect::<Vec<_>>()
+        }));
+        issues
+    });
+    let page_suggestions = Signal::derive(move || {
+        section_suggestions(HubSection::StorePage)
+            .into_iter()
+            .map(|message| (region_for_issue(HubSection::StorePage, &message), message))
+            .collect::<Vec<_>>()
+    });
+    let page_publisher_label = Signal::derive(move || {
+        auth.npub
+            .get()
+            .map(|npub| {
+                let short = npub.chars().take(16).collect::<String>();
+                format!("{short}…")
+            })
+            .unwrap_or_else(|| "You".to_string())
+    });
+    let price_text = Signal::derive(move || match acquisition_kind.get() {
+        AcquisitionKind::Gated => {
+            let price = price_input.get();
+            if price.trim().is_empty() {
+                "Price not set".to_string()
+            } else {
+                format!("{} sats", price.trim())
+            }
         }
+        AcquisitionKind::Public => "Free".to_string(),
+        AcquisitionKind::TimedAccess => "Free for a limited time".to_string(),
+    });
+    let price_note = Signal::derive(move || match acquisition_kind.get() {
+        AcquisitionKind::Gated => "Players pay once and keep the game.".to_string(),
+        AcquisitionKind::Public => "Anyone can get the game at no cost.".to_string(),
+        AcquisitionKind::TimedAccess => format!(
+            "Free from {} to {} (your local time). Anyone who claims it keeps it.",
+            acquisition_starts_at.get(),
+            acquisition_ends_at.get()
+        ),
+    });
+    let price_action = Signal::derive(move || match acquisition_kind.get() {
+        AcquisitionKind::Gated => {
+            let price = price_input.get();
+            if price.trim().is_empty() {
+                "Buy".to_string()
+            } else {
+                format!("Buy · {} sats", price.trim())
+            }
+        }
+        AcquisitionKind::Public => "Get for free".to_string(),
+        AcquisitionKind::TimedAccess => "Claim for free".to_string(),
+    });
+    let delivery_text = Signal::derive(move || match current_delivery() {
+        None => "Not chosen yet".to_string(),
+        Some(choice) if choice.uses_build() => {
+            let version = version.get();
+            if version.trim().is_empty() {
+                choice.title().to_string()
+            } else {
+                format!("{} · v{}", choice.title(), version.trim())
+            }
+        }
+        Some(choice) => choice.title().to_string(),
+    });
+    // The fields of one region, opened in place on the page.
+    let region_editor = UnsyncCallback::new(move |region: PageRegion| -> AnyView {
+        match region {
+            PageRegion::Hero => view! {
+                <div class="v2-create-fields">
+                    <div>
+                        <label for="publish-title" class="v2-create-field-label">"Title (required)"</label>
+                        <input id="publish-title" required=true class="v2-input" placeholder="Neon Drifter"
+                            aria-invalid=move || aria_bool(title.get().trim().is_empty())
+                            prop:value={move || title.get()} on:input:target=move |ev| title.set(ev.target().value()) disabled={move || is_publishing.get()} />
+                    </div>
+                    <p class="v2-create-help">"The cover is the hero image below. Add or change it with the media buttons."</p>
+                </div>
+                {store_page_step(&["media"])}
+            }.into_any(),
+            PageRegion::About => view! {
+                <div class="v2-create-fields">
+                    <div>
+                        <label for="publish-description" class="v2-create-field-label">"Summary (required)"</label>
+                        <textarea id="publish-description" required=true class="v2-input" rows=3 aria-describedby="publish-description-help" placeholder="One or two sentences about your game."
+                            aria-invalid=move || aria_bool(description.get().trim().is_empty())
+                            prop:value={move || description.get()} on:input:target=move |ev| description.set(ev.target().value()) disabled={move || is_publishing.get()} />
+                        <p id="publish-description-help" class="v2-create-help">"Shown on game cards and at the top of your store page."</p>
+                    </div>
+                    <div>
+                        <label for="publish-tag-choice" class="v2-create-field-label">"Tags"</label>
+                        <select id="publish-tag-choice" aria-describedby="publish-tags-help" class="v2-input" prop:value=move || tag_choice.get() on:change:target=move |ev| {
+                            let selected = ev.target().value();
+                            tag_input.update(|input| *input = add_game_tag(input, &selected));
+                            tag_choice.set(String::new());
+                        } disabled=move || is_publishing.get()>
+                            <option value="">"Add a tag..."</option>
+                            {AVAILABLE_GAME_TAGS.into_iter().map(|tag| view! {
+                                <option value=tag disabled=move || parse_csv_values(&tag_input.get()).iter().any(|selected| selected.eq_ignore_ascii_case(tag))>{tag}</option>
+                            }).collect_view()}
+                        </select>
+                        <div class="v2-create-chip-row">
+                            {move || parse_csv_values(&tag_input.get()).into_iter().map(|tag| {
+                                let tag_to_remove = tag.clone();
+                                view! {
+                                    <span class="v2-create-chip">
+                                        {tag}
+                                        <button type="button" class="v2-create-chip-remove" aria-label=format!("Remove {tag_to_remove}") on:click=move |_| tag_input.update(|input| *input = remove_game_tag(input, &tag_to_remove)) disabled=move || is_publishing.get()>"Remove"</button>
+                                    </span>
+                                }
+                            }).collect_view()}
+                        </div>
+                        <label for="publish-tags" class="v2-create-field-label">"Custom tags"</label>
+                        <input id="publish-tags" aria-describedby="publish-tags-help" class="v2-input" placeholder="Add comma-separated custom tags" prop:value={move || tag_input.get()} on:input:target=move |ev| tag_input.set(ev.target().value()) disabled={move || is_publishing.get()} />
+                        <p id="publish-tags-help" class="v2-create-help">"Choose common tags above or enter additional comma-separated tags."</p>
+                    </div>
+                </div>
+            }.into_any(),
+            PageRegion::Price => view! {
+                <div class="v2-create-fields">
+                    <div class="v2-hub-choice-grid" role="radiogroup" aria-label="How players get access">
+                        {[
+                            (AcquisitionKind::Gated, "Paid", "Players pay once to own the game. Payments go to your Lightning address."),
+                            (AcquisitionKind::Public, "Free", "Anyone can get the game at no cost."),
+                            (AcquisitionKind::TimedAccess, "Free for a limited time", "Anyone can get the game at no cost between the times you choose."),
+                        ].into_iter().map(|(kind, title_text, help)| {
+                            let selected = move || acquisition_kind.get() == kind;
+                            view! {
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked=move || aria_bool(selected())
+                                    class=move || if selected() { "v2-create-mode-option v2-create-mode-selected" } else { "v2-create-mode-option" }
+                                    disabled=move || is_publishing.get()
+                                    on:click=move |_| acquisition_kind.set(kind)
+                                >
+                                    <span class=move || if selected() { "v2-create-mode-title v2-create-mode-title-active" } else { "v2-create-mode-title" }>{title_text}</span>
+                                    <span class="v2-create-help">{help}</span>
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
+                    <Show when=move || acquisition_kind.get() == AcquisitionKind::Gated>
+                        <div class="v2-hub-field">
+                            <label for="publish-price" class="v2-create-field-label">"Price in sats"</label>
+                            <input id="publish-price" required=true class="v2-input" type="number" min=1 step=1 placeholder="5000"
+                                aria-invalid=move || if price_for_acquisition(AcquisitionKind::Gated, &price_input.get(), "x@y.z").is_err() { "true" } else { "false" }
+                                prop:value={move || price_input.get()} on:input:target=move |ev| price_input.set(ev.target().value()) disabled=move || is_publishing.get() />
+                        </div>
+                        <div class="v2-hub-field">
+                            <label for="publish-lud16" class="v2-create-field-label">"Lightning address"</label>
+                            <input id="publish-lud16" required=true class="v2-input" placeholder="you@example.com" aria-describedby="publish-lud16-help"
+                                aria-invalid=move || if price_for_acquisition(AcquisitionKind::Gated, "1", &lud16.get()).is_err() { "true" } else { "false" }
+                                prop:value={move || lud16.get()} on:input:target=move |ev| { lud16_touched.set(true); lud16.set(ev.target().value()); } disabled=move || is_publishing.get() />
+                            <p id="publish-lud16-help" class="v2-create-help">{move || {
+                                let current = lud16.get();
+                                match profile_lud16.get() {
+                                    Some(profile) if profile == current.trim() => "From your Nostr profile. Payments for this game go here; change it to use another address.".to_string(),
+                                    Some(_) => "Payments for this game go here instead of the address on your Nostr profile.".to_string(),
+                                    None => "Where payments for this game are sent. Add a Lightning address to your Nostr profile to fill this in automatically.".to_string(),
+                                }
+                            }}</p>
+                        </div>
+                    </Show>
+                    <Show when=move || matches!(acquisition_kind.get(), AcquisitionKind::TimedAccess)>
+                        <DateTimeRangePicker
+                            starts_at=Signal::derive(move || acquisition_starts_at.get())
+                            ends_at=Signal::derive(move || acquisition_ends_at.get())
+                            on_starts_at=Callback::new(move |value| acquisition_starts_at.set(value))
+                            on_ends_at=Callback::new(move |value| acquisition_ends_at.set(value))
+                            disabled=Signal::derive(move || is_publishing.get())
+                        />
+                        <p class="v2-create-help">"Times use your local timezone."</p>
+                    </Show>
+                </div>
+            }.into_any(),
+            PageRegion::Compatibility | PageRegion::Delivery => ().into_any(),
+            other => store_page_step(other.store_groups()).into_any(),
+        }
+    });
+    let page_context = PageCanvasContext {
+        editing: editing_region,
+        buyer_view,
+        issues: page_issues,
+        suggestions: page_suggestions,
+        editor: region_editor,
+        on_open: Callback::new(move |region: PageRegion| open_region(region)),
     };
     let is_dirty_for_button = is_dirty.clone();
     let is_dirty_for_hint = is_dirty.clone();
     let publish_disabled = Signal::derive(move || {
         is_hashing.get()
             || is_publishing.get()
+            || uploading_media.get()
             || !can_publish_now.get()
             // A live game with nothing new to publish has nothing to update,
             // unless an earlier attempt needs finishing.
@@ -6665,7 +7228,9 @@ pub fn PublishView(
                 && matches!(phase(), PublicationPhase::Idle | PublicationPhase::Published))
     });
     let publish_label = move || {
-        if is_publishing.get() {
+        if uploading_media.get() {
+            "Uploading images…"
+        } else if is_publishing.get() {
             "Publishing…"
         } else if editing {
             "Publish changes"
@@ -6696,7 +7261,7 @@ pub fn PublishView(
             &description.get(),
             &tag_input.get(),
         );
-        let presentation = buyer_preview_page(&page, &hex, &platforms)?;
+        let presentation = buyer_preview_page(&page, &hex, &platforms, &pending_previews)?;
         let kind = acquisition_kind.get();
         let price = price_for_acquisition(kind, &price_input.get(), &lud16.get()).unwrap_or(0);
         let policy = acquisition_policy_from_form(
@@ -6719,7 +7284,9 @@ pub fn PublishView(
             price,
             &policy,
             &presentation,
-            arcadestr_core::store_page_seed::listing_images_from_media(&page.content.media),
+            arcadestr_core::store_page_seed::listing_images_from_media(
+                &page_with_local_media(&page, &pending_previews).content.media,
+            ),
             &platforms,
         );
         Ok((presentation, card, price_text))
@@ -6753,9 +7320,7 @@ pub fn PublishView(
             &tag_input.get_untracked(),
         );
         if let Some(problem) = store_page_problems(&page, &hex).into_iter().next() {
-            let tab = crate::ui_v2::views::store_page_publish::diagnostic_tab(&problem);
-            store_page_tab.set(tab);
-            current_section.set(HubSection::StorePage);
+            open_region(region_for_issue(HubSection::StorePage, &problem));
             error_message.set(Some(format!("Store page: {problem}")));
             return;
         }
@@ -6846,12 +7411,90 @@ pub fn PublishView(
     });
     let publish_scope_for_confirm = publish_scope.clone();
     let publish_scope_for_preview = publish_scope.clone();
+    let media_upload_auth = auth.clone();
     let confirm_publish = Callback::new(move |()| {
         preview_open.set(false);
-        match untrack(|| publish_scope_for_confirm()) {
+        let scope = untrack(|| publish_scope_for_confirm());
+        let publish = move || match scope {
             UpdateScope::StorePageOnly => publish_store_page_only.run(()),
             UpdateScope::FullGame => on_submit.run(()),
+        };
+        // Media added to the page uploads now, before anything is signed. If
+        // any file fails, nothing is published and finished files stay
+        // uploaded, so trying again only uploads what is left.
+        let pending = store_page_draft
+            .with_untracked(crate::ui_v2::components::blossom_media_upload::pending_media);
+        if pending.is_empty() {
+            publish();
+            return;
         }
+        if uploading_media.get_untracked() || is_publishing.get_untracked() {
+            return;
+        }
+        let Some(hex) = media_upload_auth
+            .npub
+            .get_untracked()
+            .as_deref()
+            .and_then(publisher_hex)
+        else {
+            error_message.set(Some("Sign in before publishing.".into()));
+            return;
+        };
+        uploading_media.set(true);
+        error_message.set(None);
+        publication_state.set(PublicationState {
+            outcome: PublicationOutcome::Publishing,
+            message: Some("Uploading your images…".into()),
+            ..PublicationState::default()
+        });
+        spawn_local(async move {
+            let result = crate::ui_v2::components::blossom_media_upload::upload_pending_media(
+                &hex,
+                pending,
+                move |current, total| {
+                    let _ = publication_state.try_update(|state| {
+                        state.message = Some(if total == 1 {
+                            "Uploading your image…".to_string()
+                        } else {
+                            format!("Uploading image {current} of {total}…")
+                        });
+                    });
+                },
+                move |uploaded| {
+                    // The editor treats a changed URL as a hand edit and
+                    // drops its integrity data, unless the change is marked
+                    // as coming from an upload.
+                    let _ = store_page_upload_generation
+                        .try_update(|generation| *generation = generation.wrapping_add(1));
+                    let _ = store_page_draft.try_update(|page| {
+                        if let Some(item) = page
+                            .content
+                            .media
+                            .iter_mut()
+                            .find(|item| item.id == uploaded.id)
+                        {
+                            *item = uploaded;
+                        }
+                    });
+                },
+            )
+            .await;
+            let _ = uploading_media.try_set(false);
+            match result {
+                Ok(()) => {
+                    publication_state.set(PublicationState::default());
+                    publish();
+                }
+                Err(message) => {
+                    publication_state.set(PublicationState {
+                        outcome: PublicationOutcome::Failed,
+                        listing_published: false,
+                        message: Some(format!("{message} Nothing was published.")),
+                    });
+                    error_message.set(Some(message));
+                }
+            }
+        });
     });
     let leave = move || {
         if let Some(on_back) = on_back {
@@ -6897,13 +7540,20 @@ pub fn PublishView(
                         <button
                             type="button"
                             class="v2-hub-crumb"
-                            aria-current=move || (current_section.get() == HubSection::Overview).then_some("page")
-                            on:click=move |_| open_section(HubSection::Overview)
+                            aria-current=move || (current_section.get() != HubSection::Delivery && editing_region.get().is_none()).then_some("page")
+                            on:click=move |_| { editing_region.set(None); open_section(HubSection::Overview); }
                         >{header_title}</button>
                     </li>
-                    {move || (current_section.get() != HubSection::Overview).then(|| view! {
-                        <li><span class="v2-hub-crumb-current" aria-current="page">{current_section.get().title()}</span></li>
-                    })}
+                    {move || {
+                        let current = if current_section.get() == HubSection::Delivery {
+                            Some(HubSection::Delivery.title())
+                        } else {
+                            editing_region.get().map(PageRegion::label)
+                        };
+                        current.map(|label| view! {
+                            <li><span class="v2-hub-crumb-current" aria-current="page">{label}</span></li>
+                        })
+                    }}
                 </ol>
             </nav>
 
@@ -7130,167 +7780,81 @@ pub fn PublishView(
             </Dialog>
 
             <div class="v2-hub-layout">
-            <nav class="v2-hub-nav" aria-label="Game sections">
+            <nav class="v2-hub-nav" aria-label="Store page outline">
+                <p class="v2-hub-nav-heading">"Store page"</p>
                 <ol>
-                    {[HubSection::Overview].into_iter().chain(HubSection::EDITABLE).map(|section| {
-                        let status = move || section_status(&validate_section(section), section_suggestions(section).len());
+                    {PageRegion::OUTLINE.into_iter().filter(|region| !region.opens_settings()).map(|region| {
+                        let has_issue = move || page_issues.with(|issues| issues.iter().any(|(owner, _)| *owner == region));
+                        let has_suggestion = move || page_suggestions.with(|items| items.iter().any(|(owner, _)| *owner == region));
+                        let status_class = move || if has_issue() { "v2-hub-row-attention" } else if has_suggestion() { "v2-hub-row-suggestions" } else { "v2-hub-row-ready" };
+                        let active = move || current_section.get() != HubSection::Delivery && editing_region.get() == Some(region);
                         view! {
                             <li>
                                 <button
                                     type="button"
-                                    class=move || format!(
-                                        "v2-hub-nav-item {}{}",
-                                        if section == HubSection::Overview { "" } else { status().class() },
-                                        if current_section.get() == section { " v2-hub-nav-active" } else { "" },
-                                    )
-                                    aria-current=move || (current_section.get() == section).then_some("page")
-                                    on:click=move |_| open_section(section)
+                                    class=move || format!("v2-hub-nav-item {}{}", status_class(), if active() { " v2-hub-nav-active" } else { "" })
+                                    aria-current=move || active().then_some("location")
+                                    on:click=move |_| open_region(region)
                                 >
-                                    <span class="v2-hub-row-icon" aria-hidden="true">{move || if section == HubSection::Overview { "◆" } else { status().icon() }}</span>
-                                    <span class="v2-hub-nav-label">{section.title()}</span>
-                                    {(section != HubSection::Overview).then(|| view! {
-                                        <span class="sr-only">{move || format!(" · {}", status().label())}</span>
-                                    })}
+                                    <span class="v2-hub-row-icon" aria-hidden="true">{move || if has_issue() { "!" } else if has_suggestion() { "○" } else { "✓" }}</span>
+                                    <span class="v2-hub-nav-label">{region.label()}</span>
+                                    <span class="sr-only">{move || if has_issue() { " · needs attention" } else if has_suggestion() { " · can be improved" } else { "" }}</span>
                                 </button>
                             </li>
                         }
                     }).collect_view()}
                 </ol>
+                <p class="v2-hub-nav-heading">"Settings"</p>
+                <ol>
+                    {move || {
+                        let status = section_status(&validate_section(HubSection::Delivery), 0);
+                        let active = current_section.get() == HubSection::Delivery;
+                        view! {
+                            <li>
+                                <button
+                                    type="button"
+                                    class=format!("v2-hub-nav-item {}{}", status.class(), if active { " v2-hub-nav-active" } else { "" })
+                                    aria-current=active.then_some("page")
+                                    on:click=move |_| open_region(PageRegion::Delivery)
+                                >
+                                    <span class="v2-hub-row-icon" aria-hidden="true">{status.icon()}</span>
+                                    <span class="v2-hub-nav-label">{HubSection::Delivery.title()}</span>
+                                    <span class="sr-only">{format!(" · {}", status.label())}</span>
+                                </button>
+                            </li>
+                        }
+                    }}
+                </ol>
             </nav>
             <div class="v2-hub-main">
             <div class="v2-create-surface">
-                    <Show when=move || current_section.get() == HubSection::Overview>
-                    <section class="v2-hub-overview" aria-labelledby="game-hub-checklist-title">
-                        <h2 id="game-hub-checklist-title" class="v2-hub-kicker">{if editing { "Your game" } else { "Before you publish" }}</h2>
-                        <ol class="v2-hub-checklist">
-                            {HubSection::EDITABLE.into_iter().map(|section| {
-                                let status = move || section_status(&validate_section(section), section_suggestions(section).len());
-                                view! {
-                                    <li class=move || format!("v2-hub-row {}", status().class())>
-                                        <button type="button" class="v2-hub-row-button" on:click=move |_| open_section(section)>
-                                            <span class="v2-hub-row-icon" aria-hidden="true">{move || status().icon()}</span>
-                                            <span class="v2-hub-row-body">
-                                                <span class="v2-hub-row-title">{section.title()}</span>
-                                                <span class="v2-hub-row-summary">{move || section_summary(section)}</span>
-                                                {move || match validate_section(section) {
-                                                    Err(issue) => Some(view! { <span class="v2-hub-row-issue">{issue}</span> }.into_any()),
-                                                    Ok(()) => {
-                                                        let suggestions = section_suggestions(section);
-                                                        suggestions.first().map(|first| view! {
-                                                            <span class="v2-hub-row-suggestion">{match suggestions.len() {
-                                                                1 => format!("Suggestion: {first}"),
-                                                                count => format!("{count} suggestions · {first}"),
-                                                            }}</span>
-                                                        }.into_any())
-                                                    }
-                                                }}
-                                            </span>
-                                            <span class="v2-hub-row-status">{move || status().label()}</span>
-                                            <span class="v2-hub-row-action" aria-hidden="true">{move || status().action()}</span>
-                                        </button>
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ol>
-                    </section>
-                    {overview_extra.clone().map(|extra| extra.run())}
-                    </Show>
-
-                    <Show when=move || current_section.get() == HubSection::Basics>
-                    <section class="v2-create-stage-panel" id=HubSection::Basics.dom_id() aria-labelledby="game-hub-basics-title">
-                        {section_header(HubSection::Basics)}
-                        <div class="v2-create-fields">
-                            <div>
-                                <label for="publish-title" class="v2-create-field-label">"Title (required)"</label>
-                                <input id="publish-title" required=true class="v2-input" placeholder="Neon Drifter" prop:value={move || title.get()} on:input:target=move |ev| title.set(ev.target().value()) disabled={move || is_publishing.get()} />
-                            </div>
-                            <div>
-                                <label for="publish-description" class="v2-create-field-label">"Summary (required)"</label>
-                                <textarea id="publish-description" required=true class="v2-input" rows=3 aria-describedby="publish-description-help" placeholder="One or two sentences about your game." prop:value={move || description.get()} on:input:target=move |ev| description.set(ev.target().value()) disabled={move || is_publishing.get()} />
-                                <p id="publish-description-help" class="v2-create-help">"Shown on game cards and at the top of your store page."</p>
-                            </div>
-                            <div>
-                                    <label for="publish-tag-choice" class="v2-create-field-label">"Tags"</label>
-                                    <select id="publish-tag-choice" aria-describedby="publish-tags-help" class="v2-input" prop:value=move || tag_choice.get() on:change:target=move |ev| {
-                                        let selected = ev.target().value();
-                                        tag_input.update(|input| *input = add_game_tag(input, &selected));
-                                        tag_choice.set(String::new());
-                                    } disabled=move || is_publishing.get()>
-                                        <option value="">"Add a tag..."</option>
-                                        {AVAILABLE_GAME_TAGS.into_iter().map(|tag| view! {
-                                            <option value=tag disabled=move || parse_csv_values(&tag_input.get()).iter().any(|selected| selected.eq_ignore_ascii_case(tag))>{tag}</option>
-                                        }).collect_view()}
-                                    </select>
-                                    <div class="v2-create-chip-row">
-                                        {move || parse_csv_values(&tag_input.get()).into_iter().map(|tag| {
-                                            let tag_to_remove = tag.clone();
-                                            view! {
-                                                <span class="v2-create-chip">
-                                                    {tag}
-                                                    <button type="button" class="v2-create-chip-remove" aria-label=format!("Remove {tag_to_remove}") on:click=move |_| tag_input.update(|input| *input = remove_game_tag(input, &tag_to_remove)) disabled=move || is_publishing.get()>"Remove"</button>
-                                                </span>
-                                            }
-                                        }).collect_view()}
-                                    </div>
-                                    <label for="publish-tags" class="v2-create-field-label">"Custom tags"</label>
-                                    <input id="publish-tags" aria-describedby="publish-tags-help" class="v2-input" placeholder="Add comma-separated custom tags" prop:value={move || tag_input.get()} on:input:target=move |ev| tag_input.set(ev.target().value()) disabled={move || is_publishing.get()} />
-                                    <p id="publish-tags-help" class="v2-create-help">"Choose common tags above or enter additional comma-separated tags."</p>
-                            </div>
-                        </div>
-                    </section>
-                    {store_page_step(&["basic"])}
-                    </Show>
-
-                    <Show when=move || current_section.get() == HubSection::StorePage>
-                    <section class="v2-create-stage-panel" id=HubSection::StorePage.dom_id() aria-labelledby="game-hub-store-page-title">
-                        {section_header(HubSection::StorePage)}
-                        <nav class="v2-hub-tabs" role="tablist" aria-label="Store page parts">
-                            {STORE_PAGE_TABS.into_iter().map(|(id, label, _)| {
-                                let blocked = move || {
-                                    let platforms = parse_platform_tags(&platforms_input.get()).unwrap_or_default();
-                                    embedded_readiness(&store_page_draft.get(), &platforms, &store_page_diagnostics.get())
-                                        .blockers()
-                                        .iter()
-                                        .any(|blocker| crate::ui_v2::views::store_page_publish::diagnostic_tab(blocker) == id)
-                                };
-                                view! {
-                                    <button
-                                        type="button"
-                                        role="tab"
-                                        aria-selected=move || aria_bool(store_page_tab.get() == id)
-                                        class=move || format!(
-                                            "v2-hub-tab{}{}",
-                                            if store_page_tab.get() == id { " v2-hub-tab-active" } else { "" },
-                                            if blocked() { " v2-hub-tab-attention" } else { "" },
-                                        )
-                                        on:click=move |_| store_page_tab.set(id)
-                                    >
-                                        {label}
-                                        {move || blocked().then(|| view! { <span class="v2-hub-tab-flag" aria-hidden="true">" !"</span><span class="sr-only">" needs attention"</span> })}
-                                    </button>
-                                }
-                            }).collect_view()}
-                        </nav>
-                        {STORE_PAGE_TABS.into_iter().map(|(id, _, groups)| view! {
-                            <Show when=move || store_page_tab.get() == id>
-                                <div class="v2-create-store-step" role="tabpanel">{store_page_step(groups)}</div>
-                            </Show>
-                        }).collect_view()}
-                        // Platforms are set with the build; say so where requirements are edited.
-                        <Show when=move || store_page_tab.get() == "requirements">
-                            <div class="v2-create-inline-note v2-create-row-between" role="note">
-                                <span>{move || {
-                                    let platforms = parse_platform_tags(&platforms_input.get()).unwrap_or_default();
-                                    if platforms.is_empty() {
-                                        "Platforms are set in Delivery & builds.".to_string()
-                                    } else {
-                                        format!("Platforms: {} · set in Delivery & builds.", platform_summary(&platforms_input.get()))
-                                    }
-                                }}</span>
-                                <button type="button" class="v2-btn-secondary" on:click=move |_| open_section(HubSection::Delivery)>"Edit platforms >"</button>
-                            </div>
-                        </Show>
-                    </section>
+                    <Show when=move || current_section.get() != HubSection::Delivery>
+                        <PublishPageCanvas
+                            context=page_context
+                            title=Signal::derive(move || title.get())
+                            summary=Signal::derive(move || description.get())
+                            tags=Signal::derive(move || parse_csv_values(&tag_input.get()))
+                            presentation=Signal::derive(move || live_page.with(|(page, _)| page.clone()))
+                            platforms=Signal::derive(move || page_platforms.get())
+                            version=Signal::derive(move || if fulfillment_enabled.get() { version.get() } else { String::new() })
+                            publisher_label=page_publisher_label
+                        />
+                        {move || match store_page_status.get() {
+                            None => Some(view! { <p class="v2-create-help" role="status">"Loading the store page…"</p> }.into_any()),
+                            Some(Err(error)) => Some(view! {
+                                <div role="alert" class="v2-create-alert v2-create-alert-error">
+                                    <p>{format!("The store page didn't load: {error}")}</p>
+                                    <button type="button" class="v2-btn-secondary" on:click=move |_| load_store_page.run(())>"Retry"</button>
+                                </div>
+                            }.into_any()),
+                            Some(Ok(())) => None,
+                        }}
+                        {overview_extra.clone().map(|extra| view! {
+                            <section class="v2-hub-manage" aria-labelledby="game-hub-manage-title">
+                                <h2 id="game-hub-manage-title" class="v2-hub-kicker">"Manage this game"</h2>
+                                {extra.run()}
+                            </section>
+                        })}
                     </Show>
 
                     <Show when=move || current_section.get() == HubSection::Delivery>
@@ -7670,66 +8234,7 @@ pub fn PublishView(
                     </section>
                     </Show>
 
-                    <Show when=move || current_section.get() == HubSection::PriceAccess>
-                    <section class="v2-create-stage-panel" id=HubSection::PriceAccess.dom_id() aria-labelledby="game-hub-price-title">
-                        {section_header(HubSection::PriceAccess)}
-                        <div class="v2-create-fields">
-                            <div class="v2-hub-choice-grid" role="radiogroup" aria-label="How players get access">
-                                {[
-                                    (AcquisitionKind::Gated, "Paid", "Players pay once to own the game. Payments go to your Lightning address."),
-                                    (AcquisitionKind::Public, "Free", "Anyone can get the game at no cost."),
-                                    (AcquisitionKind::TimedAccess, "Free for a limited time", "Anyone can get the game at no cost between the times you choose."),
-                                ].into_iter().map(|(kind, title_text, help)| {
-                                    let selected = move || acquisition_kind.get() == kind;
-                                    view! {
-                                        <button
-                                            type="button"
-                                            role="radio"
-                                            aria-checked=move || aria_bool(selected())
-                                            class=move || if selected() { "v2-create-mode-option v2-create-mode-selected" } else { "v2-create-mode-option" }
-                                            disabled=move || is_publishing.get()
-                                            on:click=move |_| acquisition_kind.set(kind)
-                                        >
-                                            <span class=move || if selected() { "v2-create-mode-title v2-create-mode-title-active" } else { "v2-create-mode-title" }>{title_text}</span>
-                                            <span class="v2-create-help">{help}</span>
-                                        </button>
-                                    }
-                                }).collect_view()}
-                            </div>
-                            <Show when=move || acquisition_kind.get() == AcquisitionKind::Gated>
-                                <div class="v2-create-field-pair">
-                                    <div class="v2-hub-field">
-                                        <label for="publish-price" class="v2-create-field-label">"Price in sats"</label>
-                                        <input id="publish-price" required=true class="v2-input" type="number" min=1 step=1 placeholder="5000"
-                                            aria-invalid=move || if price_for_acquisition(AcquisitionKind::Gated, &price_input.get(), "x@y.z").is_err() { "true" } else { "false" }
-                                            prop:value={move || price_input.get()} on:input:target=move |ev| price_input.set(ev.target().value()) disabled=move || is_publishing.get() />
-                                    </div>
-                                    <div class="v2-hub-field">
-                                        <label for="publish-lud16" class="v2-create-field-label">"Lightning address"</label>
-                                        <input id="publish-lud16" required=true class="v2-input" placeholder="you@example.com" aria-describedby="publish-lud16-help"
-                                            aria-invalid=move || if price_for_acquisition(AcquisitionKind::Gated, "1", &lud16.get()).is_err() { "true" } else { "false" }
-                                            prop:value={move || lud16.get()} on:input:target=move |ev| lud16.set(ev.target().value()) disabled=move || is_publishing.get() />
-                                        <p id="publish-lud16-help" class="v2-create-help">"Where payments for this game are sent."</p>
-                                    </div>
-                                </div>
-                            </Show>
-                            <Show when=move || matches!(acquisition_kind.get(), AcquisitionKind::TimedAccess)>
-                                <div class="v2-create-fields">
-                                    <DateTimeRangePicker
-                                        starts_at=Signal::derive(move || acquisition_starts_at.get())
-                                        ends_at=Signal::derive(move || acquisition_ends_at.get())
-                                        on_starts_at=Callback::new(move |value| acquisition_starts_at.set(value))
-                                        on_ends_at=Callback::new(move |value| acquisition_ends_at.set(value))
-                                        disabled=Signal::derive(move || is_publishing.get())
-                                    />
-                                    <p class="v2-create-help">"Times use your local timezone."</p>
-                                </div>
-                            </Show>
-                        </div>
-                    </section>
-                    </Show>
-
-                    <Show when=move || current_section.get() == HubSection::Overview>
+                    <Show when=move || current_section.get() == HubSection::Delivery>
                     {move || {
                         let warnings = if delivery_chosen.get() { checklist().warnings } else { Vec::new() };
                         (!warnings.is_empty()).then(|| view! {
@@ -7775,32 +8280,23 @@ pub fn PublishView(
                     </Show>
             </div>
 
-            // Moving between sections is only navigation: nothing is
-            // finalized, and any section can be reopened at any time.
-            <div class="v2-create-actions">
-                {move || {
-                    let order = [HubSection::Overview].into_iter().chain(HubSection::EDITABLE).collect::<Vec<_>>();
-                    let current = current_section.get();
-                    let position = order.iter().position(|section| *section == current).unwrap_or_default();
-                    let previous = position.checked_sub(1).and_then(|index| order.get(index).copied());
-                    let next = order.get(position + 1).copied();
-                    view! {
-                        <div class="v2-create-actions-buttons">
-                            {previous.map(|section| view! {
-                                <button type="button" class="v2-btn-ghost" on:click=move |_| open_section(section)>{format!("< {}", section.title())}</button>
-                            })}
-                        </div>
-                        <div class="v2-create-actions-buttons">
-                            {next.map(|section| view! {
-                                <button type="button" class="v2-btn-secondary" on:click=move |_| open_section(section)>{format!("Next: {} >", section.title())}</button>
-                            })}
-                        </div>
-                    }
-                }}
-            </div>
+            <Show when=move || current_section.get() == HubSection::Delivery>
+                <div class="v2-create-actions">
+                    <div class="v2-create-actions-buttons">
+                        <button type="button" class="v2-btn-ghost" on:click=move |_| { editing_region.set(None); open_section(HubSection::Overview); }>"< Back to the store page"</button>
+                    </div>
+                </div>
+            </Show>
             </div>
 
             <aside class="v2-hub-rail" aria-labelledby="hub-publish-title">
+                <PublishBuyPanel
+                    context=page_context
+                    price=price_text
+                    price_note=price_note
+                    action=price_action
+                    delivery=delivery_text
+                />
                 <section class="v2-hub-card v2-hub-rail-card">
                     <h2 id="hub-publish-title" class="v2-hub-kicker">{if editing { "◆ Publish changes" } else { "◆ Publish" }}</h2>
                     {move || {
@@ -7820,15 +8316,18 @@ pub fn PublishView(
                                     {if count == 1 { "1 thing to fix".to_string() } else { format!("{count} things to fix") }}
                                 </p>
                                 <ul class="v2-hub-issues">
-                                    {issues.into_iter().map(|(section, message)| view! {
+                                    {issues.into_iter().map(|(section, message)| {
+                                        let target = message.clone();
+                                        let section_label = if section == HubSection::Delivery { section.title() } else { region_for_issue(section, &message).label() };
+                                        view! {
                                         <li>
-                                            <button type="button" class="v2-hub-issue" on:click=move |_| focus_problem(section)>
-                                                <span class="v2-hub-issue-section">{section.title()}</span>
+                                            <button type="button" class="v2-hub-issue" on:click=move |_| focus_problem(section, target.clone())>
+                                                <span class="v2-hub-issue-section">{section_label}</span>
                                                 <span class="v2-hub-issue-message">{message}</span>
                                                 <span class="v2-hub-row-action" aria-hidden="true">"Fix >"</span>
                                             </button>
                                         </li>
-                                    }).collect_view()}
+                                    }}).collect_view()}
                                 </ul>
                             }.into_any()
                         }

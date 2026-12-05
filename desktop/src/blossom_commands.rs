@@ -6,6 +6,7 @@ use crate::blossom_settings::{
     BlossomServerSettings, BlossomServerSettingsRepository, BlossomSettingsError,
     ConfiguredBlossomServer,
 };
+use crate::blossom_staged_media::{file_unchanged, BlossomStagedMediaRepository, StagedMediaError};
 use crate::blossom_upload::{
     BlossomAccountProvider, BlossomProgressCallback, BlossomUploadError, BlossomUploadPhase,
     BlossomUploadProgress, BlossomUploadRequest, BlossomUploadService,
@@ -106,6 +107,7 @@ impl Drop for BlossomOperationGuard {
 pub struct BlossomManagedState {
     pub upload_service: Arc<BlossomUploadService>,
     pub settings: Arc<BlossomServerSettingsRepository>,
+    pub staged: Arc<BlossomStagedMediaRepository>,
     operations: Arc<Mutex<HashMap<Uuid, BlossomOperationContext>>>,
 }
 
@@ -113,10 +115,12 @@ impl BlossomManagedState {
     pub fn new(
         upload_service: Arc<BlossomUploadService>,
         settings: Arc<BlossomServerSettingsRepository>,
+        staged: Arc<BlossomStagedMediaRepository>,
     ) -> Self {
         Self {
             upload_service,
             settings,
+            staged,
             operations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -710,6 +714,138 @@ pub async fn select_blossom_media_files(
         }
     }
     Ok(batch)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StageBlossomMediaRequest {
+    pub selection_id: String,
+    pub expected_publisher_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedBlossomMediaDto {
+    pub staged_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedBlossomMediaRequest {
+    pub staged_id: String,
+    pub expected_publisher_hex: String,
+}
+
+fn map_staged_error(error: StagedMediaError) -> BlossomCommandError {
+    match error {
+        StagedMediaError::NotFound => BlossomCommandError::new(
+            "staged_media_missing",
+            "This file is no longer available. Add it to the page again.",
+        ),
+        StagedMediaError::UnsupportedPath => BlossomCommandError::new(
+            "unsupported_file",
+            "This file's location can't be remembered. Move it to a simpler folder name and add it again.",
+        ),
+        StagedMediaError::InvalidRecord | StagedMediaError::Storage(_) => {
+            BlossomCommandError::new("storage_failure", "The draft media list is unavailable.")
+        }
+    }
+}
+
+/// Keep a picked file in the draft, to upload when the page is published.
+/// The webview only ever gets the staged id, never the file location.
+#[tauri::command]
+pub async fn stage_blossom_media(
+    state: tauri::State<'_, BlossomManagedState>,
+    request: StageBlossomMediaRequest,
+) -> Result<StagedBlossomMediaDto, BlossomCommandError> {
+    let publisher = parse_publisher(&request.expected_publisher_hex)?;
+    verify_publisher(&state.upload_service, publisher).await?;
+    let selection_id = parse_uuid(&request.selection_id, "selection id")?;
+    let source = state
+        .upload_service
+        .selection_source(selection_id, publisher)
+        .map_err(map_upload_error)?;
+    let inspected = state
+        .upload_service
+        .inspect_selection(selection_id)
+        .await
+        .map_err(map_upload_error)?;
+    let _ = state.staged.prune_expired().await;
+    let record = state
+        .staged
+        .insert(
+            &publisher.to_hex(),
+            &source.path,
+            &inspected.filename,
+            &inspected.mime_type,
+            inspected.size,
+            source.modified,
+        )
+        .await
+        .map_err(map_staged_error)?;
+    Ok(StagedBlossomMediaDto {
+        staged_id: record.staged_id.to_string(),
+        filename: record.filename,
+        mime_type: record.mime_type,
+        size: record.size,
+        width: inspected.width,
+        height: inspected.height,
+    })
+}
+
+/// Select a staged file again (after a restart, or to upload it), only if
+/// it is still exactly the file that was staged.
+#[tauri::command]
+pub async fn restore_blossom_media(
+    state: tauri::State<'_, BlossomManagedState>,
+    request: StagedBlossomMediaRequest,
+) -> Result<BlossomMediaSelectionDto, BlossomCommandError> {
+    let publisher = parse_publisher(&request.expected_publisher_hex)?;
+    verify_publisher(&state.upload_service, publisher).await?;
+    let staged_id = parse_uuid(&request.staged_id, "staged id")?;
+    let record = state
+        .staged
+        .get(staged_id, &publisher.to_hex())
+        .await
+        .map_err(map_staged_error)?;
+    let changed = || {
+        BlossomCommandError::new(
+            "staged_media_changed",
+            "This file was moved, changed or deleted since you added it. Add it to the page again.",
+        )
+    };
+    let metadata = tokio::fs::metadata(&record.path)
+        .await
+        .map_err(|_| changed())?;
+    if !metadata.is_file() || !file_unchanged(&record, metadata.len(), metadata.modified().ok()) {
+        return Err(changed());
+    }
+    let selection = register_media_selection(&state, record.path.clone(), publisher).await?;
+    if selection.detected_mime != record.mime_type || selection.size != record.size {
+        if let Ok(id) = Uuid::parse_str(&selection.selection_id) {
+            let _ = state.upload_service.cleanup_selection(id);
+        }
+        return Err(changed());
+    }
+    Ok(selection)
+}
+
+/// Forget a staged file: it was uploaded, or removed from the draft.
+#[tauri::command]
+pub async fn discard_staged_blossom_media(
+    state: tauri::State<'_, BlossomManagedState>,
+    request: StagedBlossomMediaRequest,
+) -> Result<bool, BlossomCommandError> {
+    let publisher = parse_publisher(&request.expected_publisher_hex)?;
+    let staged_id = parse_uuid(&request.staged_id, "staged id")?;
+    state
+        .staged
+        .remove(staged_id, &publisher.to_hex())
+        .await
+        .map_err(map_staged_error)
 }
 
 /// The paths a batch registers, in picked order, and how many were left out.
@@ -1360,9 +1496,11 @@ mod tests {
             crate::blossom_upload::BlossomUploadConfig::default(),
         ));
         let settings = Arc::new(BlossomServerSettingsRepository::development_loopback(
-            database, provider,
+            database.clone(),
+            provider,
         ));
-        let state = BlossomManagedState::new(service.clone(), settings.clone());
+        let staged = Arc::new(BlossomStagedMediaRepository::new(database));
+        let state = BlossomManagedState::new(service.clone(), settings.clone(), staged);
         assert!(Arc::ptr_eq(&state.upload_service, &service));
         assert!(Arc::ptr_eq(&state.settings, &settings));
         assert!(state.operations.lock().expect("operations").is_empty());

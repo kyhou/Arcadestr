@@ -886,16 +886,27 @@ fn PublishedGamesView(
             return;
         };
         pending_draft_delete.set(None);
+        // Media the draft added but never uploaded goes with it.
+        let staged = saved_drafts.with_untracked(|drafts| {
+            drafts
+                .iter()
+                .find(|saved| saved.draft_id == draft.draft_id)
+                .map(|saved| crate::components::publish::pending_staged_ids(&saved.payload))
+                .unwrap_or_default()
+        });
         spawn_local(async move {
-            if let Err(error) = crate::tauri_bridge::invoke_delete_publisher_draft(
-                publisher,
+            match crate::tauri_bridge::invoke_delete_publisher_draft(
+                publisher.clone(),
                 draft.draft_id,
                 "listing".into(),
                 draft.revision,
             )
             .await
             {
-                warn!("publisher draft could not be deleted: {}", error);
+                Ok(()) => {
+                    crate::components::publish::discard_staged_media(&publisher, staged).await
+                }
+                Err(error) => warn!("publisher draft could not be deleted: {}", error),
             }
             load_drafts.run(());
         });

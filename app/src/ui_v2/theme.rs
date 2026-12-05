@@ -9108,6 +9108,217 @@ dialog.v2-confirm-backdrop::backdrop {
   margin-top: 4px;
 }
 
+/* Game editor as the store page: every region renders as buyers see it and
+   is edited in place. Edit mode outlines regions; buyer view removes every
+   editing affordance. */
+.v2-hub-nav-heading {
+  margin: 14px 0 6px;
+  padding-left: 12px;
+  color: var(--arc-text-muted);
+  font: 700 10px var(--arc-font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.v2-hub-nav-heading:first-child {
+  margin-top: 0;
+}
+
+.v2-page-canvas {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.v2-page-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.v2-page-toolbar-note {
+  margin: 0;
+  color: var(--arc-text-muted);
+  font: 12px var(--arc-font-mono);
+}
+
+.v2-page-mode {
+  display: inline-flex;
+  border: 1px solid var(--arc-border-control);
+  border-radius: var(--arc-radius-sm);
+  overflow: hidden;
+}
+
+.v2-page-mode button {
+  border: 0;
+  padding: 7px 14px;
+  background: none;
+  color: var(--arc-text-secondary);
+  font: 700 12px var(--arc-font-mono);
+  cursor: pointer;
+}
+
+.v2-page-mode button[aria-pressed="true"] {
+  background: var(--arc-surface-recessed);
+  color: var(--arc-accent);
+}
+
+.v2-page-mode button:focus-visible,
+.v2-page-region-edit:focus-visible,
+.v2-page-region-ghost:focus-visible {
+  outline: 2px solid var(--arc-focus-ring);
+  outline-offset: 2px;
+}
+
+.v2-page-region {
+  position: relative;
+  min-width: 0;
+  border: 1px dashed var(--arc-border-subtle);
+  border-radius: var(--arc-radius-md);
+  padding: 8px 10px 10px;
+}
+
+.v2-page-region:hover:not(.v2-page-region-buyer) {
+  border-color: var(--arc-border-strong);
+}
+
+.v2-page-region-editing {
+  border-style: solid;
+  border-color: var(--arc-accent);
+}
+
+.v2-page-region-attention,
+.v2-page-region-attention:hover:not(.v2-page-region-buyer) {
+  border-style: solid;
+  border-color: var(--arc-warning);
+}
+
+.v2-page-region-buyer {
+  border-color: transparent;
+  padding: 0;
+}
+
+.v2-page-region > .v2-detail-section,
+.v2-page-region > .v2-detail-hero {
+  margin-top: 0;
+}
+
+/* Label and action share the first line; a problem gets its own full-width
+   line below, so a narrow region (the buy panel) never squeezes it. */
+.v2-page-region-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 28px;
+  margin-bottom: 6px;
+}
+
+.v2-page-region-label {
+  color: var(--arc-text-muted);
+  font: 700 10px var(--arc-font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.v2-page-region-issue {
+  order: 3;
+  flex: 1 0 100%;
+  min-width: 0;
+  color: var(--arc-warning-text);
+  font: 12px var(--arc-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.v2-page-region-edit {
+  margin-left: auto;
+  flex: none;
+  white-space: nowrap;
+  border: 1px solid var(--arc-border-control);
+  border-radius: var(--arc-radius-sm);
+  padding: 4px 12px;
+  background: none;
+  color: var(--arc-accent);
+  font: 700 12px var(--arc-font-mono);
+  cursor: pointer;
+}
+
+.v2-page-region-edit:hover {
+  border-color: var(--arc-accent);
+}
+
+.v2-page-region-editor {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 12px;
+  border-radius: var(--arc-radius-sm);
+  padding: 14px;
+  background: var(--arc-surface-recessed);
+}
+
+.v2-page-region-ghost {
+  width: 100%;
+  display: grid;
+  gap: 4px;
+  border: 1px dashed var(--arc-border-default);
+  border-radius: var(--arc-radius-sm);
+  padding: 18px;
+  background: none;
+  color: var(--arc-text-secondary);
+  font: 12px var(--arc-font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+
+.v2-page-region-ghost strong {
+  color: var(--arc-text-primary);
+  font-size: 13px;
+}
+
+.v2-page-region-ghost:hover {
+  border-color: var(--arc-accent);
+  color: var(--arc-text-primary);
+}
+
+.v2-page-buy {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.v2-page-buy-panel {
+  display: grid;
+  gap: 10px;
+}
+
+.v2-page-price {
+  margin: 0;
+  color: var(--arc-text-heading);
+  font: 800 24px var(--arc-font-mono);
+}
+
+.v2-page-buy-action:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.v2-page-delivery {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  color: var(--arc-text-primary);
+  font: 13px var(--arc-font-mono);
+}
+
+.v2-hub-manage {
+  display: grid;
+  gap: 14px;
+  margin-top: 18px;
+}
+
 /* Game hub layout: section list | form | publish rail. The rail keeps the
    publish action and every blocking problem visible while scrolling. */
 .v2-hub-layout {

@@ -624,9 +624,61 @@ pub fn build_store_page_event_builder(
     Ok(EventBuilder::new(nostr::Kind::Custom(EXPERIMENTAL_STORE_PAGE_KIND), content).tags(tags))
 }
 
+/// Marks a draft media item that was picked but not uploaded yet. The rest of
+/// the URL is an opaque staged id; it never reaches a published event.
+pub const PENDING_MEDIA_SCHEME: &str = "arcadestr-pending:";
+
+pub fn pending_media_url(staged_id: &str) -> String {
+    format!("{PENDING_MEDIA_SCHEME}{staged_id}")
+}
+
+/// The staged id of a pending media URL.
+pub fn pending_media_id(url: &str) -> Option<&str> {
+    url.strip_prefix(PENDING_MEDIA_SCHEME)
+        .filter(|id| !id.is_empty())
+}
+
+pub fn has_pending_media(content: &StorePageContentV1) -> bool {
+    content
+        .media
+        .iter()
+        .any(|item| pending_media_id(&item.url).is_some())
+}
+
+/// The content as it will read once its pending media is uploaded: each
+/// pending URL becomes a stand-in that passes URL checks, so the rest of a
+/// draft is validated exactly as it will be published. Only for checking;
+/// the stand-in host is reserved and never resolves.
+pub fn with_pending_media_as_uploaded(content: &StorePageContentV1) -> StorePageContentV1 {
+    let mut content = content.clone();
+    for item in &mut content.media {
+        if let Some(staged_id) = pending_media_id(&item.url) {
+            let extension = match item.mime_type.as_deref() {
+                Some("video/webm") => ".webm",
+                Some(mime) if mime.starts_with("video/") => ".mp4",
+                _ => "",
+            };
+            item.url = format!("https://pending.invalid/{staged_id}{extension}");
+            // The hash exists only after the upload; the type and size the
+            // picker verified are checked again against the upload itself.
+            item.sha256 = None;
+            item.mime_type = None;
+            item.size = None;
+        }
+    }
+    content
+}
+
 pub fn validate_store_page_draft(
     params: &StorePageBuildParams,
 ) -> Result<ValidatedStorePageDraft, StorePageError> {
+    // Media is uploaded when the page is published; a draft that still holds
+    // a pending item must never be signed, or the image would silently vanish.
+    if has_pending_media(&params.content) {
+        return Err(StorePageError::InvalidContent(
+            "some media hasn't been uploaded yet".to_string(),
+        ));
+    }
     validate_presentation_id(&params.presentation_id)?;
     validate_associations(&params.listing_coordinates, params.publisher)?;
     validate_content(&params.content)?;
@@ -1392,6 +1444,53 @@ fn sanitize_content(
     ))
 }
 
+/// A Store Page draft rendered for its editor, through the same sanitizer
+/// publishing uses.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StorePageContentPreview {
+    pub content: SanitizedStorePageContent,
+    /// Fields left out because they break a hard limit, with the reason. The
+    /// rest of the page still renders, so the editor stays live while typing.
+    pub omitted: Vec<(String, String)>,
+}
+
+/// Sanitize draft content for a live preview. Unlike publishing, a field that
+/// exceeds its size limit is left out and reported instead of failing the
+/// whole page; invalid media and links are dropped exactly as on publish.
+pub fn preview_store_page_content(content: &StorePageContentV1) -> StorePageContentPreview {
+    let mut omitted = Vec::new();
+    let mut lenient = content.clone();
+    if let Err(error) = sanitize_markdown(
+        &lenient.description_markdown,
+        MAX_MARKDOWN_SOURCE_BYTES,
+        MAX_MARKDOWN_OUTPUT_BYTES,
+        "description Markdown",
+    ) {
+        omitted.push(("description_markdown".to_string(), error.to_string()));
+        lenient.description_markdown.clear();
+    }
+    for section in &mut lenient.sections {
+        let field = format!("sections[{}].body_markdown", section.id);
+        if let Err(error) = sanitize_markdown(
+            &section.body_markdown,
+            MAX_SECTION_MARKDOWN_SOURCE_BYTES,
+            MAX_SECTION_MARKDOWN_OUTPUT_BYTES,
+            &field,
+        ) {
+            omitted.push((field, error.to_string()));
+            section.body_markdown.clear();
+        }
+    }
+    let content = match sanitize_content(&lenient) {
+        Ok((content, _)) => content,
+        Err(error) => {
+            omitted.push(("content".to_string(), error.to_string()));
+            SanitizedStorePageContent::default()
+        }
+    };
+    StorePageContentPreview { content, omitted }
+}
+
 fn sanitize_link(
     field: &str,
     value: &Option<String>,
@@ -1784,6 +1883,154 @@ mod tests {
         .custom_created_at(Timestamp::from(created_at))
         .sign_with_keys(keys)
         .expect("signed event")
+    }
+
+    fn media(id: &str, role: &str, url: &str) -> StorePageMediaItem {
+        StorePageMediaItem {
+            id: id.into(),
+            media_type: "image".into(),
+            role: role.into(),
+            url: url.into(),
+            sha256: None,
+            mime_type: None,
+            size: None,
+            thumbnail_url: None,
+            alt: None,
+            caption: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn a_page_with_media_not_uploaded_yet_can_never_be_signed() {
+        let keys = Keys::generate();
+        let mut page = content("Game");
+        let mut hero = media("hero", "hero", &pending_media_url("staged-1"));
+        // What the picker verified; the hash only exists after the upload.
+        hero.mime_type = Some("image/png".into());
+        hero.size = Some(42);
+        page.media.push(hero);
+        let params = StorePageBuildParams {
+            publisher: keys.public_key(),
+            presentation_id: "game".into(),
+            listing_coordinates: vec![coordinate(&keys, "game")],
+            content: page.clone(),
+            compact_tags: StorePageCompactTags::default(),
+        };
+        assert!(matches!(
+            validate_store_page_draft(&params),
+            Err(StorePageError::InvalidContent(_))
+        ));
+        assert!(build_store_page_event_builder(&params).is_err());
+
+        // Checked as uploaded, the rest of the draft validates normally and
+        // the item is kept, not silently dropped.
+        let resolved = StorePageBuildParams {
+            content: with_pending_media_as_uploaded(&page),
+            ..params
+        };
+        let validated = validate_store_page_draft(&resolved).expect("valid once uploaded");
+        assert_eq!(validated.sanitized_content().media.len(), 1);
+        assert!(!has_pending_media(&resolved.content));
+    }
+
+    #[test]
+    fn pending_media_ids_are_recognized_only_with_the_marker() {
+        assert_eq!(pending_media_id("arcadestr-pending:abc"), Some("abc"));
+        assert_eq!(pending_media_id("arcadestr-pending:"), None);
+        assert_eq!(pending_media_id("https://cdn.example.org/a.png"), None);
+        assert_eq!(pending_media_id("ARCADESTR-PENDING:abc"), None);
+    }
+
+    #[test]
+    fn a_pending_trailer_validates_as_a_direct_video_once_uploaded() {
+        let mut page = content("Game");
+        let mut trailer = media("trailer", "trailer", &pending_media_url("staged-2"));
+        trailer.media_type = "video".into();
+        trailer.mime_type = Some("video/webm".into());
+        page.media.push(trailer);
+        let preview = preview_store_page_content(&with_pending_media_as_uploaded(&page));
+        assert_eq!(preview.content.media.len(), 1);
+    }
+
+    #[test]
+    fn live_preview_sanitizes_like_publishing() {
+        let mut page = content("Game");
+        page.description_markdown =
+            "# Hello\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1)) **bold**".into();
+        let preview = preview_store_page_content(&page);
+        let html = preview.content.description_html.as_str();
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("javascript:"));
+        assert!(preview.omitted.is_empty());
+    }
+
+    #[test]
+    fn live_preview_keeps_rendering_when_one_field_is_over_its_limit() {
+        let mut page = content("Game");
+        page.description_markdown = "a".repeat(MAX_MARKDOWN_SOURCE_BYTES + 1);
+        page.sections.push(StorePageSection {
+            id: "big".into(),
+            heading: "Too long".into(),
+            body_markdown: "b".repeat(MAX_SECTION_MARKDOWN_SOURCE_BYTES + 1),
+            media_id: None,
+            layout: "text".into(),
+        });
+        page.sections.push(StorePageSection {
+            id: "ok".into(),
+            heading: "Fine".into(),
+            body_markdown: "*fine*".into(),
+            media_id: None,
+            layout: "text".into(),
+        });
+        page.media
+            .push(media("hero", "hero", "https://cdn.example.org/hero.png"));
+        let preview = preview_store_page_content(&page);
+        let fields = preview
+            .omitted
+            .iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fields,
+            ["description_markdown", "sections[big].body_markdown"]
+        );
+        assert!(preview.content.description_html.as_str().is_empty());
+        assert_eq!(preview.content.sections.len(), 2);
+        assert!(preview.content.sections[1]
+            .body_html
+            .as_str()
+            .contains("<em>fine</em>"));
+        assert_eq!(preview.content.media.len(), 1);
+    }
+
+    #[test]
+    fn live_preview_drops_media_and_links_publishing_would_drop() {
+        let mut page = content("Game");
+        page.media
+            .push(media("hero", "hero", "https://cdn.example.org/hero.png"));
+        page.media
+            .push(media("hero-2", "hero", "https://cdn.example.org/other.png"));
+        page.media.push(media("pending", "screenshot", ""));
+        page.media
+            .push(media("unsafe", "screenshot", "javascript:alert(1)"));
+        page.links.website = Some("not a url".into());
+        page.links.support = Some("https://example.org/support".into());
+        let preview = preview_store_page_content(&page);
+        let ids = preview
+            .content
+            .media
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["hero"]);
+        assert_eq!(preview.content.links.website, None);
+        assert_eq!(
+            preview.content.links.support.as_deref(),
+            Some("https://example.org/support")
+        );
     }
 
     fn raw_event(keys: &Keys, tags: Vec<Tag>, content: String, created_at: u64) -> Event {

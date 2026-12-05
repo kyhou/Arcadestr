@@ -9,6 +9,7 @@ pub mod marketplace_loader;
 pub mod mods;
 pub mod profile;
 pub mod publish;
+pub mod publish_page;
 pub mod purchases;
 pub mod recipient_refunds;
 pub mod settings;

@@ -189,6 +189,9 @@ const MIGRATION_29_INSTALLATION_ARTIFACT_IDS: &str =
     include_str!("../../migrations/029_installation_artifact_ids.sql");
 const MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS: &str =
     include_str!("../../migrations/030_blossom_server_list_imports.sql");
+// Migration 31: draft Store Page media picked but not uploaded yet
+const MIGRATION_31_BLOSSOM_STAGED_MEDIA: &str =
+    include_str!("../../migrations/031_blossom_staged_media.sql");
 
 #[cfg(test)]
 const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
@@ -289,6 +292,11 @@ const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
         30,
         "030_blossom_server_list_imports.sql",
         MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS,
+    ),
+    (
+        31,
+        "031_blossom_staged_media.sql",
+        MIGRATION_31_BLOSSOM_STAGED_MEDIA,
     ),
 ];
 
@@ -419,6 +427,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         name: "030_blossom_server_list_imports.sql",
         sql: MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS,
+    },
+    Migration {
+        name: "031_blossom_staged_media.sql",
+        sql: MIGRATION_31_BLOSSOM_STAGED_MEDIA,
     },
 ];
 
@@ -1438,6 +1450,7 @@ mod tests {
             "badge_definitions",
             "blossom_server_list_imports",
             "blossom_server_settings",
+            "blossom_staged_media",
             "client_refund_attempts",
             "client_settlement_progress",
             "download_tokens",

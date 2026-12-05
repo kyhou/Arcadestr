@@ -172,6 +172,15 @@ impl Default for BlossomUploadConfig {
     }
 }
 
+/// The picked file a selection refers to, as registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedMediaSource {
+    pub path: PathBuf,
+    pub filename: String,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
 #[derive(Clone)]
 struct SelectionEntry {
     path: PathBuf,
@@ -310,6 +319,22 @@ impl BlossomUploadService {
             selection_id,
             filename,
             size: metadata.len(),
+        })
+    }
+
+    /// The file behind a selection, for staging it in a draft. Only the
+    /// selection's own publisher may read it.
+    pub fn selection_source(
+        &self,
+        selection_id: Uuid,
+        expected_publisher: PublicKey,
+    ) -> Result<SelectedMediaSource, BlossomUploadError> {
+        let entry = self.selection(selection_id, expected_publisher)?;
+        Ok(SelectedMediaSource {
+            path: entry.path,
+            filename: entry.filename,
+            len: entry.len,
+            modified: entry.modified,
         })
     }
 

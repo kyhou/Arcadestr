@@ -65,6 +65,7 @@ mod archive_commands;
 mod archive_selection;
 pub mod blossom_commands;
 pub mod blossom_settings;
+pub mod blossom_staged_media;
 pub mod blossom_upload;
 mod command_contracts;
 mod entitlement_commands;
@@ -8564,8 +8565,13 @@ fn main() {
         database.clone(),
         blossom_provider,
     );
-    let blossom_state =
-        blossom_commands::BlossomManagedState::new(blossom_upload, Arc::new(blossom_settings));
+    let blossom_state = blossom_commands::BlossomManagedState::new(
+        blossom_upload,
+        Arc::new(blossom_settings),
+        Arc::new(blossom_staged_media::BlossomStagedMediaRepository::new(
+            database.clone(),
+        )),
+    );
 
     let context = tauri::generate_context!();
     #[cfg(target_os = "linux")]
@@ -9022,6 +9028,9 @@ fn main() {
             blossom_commands::retry_blossom_upload,
             blossom_commands::cancel_blossom_upload,
             blossom_commands::discard_blossom_media_selection,
+            blossom_commands::stage_blossom_media,
+            blossom_commands::restore_blossom_media,
+            blossom_commands::discard_staged_blossom_media,
             blossom_commands::get_blossom_server_settings,
             blossom_commands::probe_blossom_server_health,
             blossom_commands::replace_blossom_server_settings,

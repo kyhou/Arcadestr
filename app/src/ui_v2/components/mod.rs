@@ -50,7 +50,10 @@ pub use nav_item::{MobileNavItem, NavItem};
 pub use page_container::{ClippedPanel, PageContainer};
 pub use page_header::PageHeader;
 pub use status_chip::{StatusChip, StatusChipSize, StatusChipVariant};
-pub use store_page_detail::StorePageRichDetail;
+pub use store_page_detail::{
+    StorePageAccessibilityList, StorePageDescription, StorePageGallery, StorePageLanguages,
+    StorePageLinkList, StorePageRequirements, StorePageRichDetail, StorePageSections,
+};
 pub use tabs::{PageTabItem, PageTabSemantics, PageTabTarget, PageTabs};
 pub use topbar::TopBar;
 pub use transient::{

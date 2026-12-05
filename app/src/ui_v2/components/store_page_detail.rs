@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 
 use crate::models::{
-    GameDetailPresentation, SafeStorePageHtml, StorePageMedia, StorePageRequirementTier,
+    GameDetailPresentation, SafeStorePageHtml, StorePageAccessibility, StorePageDetailSection,
+    StorePageLanguage, StorePageLinks, StorePageMedia, StorePagePlatformRequirements,
+    StorePageRequirementTier,
 };
 use crate::ui_v2::components::aria::aria_bool;
 use crate::ui_v2::components::{
@@ -77,9 +79,7 @@ pub(crate) fn language_display_name(code: &str) -> String {
 /// Accessibility entries worth showing a buyer: anything supported, plus
 /// unsupported features the publisher explained. A bare "not supported" entry
 /// carries no information and only reads as a list of shortcomings.
-fn buyer_accessibility(
-    entries: &[crate::models::StorePageAccessibility],
-) -> Vec<crate::models::StorePageAccessibility> {
+fn buyer_accessibility(entries: &[StorePageAccessibility]) -> Vec<StorePageAccessibility> {
     entries
         .iter()
         .filter(|entry| {
@@ -140,141 +140,196 @@ fn media_view(item: StorePageMedia) -> AnyView {
     }
 }
 
+/// The media a buyer's gallery shows, in page order.
+pub(crate) fn gallery_media(media: &[StorePageMedia]) -> Vec<StorePageMedia> {
+    media
+        .iter()
+        .filter(|item| matches!(item.role.as_str(), "hero" | "screenshot" | "trailer"))
+        .cloned()
+        .collect()
+}
+
+/// The links a buyer sees, labelled, in page order.
+pub(crate) fn link_rows(links: &StorePageLinks) -> [(&'static str, Option<String>); 6] {
+    [
+        ("Website", links.website.clone()),
+        ("Support", links.support.clone()),
+        ("Documentation", links.documentation.clone()),
+        ("Source", links.source.clone()),
+        ("Community", links.community.clone()),
+        ("Privacy policy", links.privacy_policy.clone()),
+    ]
+}
+
+/// Gallery with a selectable stage. Renders nothing without media.
+#[component]
+pub fn StorePageGallery(media: Vec<StorePageMedia>) -> impl IntoView {
+    let media = gallery_media(&media);
+    let selected = RwSignal::new(0usize);
+    let expanded = RwSignal::new(false);
+    let close_media_ref = NodeRef::<leptos::html::Button>::new();
+    let selected_media = StoredValue::new(media.clone());
+    (!media.is_empty()).then(|| view! {
+        <section class="v2-detail-section" aria-labelledby="store-page-media-title">
+            <p class="v2-store-kicker">"Media"</p><h2 id="store-page-media-title">"Gallery"</h2>
+            <div class="v2-detail-media-stage">{move || selected_media.get_value().get(selected.get()).cloned().map(media_view)}</div>
+            <button type="button" class="v2-btn-secondary v2-detail-expand-media" on:click=move |_| expanded.set(true)>"Expand media"</button>
+            <Dialog
+                id="store-page-media"
+                open=Signal::derive(move || expanded.get())
+                title="Expanded media"
+                kicker="Media"
+                width=DialogWidth::Wide
+                // Nothing is pending behind this dialog, so every channel
+                // dismisses it. It is a viewer, not a confirmation.
+                policy=media_close_contract().0
+                dismissal=media_close_contract().1
+                initial_focus=DialogInitialFocus::Button(close_media_ref)
+                close_label="Close expanded media"
+                on_close=UnsyncCallback::new(move |request: DialogCloseRequest| {
+                    if request.action == DialogCloseAction::Dismiss {
+                        expanded.set(false);
+                    }
+                })
+                actions=move || view! {
+                    <button
+                        node_ref=close_media_ref
+                        type="button"
+                        class="v2-btn-secondary"
+                        on:click=move |_| expanded.set(false)
+                    >"Close media"</button>
+                }
+            >
+                <div>{move || selected_media.get_value().get(selected.get()).cloned().map(media_view)}</div>
+            </Dialog>
+            <div class="v2-detail-media-thumbs" role="list" aria-label="Select game media">
+                {media.clone().into_iter().enumerate().map(|(index, item)| {
+                    let thumbnail = item.thumbnail_url.clone().unwrap_or_else(|| {
+                        if item.media_type == "video" {
+                            VIDEO_THUMBNAIL_FALLBACK.to_string()
+                        } else {
+                            item.url.clone()
+                        }
+                    });
+                    view! { <button type="button" class="v2-detail-media-thumb" class:active=move || selected.get() == index aria-pressed=move || aria_bool(selected.get() == index) on:click=move |_| selected.set(index)>
+                        <img src=thumbnail alt=item.alt.unwrap_or_else(|| format!("Select {}", label(&item.role))) on:error=use_fallback_cover />
+                    </button> }
+                }).collect_view()}
+            </div>
+        </section>
+    })
+}
+
+/// The long description. Renders nothing without one.
+#[component]
+pub fn StorePageDescription(
+    html: Option<SafeStorePageHtml>,
+    #[prop(optional)] preview: bool,
+) -> impl IntoView {
+    html.map(|html| view! { <section class="v2-detail-section"><p class="v2-store-kicker">"About"</p><h2>"About this game"</h2><SafeStorePageContent html=html preview=preview /></section> })
+}
+
+/// Feature sections, each with its optional media.
+#[component]
+pub fn StorePageSections(
+    sections: Vec<StorePageDetailSection>,
+    media: Vec<StorePageMedia>,
+    #[prop(optional)] preview: bool,
+) -> impl IntoView {
+    let media_by_id = media
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect::<HashMap<_, _>>();
+    sections.into_iter().map(|section| {
+        let media = section.media_id.as_ref().and_then(|id| media_by_id.get(id)).cloned();
+        let class = match section.layout.as_str() {
+            "media-left" | "media-right" => "v2-detail-section grid gap-5 md:grid-cols-2",
+            "media-wide" => "v2-detail-section space-y-5",
+            _ => "v2-detail-section",
+        };
+        let media_before = (section.layout == "media-left").then(|| media.clone()).flatten();
+        let media_after = (section.layout != "media-left").then_some(media).flatten();
+        view! { <section class=class>
+            {media_before.map(media_view)}
+            <div><h2>{section.heading}</h2><SafeStorePageContent html=section.body_html preview=preview /></div>
+            {media_after.map(media_view)}
+        </section> }
+    }).collect_view()
+}
+
+/// System requirements per platform. Renders nothing without any.
+#[component]
+pub fn StorePageRequirements(requirements: Vec<StorePagePlatformRequirements>) -> impl IntoView {
+    (!requirements.is_empty()).then(|| view! {
+        <section class="v2-detail-section"><p class="v2-store-kicker">"System requirements"</p><h2>"Requirements"</h2>
+            {requirements.into_iter().map(|requirement| view! { <article class="v2-detail-requirement"><h3>{label(&requirement.platform)}</h3>
+                {[("Minimum", requirement.minimum), ("Recommended", requirement.recommended)].into_iter().filter_map(|(heading, tier)| tier.map(|tier| view! { <div class="v2-detail-note"><h4>{heading}</h4><dl>{tier_rows(&tier).into_iter().map(|(name, value)| view! { <div class="v2-detail-requirement-grid"><dt>{name}</dt><dd>{value}</dd></div> }).collect_view()}</dl></div> })).collect_view()}
+            </article> }).collect_view()}
+        </section>
+    })
+}
+
+/// Supported languages. Renders nothing without any.
+#[component]
+pub fn StorePageLanguages(languages: Vec<StorePageLanguage>) -> impl IntoView {
+    (!languages.is_empty()).then(|| view! {
+        <section class="v2-detail-section"><p class="v2-store-kicker">"Languages"</p><h2>"Language support"</h2><div class="v2-store-page-facts">
+            {languages.into_iter().map(|language| view! { <div class="v2-detail-note"><strong lang=language.code.clone()>{language_display_name(&language.code)}</strong><p class="v2-store-help">{[language.interface.then_some("Interface"), language.audio.then_some("Audio"), language.subtitles.then_some("Subtitles")].into_iter().flatten().collect::<Vec<_>>().join(" · ")}</p></div> }).collect_view()}
+        </div></section>
+    })
+}
+
+/// Accessibility entries worth showing a buyer. Renders nothing without any.
+#[component]
+pub fn StorePageAccessibilityList(entries: Vec<StorePageAccessibility>) -> impl IntoView {
+    let entries = buyer_accessibility(&entries);
+    (!entries.is_empty()).then(|| view! {
+        <section class="v2-detail-section"><p class="v2-store-kicker">"Accessibility"</p><h2>"Accessibility features"</h2><p class="v2-store-help">"Accessibility information provided by the publisher."</p><ul class="v2-store-page-facts">
+            {entries.into_iter().map(|entry| view! { <li class="v2-detail-note"><strong>{label(&entry.feature)}</strong>{if entry.supported { " · Supported" } else { " · Not supported" }}{entry.notes.map(|notes| view! { <p class="v2-store-help">{notes}</p> })}</li> }).collect_view()}
+        </ul></section>
+    })
+}
+
+/// Official links. In a preview they are shown but never followed.
+#[component]
+pub fn StorePageLinkList(links: StorePageLinks, #[prop(optional)] preview: bool) -> impl IntoView {
+    let rows = link_rows(&links);
+    rows.iter().any(|(_, value)| value.is_some()).then(|| view! {
+        <section class="v2-detail-section"><p class="v2-store-kicker">"Links"</p><h2>"Official links"</h2><div class="v2-detail-link-row">
+            {rows.into_iter().filter_map(|(name, value)| value.map(|url| if preview {
+                view! { <span class="v2-detail-link v2-detail-link-disabled" title=url>{name}</span> }.into_any()
+            } else {
+                view! { <a class="v2-detail-link" href=url target="_blank" rel="noopener noreferrer">{name}</a> }.into_any()
+            })).collect_view()}
+        </div></section>
+    })
+}
+
+/// The rich part of a store page, in buyer order. The publisher's page editor
+/// renders the same region components, so what is edited is what buyers see.
 #[component]
 pub fn StorePageRichDetail(
     presentation: GameDetailPresentation,
     #[prop(optional)] preview: bool,
 ) -> impl IntoView {
-    let media = presentation
-        .media
-        .iter()
-        .filter(|item| matches!(item.role.as_str(), "hero" | "screenshot" | "trailer"))
-        .cloned()
-        .collect::<Vec<_>>();
-    let selected = RwSignal::new(0usize);
-    let expanded = RwSignal::new(false);
-    let close_media_ref = NodeRef::<leptos::html::Button>::new();
-    let selected_media = StoredValue::new(media.clone());
-    let media_by_id = presentation
-        .media
-        .iter()
-        .map(|item| (item.id.clone(), item.clone()))
-        .collect::<HashMap<_, _>>();
-    let links = [
-        ("Website", presentation.links.website.clone()),
-        ("Support", presentation.links.support.clone()),
-        ("Documentation", presentation.links.documentation.clone()),
-        ("Source", presentation.links.source.clone()),
-        ("Community", presentation.links.community.clone()),
-        ("Privacy policy", presentation.links.privacy_policy.clone()),
-    ];
-    let requirements_when = presentation.requirements.clone();
-    let requirements_view = presentation.requirements.clone();
-    let languages_when = presentation.languages.clone();
-    let languages_view = presentation.languages.clone();
-    let accessibility = buyer_accessibility(&presentation.accessibility);
-    let accessibility_when = accessibility.clone();
-    let accessibility_view = accessibility;
-    let links_when = links.clone();
-    let links_view = links.clone();
+    let GameDetailPresentation {
+        description_html,
+        media,
+        sections,
+        requirements,
+        languages,
+        accessibility,
+        links,
+        ..
+    } = presentation;
     view! {
-        <Show when=move || !selected_media.get_value().is_empty()>
-            <section class="v2-detail-section" aria-labelledby="store-page-media-title">
-                <p class="v2-store-kicker">"Media"</p><h2 id="store-page-media-title">"Gallery"</h2>
-                <div class="v2-detail-media-stage">{move || selected_media.get_value().get(selected.get()).cloned().map(media_view)}</div>
-                <button type="button" class="v2-btn-secondary v2-detail-expand-media" on:click=move |_| expanded.set(true)>"Expand media"</button>
-                <Dialog
-                    id="store-page-media"
-                    open=Signal::derive(move || expanded.get())
-                    title="Expanded media"
-                    kicker="Media"
-                    width=DialogWidth::Wide
-                    // Nothing is pending behind this dialog, so every channel
-                    // dismisses it. It is a viewer, not a confirmation.
-                    policy=media_close_contract().0
-                    dismissal=media_close_contract().1
-                    initial_focus=DialogInitialFocus::Button(close_media_ref)
-                    close_label="Close expanded media"
-                    on_close=UnsyncCallback::new(move |request: DialogCloseRequest| {
-                        if request.action == DialogCloseAction::Dismiss {
-                            expanded.set(false);
-                        }
-                    })
-                    actions=move || view! {
-                        <button
-                            node_ref=close_media_ref
-                            type="button"
-                            class="v2-btn-secondary"
-                            on:click=move |_| expanded.set(false)
-                        >"Close media"</button>
-                    }
-                >
-                    <div>{move || selected_media.get_value().get(selected.get()).cloned().map(media_view)}</div>
-                </Dialog>
-                <div class="v2-detail-media-thumbs" role="list" aria-label="Select game media">
-                    {media.clone().into_iter().enumerate().map(|(index, item)| {
-                        let thumbnail = item.thumbnail_url.clone().unwrap_or_else(|| {
-                            if item.media_type == "video" {
-                                VIDEO_THUMBNAIL_FALLBACK.to_string()
-                            } else {
-                                item.url.clone()
-                            }
-                        });
-                        view! { <button type="button" class="v2-detail-media-thumb" class:active=move || selected.get() == index aria-pressed=move || aria_bool(selected.get() == index) on:click=move |_| selected.set(index)>
-                            <img src=thumbnail alt=item.alt.unwrap_or_else(|| format!("Select {}", label(&item.role))) on:error=use_fallback_cover />
-                        </button> }
-                    }).collect_view()}
-                </div>
-            </section>
-        </Show>
-
-        {presentation.description_html.map(|html| view! { <section class="v2-detail-section"><p class="v2-store-kicker">"About"</p><h2>"About this game"</h2><SafeStorePageContent html=html preview=preview /></section> })}
-
-        {presentation.sections.into_iter().map(|section| {
-            let media = section.media_id.as_ref().and_then(|id| media_by_id.get(id)).cloned();
-            let class = match section.layout.as_str() {
-                "media-left" | "media-right" => "v2-detail-section grid gap-5 md:grid-cols-2",
-                "media-wide" => "v2-detail-section space-y-5",
-                _ => "v2-detail-section",
-            };
-            let media_before = (section.layout == "media-left").then(|| media.clone()).flatten();
-            let media_after = (section.layout != "media-left").then_some(media).flatten();
-            view! { <section class=class>
-                {media_before.map(media_view)}
-                <div><h2>{section.heading}</h2><SafeStorePageContent html=section.body_html preview=preview /></div>
-                {media_after.map(media_view)}
-            </section> }
-        }).collect_view()}
-
-        <Show when=move || !requirements_when.is_empty()>
-            <section class="v2-detail-section"><p class="v2-store-kicker">"System requirements"</p><h2>"Requirements"</h2>
-                {requirements_view.clone().into_iter().map(|requirement| view! { <article class="v2-detail-requirement"><h3>{label(&requirement.platform)}</h3>
-                    {[("Minimum", requirement.minimum), ("Recommended", requirement.recommended)].into_iter().filter_map(|(heading, tier)| tier.map(|tier| view! { <div class="v2-detail-note"><h4>{heading}</h4><dl>{tier_rows(&tier).into_iter().map(|(name, value)| view! { <div class="v2-detail-requirement-grid"><dt>{name}</dt><dd>{value}</dd></div> }).collect_view()}</dl></div> })).collect_view()}
-                </article> }).collect_view()}
-            </section>
-        </Show>
-
-        <Show when=move || !languages_when.is_empty()>
-            <section class="v2-detail-section"><p class="v2-store-kicker">"Languages"</p><h2>"Language support"</h2><div class="v2-store-page-facts">
-                {languages_view.clone().into_iter().map(|language| view! { <div class="v2-detail-note"><strong lang=language.code.clone()>{language_display_name(&language.code)}</strong><p class="v2-store-help">{[language.interface.then_some("Interface"), language.audio.then_some("Audio"), language.subtitles.then_some("Subtitles")].into_iter().flatten().collect::<Vec<_>>().join(" · ")}</p></div> }).collect_view()}
-            </div></section>
-        </Show>
-
-        <Show when=move || !accessibility_when.is_empty()>
-            <section class="v2-detail-section"><p class="v2-store-kicker">"Accessibility"</p><h2>"Accessibility features"</h2><p class="v2-store-help">"Accessibility information provided by the publisher."</p><ul class="v2-store-page-facts">
-                {accessibility_view.clone().into_iter().map(|entry| view! { <li class="v2-detail-note"><strong>{label(&entry.feature)}</strong>{if entry.supported { " · Supported" } else { " · Not supported" }}{entry.notes.map(|notes| view! { <p class="v2-store-help">{notes}</p> })}</li> }).collect_view()}
-            </ul></section>
-        </Show>
-
-        <Show when=move || links_when.iter().any(|(_, value)| value.is_some())>
-            <section class="v2-detail-section"><p class="v2-store-kicker">"Links"</p><h2>"Official links"</h2><div class="v2-detail-link-row">
-                {links_view.clone().into_iter().filter_map(|(name, value)| value.map(|url| if preview {
-                    view! { <span class="v2-detail-link v2-detail-link-disabled" title=url>{name}</span> }.into_any()
-                } else {
-                    view! { <a class="v2-detail-link" href=url target="_blank" rel="noopener noreferrer">{name}</a> }.into_any()
-                })).collect_view()}
-            </div></section>
-        </Show>
+        <StorePageGallery media=media.clone() />
+        <StorePageDescription html=description_html preview=preview />
+        <StorePageSections sections=sections media=media preview=preview />
+        <StorePageRequirements requirements=requirements />
+        <StorePageLanguages languages=languages />
+        <StorePageAccessibilityList entries=accessibility />
+        <StorePageLinkList links=links preview=preview />
     }
 }
 
