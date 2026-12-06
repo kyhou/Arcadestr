@@ -9065,6 +9065,7 @@ fn main() {
             publisher_commands::save_publisher_draft,
             publisher_commands::delete_publisher_draft,
             publisher_commands::publisher_recovery_state,
+            publisher_commands::discard_publisher_operation,
             publisher_management::publisher_distribution_state,
             publisher_management::review_publisher_credential,
             publisher_management::revoke_publisher_credential,

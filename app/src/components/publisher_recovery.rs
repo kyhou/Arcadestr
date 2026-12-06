@@ -53,6 +53,9 @@ pub fn PublisherRecoveryPanel(
     /// Runs after an operation finished successfully.
     #[prop(optional)]
     on_finished: Option<Callback<()>>,
+    /// Runs after an unfinished publish was discarded.
+    #[prop(optional)]
+    on_discarded: Option<Callback<()>>,
     /// Build files picked in the open editor. With the files saved in the
     /// game's drafts, they are tried before asking for a file: one whose
     /// fingerprint matches a build of the interrupted publish is used.
@@ -69,8 +72,12 @@ pub fn PublisherRecoveryPanel(
     };
     let state = RwSignal::new(None::<PublisherRecoveryState>);
     let message = RwSignal::new(None::<String>);
-    let authorized = RwSignal::new(false);
+    // The last check couldn't read the saved publishes. Kept apart from
+    // `message` so a failed check is never presented as unfinished work.
+    let load_error = RwSignal::new(None::<String>);
     let uncertain = RwSignal::new(false);
+    // The operation whose Discard is awaiting confirmation.
+    let pending_discard = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     // Reselected archives, one per build the interrupted publish leased.
     let selection = RwSignal::new(Vec::<BuildSelectionRef>::new());
@@ -94,10 +101,11 @@ pub fn PublisherRecoveryPanel(
         if account_changed {
             state.set(None);
             message.set(None);
+            load_error.set(None);
         }
         selection.set(Vec::new());
-        authorized.set(false);
         uncertain.set(false);
+        pending_discard.set(None);
         busy.set(false);
         let Some(publisher) = publisher else { return };
         let response_auth = query_auth.clone();
@@ -107,8 +115,11 @@ pub fn PublisherRecoveryPanel(
                 return;
             }
             match result {
-                Ok(result) => state.set(Some(result)),
-                Err(error) => message.set(Some(error)),
+                Ok(result) => {
+                    load_error.set(None);
+                    state.set(Some(result));
+                }
+                Err(error) => load_error.set(Some(error)),
             }
         });
     });
@@ -181,7 +192,8 @@ pub fn PublisherRecoveryPanel(
     });
     let resume_auth = auth.clone();
     let resume = Callback::new(move |(operation_id, needs_archive): (String, bool)| {
-        if !authorized.get_untracked() || busy.get_untracked() {
+        // The click on the button naming the signing account is the consent.
+        if busy.get_untracked() {
             return;
         }
         let Some(publisher) = resume_auth.npub.get_untracked() else {
@@ -190,6 +202,8 @@ pub fn PublisherRecoveryPanel(
         let epoch = resume_auth.current_auth_flow();
         let response_auth = resume_auth.clone();
         let allow_uncertain = uncertain.get_untracked();
+        // Consent to repeat an upload covers this attempt only.
+        uncertain.set(false);
         let (pins, remembered) = state.with_untracked(|state| {
             let Some(state) = state.as_ref() else {
                 return (ArtifactPins::new(), Vec::new());
@@ -230,7 +244,7 @@ pub fn PublisherRecoveryPanel(
         }
         let chosen = selection.get_untracked();
         busy.set(true);
-        authorized.set(false);
+        pending_discard.set(None);
         spawn_local(async move {
             let mut matched = if needs_archive {
                 match_pins(&pins, &chosen)
@@ -317,43 +331,127 @@ pub fn PublisherRecoveryPanel(
             }
         });
     });
+    let discard_auth = auth.clone();
+    let discard = Callback::new(move |operation_id: String| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(publisher) = discard_auth.npub.get_untracked() else {
+            return;
+        };
+        let epoch = discard_auth.current_auth_flow();
+        let response_auth = discard_auth.clone();
+        busy.set(true);
+        spawn_local(async move {
+            let result =
+                tauri_bridge::invoke_discard_publisher_operation(publisher, operation_id).await;
+            if !response_auth.is_current_auth_flow(epoch) {
+                return;
+            }
+            busy.set(false);
+            pending_discard.set(None);
+            match result {
+                Ok(()) => {
+                    refresh.update(|v| *v = v.wrapping_add(1));
+                    message.set(Some(
+                        "Publish discarded. Your draft is kept; publishing it again starts a new publish."
+                            .into(),
+                    ));
+                    if let Some(on_discarded) = on_discarded {
+                        on_discarded.run(());
+                    }
+                }
+                Err(error) => message.set(Some(error)),
+            }
+        });
+    });
+    let signing_account = Signal::derive({
+        let auth = auth.clone();
+        move || auth.npub.get().map(|npub| short_npub(&npub))
+    });
     let pending = move || {
         state.with(|state| {
             state.as_ref().map_or(0, |state| {
                 state
                     .operations
                     .iter()
-                    .filter(|operation| {
-                        operation.state != "complete" && in_scope(&operation.coordinate)
-                    })
+                    .filter(|operation| is_unfinished(operation) && in_scope(&operation.coordinate))
                     .count()
             })
         })
     };
-    let has_work = move || message.get().is_some() || pending() > 0;
+    // Repeating an upload is only asked about when one's outcome is unknown.
+    let any_uncertain = move || {
+        state.with(|state| {
+            state.as_ref().is_some_and(|state| {
+                state
+                    .operations
+                    .iter()
+                    .filter(|operation| is_unfinished(operation) && in_scope(&operation.coordinate))
+                    .any(|operation| {
+                        state
+                            .checkpoints
+                            .iter()
+                            .find(|(id, _)| id == &operation.operation_id)
+                            .is_some_and(|(_, steps)| has_uncertain_outcome(steps))
+                    })
+            })
+        })
+    };
+    let has_pending = move || pending() > 0;
+    let has_work = move || message.get().is_some() || load_error.get().is_some() || has_pending();
+    let title = move || {
+        panel_title(
+            scoped,
+            pending(),
+            state.get().as_ref(),
+            load_error.get().is_some(),
+        )
+    };
     view! {
         <Show when=has_work>
         <section class="v2-hub-card v2-publisher-recovery" aria-labelledby="publisher-recovery-title">
             <div class="v2-create-row-between">
-                <h2 id="publisher-recovery-title" class="v2-create-section-title" data-testid="publisher-recovery-summary">{move || if scoped { scoped_summary(pending()) } else { recovery_summary(state.get().as_ref()) }}</h2>
+                <h2 id="publisher-recovery-title" class="v2-create-section-title" data-testid="publisher-recovery-summary">{title}</h2>
                 <button type="button" class="v2-btn-secondary" disabled=move || busy.get() on:click=move |_| refresh.update(|v| *v = v.wrapping_add(1))>"Check again"</button>
             </div>
-            <p class="v2-create-help">{if scoped {
-                "A publish of this game stopped before it finished. Finishing it re-sends exactly what was signed before and skips the steps that already worked. Nothing is retried automatically."
-            } else {
-                "These publishes stopped before they finished. Nothing is retried automatically. Resuming re-sends exactly what was signed before; it can't publish different content. To publish changes instead, open the game."
-            }}</p>
+            {move || load_error.get().map(|error| view! {
+                <p class="v2-create-inline-note" role="alert" data-testid="publisher-recovery-load-error">{error}</p>
+            })}
+            <Show when=has_pending>
+            <p class="v2-create-help">"Finishing sends the version you were publishing when it stopped and skips the steps that already worked. Changes you've made since stay in your draft; publish them after this finishes. Nothing is retried automatically."</p>
+            </Show>
             {move || state.get().map(|state| {
                 let checkpoints = state.checkpoints;
-                state.operations.into_iter().filter(|operation| operation.state != "complete" && in_scope(&operation.coordinate)).map(|operation| {
+                let stop_reasons = state.stop_reasons;
+                state.operations.into_iter().filter(|operation| is_unfinished(operation) && in_scope(&operation.coordinate)).map(|operation| {
                     let id = operation.operation_id.clone();
+                    let discard_id = operation.operation_id.clone();
+                    let confirm_id = operation.operation_id.clone();
                     let steps = checkpoints.iter().find(|(key, _)| key == &id).map(|(_, steps)| steps.clone()).unwrap_or_default();
                     let needs_archive = operation.artifact_hash.is_some();
+                    let progress = publish_progress(&operation, &steps);
+                    let discardable = arcadestr_core::publisher_recovery::can_discard(&operation, &steps);
+                    let finish_label = format!("Finish publishing {}", operation_title(&operation));
+                    let done_items = progress.done.clone();
+                    let stop_reason = stop_reasons
+                        .iter()
+                        .find(|(key, _)| key == &id)
+                        .map(|(_, reason)| super::publish::publish_error_message(reason));
                     view! {
-                        <article class="v2-hub-role-row">
-                            <p class="v2-hub-row-title">{operation_label(&operation.kind)}</p>
+                        <article class="v2-hub-role-row" data-testid="publisher-recovery-operation">
+                            <p class="v2-hub-row-title">{format!("{}: publishing didn't finish", operation_title(&operation))}</p>
+                            {stop_reason.map(|reason| view! {
+                                <p class="v2-create-inline-note" data-testid="publisher-recovery-stop-reason">{format!("Why it stopped: {reason}")}</p>
+                            })}
+                            {(!progress.done.is_empty()).then(|| view! {
+                                <p class="v2-create-help" data-testid="publisher-recovery-done">{format!("Done: {}.", progress.done.join(", "))}</p>
+                            })}
+                            {(!progress.todo.is_empty()).then(|| view! {
+                                <p class="v2-create-help" data-testid="publisher-recovery-todo">{format!("Still to do: {}.", progress.todo.join(", "))}</p>
+                            })}
                             {needs_archive.then(|| view! {
-                                <p class="v2-create-help">"This publish included a build. The build files saved with this game are checked first; select a file only if they don't match. A different file is rejected."</p>
+                                <p class="v2-create-help">"The build files saved with this game are checked first. You'll only be asked to select a file if they don't match, and it must be the same file as before."</p>
                             })}
                             <details class="v2-create-disclosure">
                                 <summary class="v2-create-disclosure-summary">"Technical details"</summary>
@@ -361,18 +459,43 @@ pub fn PublisherRecoveryPanel(
                                 <p class="v2-create-mono-value">{format!("Operation {} · build fingerprints {}", operation.operation_id, pin_summary(operation.artifact_hash.as_deref()))}</p>
                                 {steps.into_iter().map(|step| view! { <p class="v2-create-mono-value">{format!("{} · {} · {}{}", step.kind, step.target, checkpoint_label(false, &step.kind, &step.state), step.last_error.map(|error| format!(" · previous attempt: {error}")).unwrap_or_default())}</p> }).collect_view()}
                             </details>
+                            {move || if pending_discard.get().as_deref() == Some(confirm_id.as_str()) {
+                                let confirm_id = confirm_id.clone();
+                                view! {
+                                    <div class="v2-publisher-scope-warning" role="alert" data-testid="publisher-recovery-discard-confirm">
+                                        <strong>"Discard this publish?"</strong>
+                                        <span>{discard_consequences(&done_items)}</span>
+                                        <div class="v2-publisher-actions">
+                                            <button type="button" class="v2-btn-danger" disabled=move || busy.get() on:click=move |_| discard.run(confirm_id.clone())>"Discard publish"</button>
+                                            <button type="button" class="v2-btn-secondary" disabled=move || busy.get() on:click=move |_| pending_discard.set(None)>"Keep"</button>
+                                        </div>
+                                    </div>
+                                }.into_any()
+                            } else {
+                                ().into_any()
+                            }}
                             <div class="v2-publisher-actions">
+                                <button type="button" class="v2-btn-primary" data-testid="publisher-recovery-finish" disabled=move || busy.get() on:click=move |_| resume.run((id.clone(), needs_archive))>{finish_label}</button>
                                 {needs_archive.then(|| view! {
                                     <button type="button" class="v2-btn-secondary" disabled=move || busy.get() on:click=move |_| select_archive.run(())>"Select build file"</button>
                                 })}
-                                <button type="button" class="v2-btn-primary" disabled=move || busy.get() || !authorized.get() on:click=move |_| resume.run((id.clone(), needs_archive))>{if scoped { "Finish publishing" } else { "Resume publish" }}</button>
+                                {discardable.then(|| view! {
+                                    <button type="button" class="v2-btn-secondary" data-testid="publisher-recovery-discard" disabled=move || busy.get() on:click=move |_| pending_discard.set(Some(discard_id.clone()))>"Discard…"</button>
+                                })}
                             </div>
                         </article>
                     }
                 }).collect_view()
             })}
-            <label class="v2-create-checkbox-row"><input type="checkbox" prop:checked=move || authorized.get() on:change:target=move |event| authorized.set(event.target().checked()) />"Resume with my active account."</label>
-            <label class="v2-create-checkbox-row"><input type="checkbox" prop:checked=move || uncertain.get() on:change:target=move |event| uncertain.set(event.target().checked()) />"If it's unclear whether an upload finished, it's OK to send the same build again."</label>
+            <Show when=has_pending>
+            <p class="v2-create-help" data-testid="publisher-recovery-account">{move || match signing_account.get() {
+                Some(account) => format!("Finishing signs with your active account, {account}."),
+                None => "Sign in with the account that started this publish to finish it.".into(),
+            }}</p>
+            </Show>
+            <Show when=any_uncertain>
+            <label class="v2-create-checkbox-row"><input type="checkbox" data-testid="publisher-recovery-uncertain" prop:checked=move || uncertain.get() on:change:target=move |event| uncertain.set(event.target().checked()) />"It's unclear whether an earlier upload finished. It's OK to send the same build again."</label>
+            </Show>
             {move || message.get().map(|message| view! { <p class="v2-create-inline-note" role="status">{message}</p> })}
             {move || prepare_progress.get().map(|progress| view! {
                 <p class="v2-create-help">{format!("{} {}%", match progress.phase {
@@ -471,13 +594,123 @@ fn pin_summary(pins: Option<&str>) -> String {
     }
 }
 
-/// Unfinished operations need publisher action; completed ones are history.
+/// Unfinished operations need publisher action; completed and discarded
+/// ones are history.
+fn is_unfinished(operation: &arcadestr_core::publisher_recovery::PublisherOperation) -> bool {
+    operation.state == "incomplete"
+}
+
 fn incomplete_operations(state: &PublisherRecoveryState) -> usize {
     state
         .operations
         .iter()
-        .filter(|operation| operation.state != "complete")
+        .filter(|operation| is_unfinished(operation))
         .count()
+}
+
+/// "npub1abcd…wxyz" for naming the signing account.
+fn short_npub(npub: &str) -> String {
+    let chars = npub.chars().collect::<Vec<_>>();
+    if chars.len() <= 16 {
+        return npub.to_owned();
+    }
+    format!(
+        "{}…{}",
+        chars[..10].iter().collect::<String>(),
+        chars[chars.len() - 4..].iter().collect::<String>()
+    )
+}
+
+/// The game's name for a game publish, else the plain operation name.
+fn operation_title(operation: &arcadestr_core::publisher_recovery::PublisherOperation) -> String {
+    let title = operation.intent["request"]["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && operation.kind == "listing");
+    match title {
+        Some(title) => title.to_owned(),
+        None => operation_label(&operation.kind),
+    }
+}
+
+/// What an interrupted publish already did and what finishing it will do,
+/// in the publisher's words.
+#[derive(Debug, Default, PartialEq)]
+struct PublishProgress {
+    done: Vec<&'static str>,
+    todo: Vec<&'static str>,
+}
+
+fn publish_progress(
+    operation: &arcadestr_core::publisher_recovery::PublisherOperation,
+    steps: &[arcadestr_core::publisher_recovery::PublisherCheckpoint],
+) -> PublishProgress {
+    let mut progress = PublishProgress::default();
+    if operation.kind != "listing" {
+        return progress;
+    }
+    let acknowledged = |step: &&arcadestr_core::publisher_recovery::PublisherCheckpoint| {
+        step.state == "acknowledged"
+    };
+    let relayed = |kind: u64| {
+        steps
+            .iter()
+            .filter(acknowledged)
+            .any(|step| step.kind == "relay" && step.intent["event"]["kind"].as_u64() == Some(kind))
+    };
+    if steps
+        .iter()
+        .filter(acknowledged)
+        .any(|step| step.kind == "provision")
+    {
+        progress.done.push("distribution server set up");
+    }
+    if relayed(30406) {
+        progress.done.push("access permission published");
+    }
+    if operation.artifact_hash.is_some() {
+        let uploads = steps
+            .iter()
+            .filter(|step| step.kind == "upload")
+            .collect::<Vec<_>>();
+        if !uploads.is_empty() && uploads.iter().all(acknowledged) {
+            progress.done.push("build uploaded");
+        } else {
+            progress.todo.push("upload the build");
+        }
+    }
+    if relayed(30402) {
+        progress.done.push("game page published");
+    } else {
+        progress.todo.push("publish the game page");
+    }
+    progress
+}
+
+/// An external step was started but never acknowledged, so it may or may
+/// not have happened. Declarations (`distribution`) are not actions.
+fn has_uncertain_outcome(
+    steps: &[arcadestr_core::publisher_recovery::PublisherCheckpoint],
+) -> bool {
+    steps.iter().any(|step| {
+        matches!(step.kind.as_str(), "provision" | "upload")
+            && step.state == "prepared"
+            && step.outcome.is_none()
+    })
+}
+
+fn discard_consequences(done: &[&str]) -> String {
+    let kept = if done.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " What already happened stays as it is ({}); without a game page it isn't visible in the store.",
+            done.join(", ")
+        )
+    };
+    format!(
+        "Nothing more will be sent.{kept} Your draft is kept, and publishing it again starts a new publish."
+    )
 }
 
 fn recovery_summary(state: Option<&PublisherRecoveryState>) -> String {
@@ -485,6 +718,24 @@ fn recovery_summary(state: Option<&PublisherRecoveryState>) -> String {
         Some(0) | None => "Unfinished publishing".into(),
         Some(1) => "Unfinished publishing · 1 to resolve".into(),
         Some(count) => format!("Unfinished publishing · {count} to resolve"),
+    }
+}
+
+/// A failed check with nothing known to resume is not unfinished work; an
+/// earlier result that still lists publishes keeps its title.
+fn panel_title(
+    scoped: bool,
+    pending: usize,
+    state: Option<&PublisherRecoveryState>,
+    load_failed: bool,
+) -> String {
+    if load_failed && pending == 0 {
+        return "Couldn't check for unfinished publishing".into();
+    }
+    if scoped {
+        scoped_summary(pending)
+    } else {
+        recovery_summary(state)
     }
 }
 
@@ -538,6 +789,7 @@ mod checkpoint_label_tests {
             drafts: vec![],
             operations: vec![operation("complete")],
             checkpoints: vec![],
+            stop_reasons: vec![],
         };
         assert_eq!(recovery_summary(Some(&state)), "Unfinished publishing");
         state.operations.push(operation("incomplete"));
@@ -546,6 +798,134 @@ mod checkpoint_label_tests {
             recovery_summary(Some(&state)),
             "Unfinished publishing · 1 to resolve"
         );
+    }
+
+    fn listing(state: &str) -> arcadestr_core::publisher_recovery::PublisherOperation {
+        arcadestr_core::publisher_recovery::PublisherOperation {
+            operation_id: "op".into(),
+            kind: "listing".into(),
+            coordinate: "30402:pk:game".into(),
+            intent: serde_json::json!({"request":{"title":"  Overdrain "}}),
+            artifact_hash: Some("{}".into()),
+            state: state.into(),
+            result: None,
+        }
+    }
+
+    fn step(
+        kind: &str,
+        state: &str,
+        intent: serde_json::Value,
+    ) -> arcadestr_core::publisher_recovery::PublisherCheckpoint {
+        arcadestr_core::publisher_recovery::PublisherCheckpoint {
+            step_id: format!("{kind}:x"),
+            kind: kind.into(),
+            target: "t".into(),
+            intent,
+            state: state.into(),
+            outcome: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn a_stalled_publish_says_what_was_done_and_what_finishing_does() {
+        use super::{publish_progress, PublishProgress};
+        // Key provisioned and authorization published; no upload, no page.
+        let steps = vec![
+            step("distribution", "prepared", serde_json::json!({})),
+            step(
+                "provision",
+                "acknowledged",
+                serde_json::json!({"scope":"game"}),
+            ),
+            step(
+                "signed_event",
+                "acknowledged",
+                serde_json::json!({"kind":30406}),
+            ),
+            step(
+                "relay",
+                "acknowledged",
+                serde_json::json!({"event":{"kind":30406}}),
+            ),
+        ];
+        assert_eq!(
+            publish_progress(&listing("incomplete"), &steps),
+            PublishProgress {
+                done: vec!["distribution server set up", "access permission published"],
+                todo: vec!["upload the build", "publish the game page"],
+            }
+        );
+        let mut finished = steps.clone();
+        finished.push(step("upload", "acknowledged", serde_json::json!({})));
+        finished.push(step(
+            "relay",
+            "acknowledged",
+            serde_json::json!({"event":{"kind":30402}}),
+        ));
+        assert!(publish_progress(&listing("incomplete"), &finished)
+            .todo
+            .is_empty());
+        // An upload that never acknowledged is still to do.
+        let mut uncertain = steps;
+        uncertain.push(step("upload", "prepared", serde_json::json!({})));
+        assert_eq!(
+            publish_progress(&listing("incomplete"), &uncertain).todo,
+            vec!["upload the build", "publish the game page"]
+        );
+    }
+
+    #[test]
+    fn only_unacknowledged_actions_ask_to_repeat_an_upload() {
+        use super::has_uncertain_outcome;
+        assert!(!has_uncertain_outcome(&[step(
+            "distribution",
+            "prepared",
+            serde_json::json!({})
+        )]));
+        assert!(!has_uncertain_outcome(&[step(
+            "upload",
+            "acknowledged",
+            serde_json::json!({})
+        )]));
+        assert!(has_uncertain_outcome(&[step(
+            "upload",
+            "prepared",
+            serde_json::json!({})
+        )]));
+        assert!(has_uncertain_outcome(&[step(
+            "provision",
+            "prepared",
+            serde_json::json!({})
+        )]));
+    }
+
+    #[test]
+    fn publishes_are_named_after_their_game_and_discarded_ones_are_history() {
+        use super::{is_unfinished, operation_title, short_npub};
+        assert_eq!(operation_title(&listing("incomplete")), "Overdrain");
+        let mut untitled = listing("incomplete");
+        untitled.intent = serde_json::json!({});
+        assert_eq!(operation_title(&untitled), "Game publish");
+        assert!(is_unfinished(&listing("incomplete")));
+        assert!(!is_unfinished(&listing("discarded")));
+        assert!(!is_unfinished(&listing("complete")));
+        assert_eq!(
+            short_npub("npub1abcdefghijklmnopqrstuvwxyz"),
+            "npub1abcde…wxyz"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_is_not_presented_as_unfinished_work() {
+        use super::panel_title;
+        let check_failed = "Couldn't check for unfinished publishing";
+        assert_eq!(panel_title(false, 0, None, true), check_failed);
+        assert_eq!(panel_title(true, 0, None, true), check_failed);
+        // A retained earlier result that still has work keeps its title.
+        assert_eq!(panel_title(true, 1, None, true), "Publishing didn't finish");
+        assert_eq!(panel_title(false, 0, None, false), "Unfinished publishing");
     }
 
     #[test]

@@ -77,6 +77,22 @@ pub(crate) struct LocalGameDraft {
     pub draft_id: String,
     pub title: String,
     pub revision: u64,
+    /// The game identifier an earlier publish of this draft set up, if any.
+    pub game_d_tag: Option<String>,
+}
+
+/// Games with an unfinished game publish, by identifier.
+pub(crate) fn unfinished_publish_games(
+    state: &arcadestr_core::publisher_recovery::PublisherRecoveryState,
+) -> HashSet<String> {
+    state
+        .operations
+        .iter()
+        .filter(|operation| operation.kind == "listing" && operation.state == "incomplete")
+        .filter_map(|operation| operation.coordinate.splitn(3, ':').nth(2))
+        .filter(|d_tag| !d_tag.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Unpublished game drafts from the account's local drafts. Drafts of live
@@ -98,6 +114,16 @@ pub(crate) fn local_game_drafts(
                 .unwrap_or("Untitled game")
                 .to_string(),
             revision: draft.revision,
+            game_d_tag: ["/identity/d_tag", "/identity/pending_d_tag"]
+                .iter()
+                .find_map(|pointer| {
+                    draft
+                        .payload
+                        .pointer(pointer)
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|d_tag| !d_tag.is_empty())
+                })
+                .map(str::to_string),
         })
         .collect()
 }
@@ -846,6 +872,10 @@ fn PublishedGamesView(
     let saved_drafts =
         RwSignal::new(Vec::<arcadestr_core::publisher_recovery::PublisherDraft>::new());
     let drafts_generation = RwSignal::new(0_u64);
+    // The last load of local drafts failed, so `saved_drafts` may be incomplete.
+    let drafts_load_failed = RwSignal::new(false);
+    // Games whose publish stopped before it finished.
+    let unfinished_games = RwSignal::new(HashSet::<String>::new());
     let pending_draft_delete = RwSignal::new(None::<String>);
     let auth_for_drafts = auth.clone();
     let load_drafts = Callback::new(move |()| {
@@ -853,6 +883,8 @@ fn PublishedGamesView(
         let request_generation = drafts_generation.get_untracked();
         let Some(publisher) = auth_for_drafts.npub.get_untracked() else {
             saved_drafts.set(Vec::new());
+            unfinished_games.set(HashSet::new());
+            drafts_load_failed.set(false);
             return;
         };
         let auth_for_request = auth_for_drafts.clone();
@@ -868,8 +900,15 @@ fn PublishedGamesView(
                 return;
             }
             match result {
-                Ok(state) => saved_drafts.set(state.drafts),
-                Err(error) => warn!("publisher drafts could not be loaded: {}", error),
+                Ok(state) => {
+                    drafts_load_failed.set(false);
+                    unfinished_games.set(unfinished_publish_games(&state));
+                    saved_drafts.set(state.drafts);
+                }
+                Err(error) => {
+                    warn!("publisher drafts could not be loaded: {}", error);
+                    drafts_load_failed.set(true);
+                }
             }
         });
     });
@@ -1234,7 +1273,15 @@ fn PublishedGamesView(
                 PublisherSignerState::Unknown => "You can create and edit games while your signing app is checked.",
             }}</p>
 
-            <crate::components::publisher_recovery::PublisherRecoveryPanel />
+            <crate::components::publisher_recovery::PublisherRecoveryPanel on_finished=load_drafts on_discarded=load_drafts />
+
+            {move || drafts_load_failed.get().then(|| view! {
+                <div class="v2-publisher-scope-warning" role="alert" data-testid="publisher-drafts-load-error">
+                    <strong>"Couldn't load drafts saved on this device"</strong>
+                    <span>"Your drafts haven't been deleted. Try again in a moment."</span>
+                    <button type="button" class="v2-btn-secondary" on:click=move |_| load_drafts.run(())>"Try again"</button>
+                </div>
+            })}
 
             {move || {
                 let drafts = local_drafts.get();
@@ -1248,6 +1295,12 @@ fn PublishedGamesView(
                                 let pending_id = draft.draft_id.clone();
                                 let title = draft.title.clone();
                                 let delete = draft.clone();
+                                let game_d_tag = draft.game_d_tag.clone();
+                                let stalled = move || {
+                                    game_d_tag
+                                        .as_ref()
+                                        .is_some_and(|d_tag| unfinished_games.with(|games| games.contains(d_tag)))
+                                };
                                 view! {
                                     <article class="v2-publisher-game-row">
                                         <div class="v2-publisher-row-art"><GameArtwork title=title.clone() state=artwork_state_from_url(None) role=ArtworkRole::Thumbnail /></div>
@@ -1255,6 +1308,9 @@ fn PublishedGamesView(
                                             <div class="v2-publisher-row-title"><h2>{title}</h2></div>
                                             <div class="v2-publisher-row-statuses">
                                                 <StatusChip label="Draft · not published" variant=StatusChipVariant::Draft icon=None size=StatusChipSize::Compact />
+                                                {move || stalled().then(|| view! {
+                                                    <StatusChip label="Publishing didn't finish" variant=StatusChipVariant::Warning icon=None size=StatusChipSize::Compact />
+                                                })}
                                             </div>
                                         </div>
                                         <div class="v2-publisher-row-actions">
@@ -1302,6 +1358,10 @@ fn PublishedGamesView(
                     }
                     .into_any()
                 }
+                // Local drafts couldn't be read, so "no games" would be a guess.
+                PublisherDashboardState::Empty if drafts_load_failed.get() => view! {
+                    <p class="v2-publisher-summary-state">"No published games found for this account."</p>
+                }.into_any(),
                 PublisherDashboardState::Empty if !local_drafts.get().is_empty() => view! {
                     <p class="v2-publisher-summary-state">"No published games yet. Continue a draft above and publish it when it's ready."</p>
                 }.into_any(),
@@ -2979,7 +3039,7 @@ mod tests {
             draft(
                 "local:two",
                 "listing",
-                serde_json::json!({"form": {"title": ""}}),
+                serde_json::json!({"form": {"title": ""}, "identity": {"d_tag": null, "pending_d_tag": "pending-game"}}),
             ),
             draft("local:three", "listing", serde_json::json!("not an object")),
             draft(
@@ -2996,22 +3056,54 @@ mod tests {
                     draft_id: "local:one".into(),
                     title: "Neon Drifter".into(),
                     revision: 3,
+                    game_d_tag: None,
                 },
                 LocalGameDraft {
                     draft_id: "local:two".into(),
                     title: "Untitled game".into(),
                     revision: 3,
+                    game_d_tag: Some("pending-game".into()),
                 },
                 LocalGameDraft {
                     draft_id: "local:three".into(),
                     title: "Untitled game".into(),
                     revision: 3,
+                    game_d_tag: None,
                 },
             ]
         );
         assert_eq!(
             games_with_local_changes(&drafts),
             HashSet::from(["live".to_string()])
+        );
+    }
+
+    #[test]
+    fn only_unfinished_game_publishes_mark_their_game() {
+        use arcadestr_core::publisher_recovery::{PublisherOperation, PublisherRecoveryState};
+        let operation = |id: &str, kind: &str, state: &str| PublisherOperation {
+            operation_id: id.into(),
+            kind: kind.into(),
+            coordinate: format!("30402:pk:{id}"),
+            intent: serde_json::Value::Null,
+            artifact_hash: None,
+            state: state.into(),
+            result: None,
+        };
+        let state = PublisherRecoveryState {
+            drafts: vec![],
+            operations: vec![
+                operation("stalled", "listing", "incomplete"),
+                operation("done", "listing", "complete"),
+                operation("dropped", "listing", "discarded"),
+                operation("page", "store_page", "incomplete"),
+            ],
+            checkpoints: vec![],
+            stop_reasons: vec![],
+        };
+        assert_eq!(
+            unfinished_publish_games(&state),
+            HashSet::from(["stalled".to_string()])
         );
     }
 

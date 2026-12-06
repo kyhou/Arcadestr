@@ -6726,7 +6726,7 @@ pub fn PublishView(
                     if recovery.as_ref().is_err()
                         || recovery.ok().is_some_and(|state| {
                             state.operations.iter().any(|operation| {
-                                operation.operation_id == prior && operation.state != "complete"
+                                operation.operation_id == prior && operation.state == "incomplete"
                             })
                         })
                     {
@@ -8338,6 +8338,10 @@ pub fn PublishView(
                     } else {
                         "Publishing finished. Your game is live; find it under Your games.".into()
                     }));
+                })
+                on_discarded=Callback::new(move |()| {
+                    publication_state.set(PublicationState::default());
+                    error_message.set(None);
                 })
             />
 

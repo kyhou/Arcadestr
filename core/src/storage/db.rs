@@ -195,6 +195,9 @@ const MIGRATION_31_BLOSSOM_STAGED_MEDIA: &str =
 // Migration 32: draft build archives picked but not published yet
 const MIGRATION_32_ARCHIVE_SELECTIONS: &str =
     include_str!("../../migrations/032_archive_selections.sql");
+// Migration 33: why an unfinished publisher operation last stopped
+const MIGRATION_33_PUBLISHER_OPERATION_STOP_REASON: &str =
+    include_str!("../../migrations/033_publisher_operation_stop_reason.sql");
 
 #[cfg(test)]
 const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
@@ -305,6 +308,11 @@ const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
         32,
         "032_archive_selections.sql",
         MIGRATION_32_ARCHIVE_SELECTIONS,
+    ),
+    (
+        33,
+        "033_publisher_operation_stop_reason.sql",
+        MIGRATION_33_PUBLISHER_OPERATION_STOP_REASON,
     ),
 ];
 
@@ -443,6 +451,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         name: "032_archive_selections.sql",
         sql: MIGRATION_32_ARCHIVE_SELECTIONS,
+    },
+    Migration {
+        name: "033_publisher_operation_stop_reason.sql",
+        sql: MIGRATION_33_PUBLISHER_OPERATION_STOP_REASON,
     },
 ];
 

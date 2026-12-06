@@ -393,3 +393,344 @@ async fn concurrent_draft_saves_admit_only_one_revision() {
     assert_ne!(first.is_ok(), second.is_ok());
     assert_eq!(repo.drafts("alice").await.expect("read")[0].revision, 2);
 }
+
+fn step(id: &str, kind: &str, intent: serde_json::Value) -> PublisherCheckpoint {
+    PublisherCheckpoint {
+        step_id: id.into(),
+        kind: kind.into(),
+        target: "https://operator.test".into(),
+        intent,
+        state: "prepared".into(),
+        outcome: None,
+        last_error: None,
+    }
+}
+
+fn authorization(publisher: &str, d_tag: &str) -> serde_json::Value {
+    json!({"kind":30406,"tags":[["d","auth"],["a",format!("30402:{publisher}:{d_tag}")],["p","operator"],["status","active"]]})
+}
+
+#[test]
+fn retained_identity_is_the_game_the_external_steps_named() {
+    let alice = "a".repeat(64);
+    assert_eq!(retained_game_identity(&alice, &[]), Ok(None));
+    // A declaration names no game.
+    let declared = step("distribution:x", "distribution", json!({"operator":"op"}));
+    assert_eq!(
+        retained_game_identity(&alice, &[declared.clone()]),
+        Ok(None)
+    );
+
+    let steps = vec![
+        declared,
+        step("provision:x:new", "provision", json!({"scope":"new"})),
+        step("signed:30406", "signed_event", authorization(&alice, "new")),
+        step(
+            "signed:30402:new",
+            "signed_event",
+            json!({"kind":30402,"tags":[["d","new"]]}),
+        ),
+        step(
+            "upload:x",
+            "upload",
+            json!({"coordinate":format!("30402:{alice}:new")}),
+        ),
+    ];
+    assert_eq!(
+        retained_game_identity(&alice, &steps),
+        Ok(Some("new".into()))
+    );
+}
+
+#[test]
+fn retained_identity_refuses_disagreeing_or_foreign_evidence() {
+    let alice = "a".repeat(64);
+    let bob = "b".repeat(64);
+    let provisioned = step("provision:x:new", "provision", json!({"scope":"new"}));
+
+    // Authorization for another game than the provisioned one.
+    let forked = vec![
+        provisioned.clone(),
+        step(
+            "signed:30406",
+            "signed_event",
+            authorization(&alice, "other"),
+        ),
+    ];
+    assert!(retained_game_identity(&alice, &forked).is_err());
+    // Authorization naming another publisher's listing.
+    let foreign = vec![step(
+        "signed:30406",
+        "signed_event",
+        authorization(&bob, "new"),
+    )];
+    assert!(retained_game_identity(&alice, &foreign).is_err());
+    // Malformed evidence is refused, not skipped.
+    for malformed in [
+        step("provision:x", "provision", json!({})),
+        step("provision:x", "provision", json!({"scope":""})),
+        step("signed:30402", "signing", json!({"kind":30402,"tags":[]})),
+        step(
+            "signed:30406",
+            "signing",
+            json!({"kind":30406,"tags":[["a","30402"]]}),
+        ),
+        step("upload:x", "upload", json!({"coordinate":"malformed"})),
+    ] {
+        assert!(
+            retained_game_identity(&alice, &[malformed.clone()]).is_err(),
+            "{malformed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settling_the_coordinate_follows_the_game_the_steps_set_up() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("publisher.db");
+    let db = Database::new(&path).await.expect("database");
+    let repo = PublisherRepository::new(db.pool().clone());
+    let alice = "a".repeat(64);
+    let coordinate = |d_tag: &str| format!("30402:{alice}:{d_tag}");
+    let mut op = operation("first-publish");
+    op.coordinate = coordinate("provisional");
+    repo.begin(&alice, &op).await.expect("begin");
+
+    // Before any external step the publish may settle on a fresh identity.
+    repo.settle_coordinate(&alice, "first-publish", &coordinate("minted"))
+        .await
+        .expect("settle before external steps");
+    repo.checkpoint(
+        &alice,
+        "first-publish",
+        &step("provision:x:minted", "provision", json!({"scope":"minted"})),
+    )
+    .await
+    .expect("provision");
+
+    // Afterwards only the provisioned game is accepted.
+    assert!(repo
+        .settle_coordinate(&alice, "first-publish", &coordinate("another"))
+        .await
+        .is_err());
+    repo.settle_coordinate(&alice, "first-publish", &coordinate("minted"))
+        .await
+        .expect("same identity");
+    // Malformed, foreign and other-account coordinates are refused.
+    for bad in [
+        "minted".to_string(),
+        format!("30402:{}:minted", "b".repeat(64)),
+        format!("30402:{alice}:"),
+    ] {
+        assert!(repo
+            .settle_coordinate(&alice, "first-publish", &bad)
+            .await
+            .is_err());
+    }
+    assert!(repo
+        .settle_coordinate(
+            &"b".repeat(64),
+            "first-publish",
+            &format!("30402:{}:minted", "b".repeat(64))
+        )
+        .await
+        .is_err());
+
+    // The settled coordinate survives a restart.
+    db.pool().close().await;
+    let db = Database::new(&path).await.expect("restart");
+    let repo = PublisherRepository::new(db.pool().clone());
+    assert_eq!(
+        repo.operation(&alice, "first-publish")
+            .await
+            .expect("operation")
+            .coordinate,
+        coordinate("minted")
+    );
+
+    // A completed operation is never rewritten.
+    repo.complete(&alice, "first-publish", &json!({"done":true}))
+        .await
+        .expect("complete");
+    assert!(repo
+        .settle_coordinate(&alice, "first-publish", &coordinate("minted"))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn only_a_publish_that_never_signed_its_game_page_can_be_discarded() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let db = Database::new(&temp.path().join("publisher.db"))
+        .await
+        .expect("database");
+    let repo = PublisherRepository::new(db.pool().clone());
+    let alice = "a".repeat(64);
+
+    // Set up a key and published an authorization, but no game page.
+    repo.begin(&alice, &operation("stalled"))
+        .await
+        .expect("begin");
+    repo.checkpoint(
+        &alice,
+        "stalled",
+        &step("provision:x:game", "provision", json!({"scope":"game"})),
+    )
+    .await
+    .expect("provision");
+    repo.checkpoint(
+        &alice,
+        "stalled",
+        &step(
+            "signed:30406:x",
+            "signed_event",
+            authorization(&alice, "game"),
+        ),
+    )
+    .await
+    .expect("authorization");
+    assert!(
+        repo.discard("bob", "stalled").await.is_err(),
+        "other account"
+    );
+    repo.discard(&alice, "stalled").await.expect("discard");
+    let discarded = repo.operation(&alice, "stalled").await.expect("kept");
+    assert_eq!(discarded.state, "discarded");
+    // A discarded publish can't be continued or completed, or discarded twice.
+    assert!(repo
+        .checkpoint(
+            &alice,
+            "stalled",
+            &step(
+                "upload:x",
+                "upload",
+                json!({"coordinate":format!("30402:{alice}:game")})
+            )
+        )
+        .await
+        .is_err());
+    assert!(repo.complete(&alice, "stalled", &json!({})).await.is_err());
+    assert!(repo.discard(&alice, "stalled").await.is_err());
+
+    // Once the game page was signed it may be live: finish, don't discard.
+    repo.begin(&alice, &operation("signed"))
+        .await
+        .expect("begin");
+    repo.checkpoint(
+        &alice,
+        "signed",
+        &step(
+            "signed:30402:game",
+            "signed_event",
+            json!({"kind":30402,"tags":[["d","game"]]}),
+        ),
+    )
+    .await
+    .expect("signed page");
+    assert!(repo.discard(&alice, "signed").await.is_err());
+    assert_eq!(
+        repo.operation(&alice, "signed").await.expect("kept").state,
+        "incomplete"
+    );
+
+    // Completed operations and other kinds are never discarded.
+    repo.begin(&alice, &operation("done")).await.expect("begin");
+    repo.complete(&alice, "done", &json!({}))
+        .await
+        .expect("complete");
+    assert!(repo.discard(&alice, "done").await.is_err());
+    let mut page = operation("page");
+    page.kind = "store_page".into();
+    repo.begin(&alice, &page).await.expect("begin");
+    assert!(repo.discard(&alice, "page").await.is_err());
+}
+
+#[tokio::test]
+async fn why_a_publish_stopped_is_kept_until_it_finishes() {
+    use arcadestr_core::adp_publish_contract::PublishAdpListingError as Error;
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("publisher.db");
+    let db = Database::new(&path).await.expect("database");
+    let repo = PublisherRepository::new(db.pool().clone());
+    let alice = "a".repeat(64);
+    let timeout = Error::Relay {
+        message: "relay query timed out".into(),
+    };
+    repo.begin(&alice, &operation("stalled"))
+        .await
+        .expect("begin");
+    repo.record_stop(&alice, "stalled", &timeout)
+        .await
+        .expect("record");
+    // Another account sees nothing; a later stop replaces the earlier one.
+    assert!(repo.stop_reasons("bob").await.expect("bob").is_empty());
+    let later = Error::Upload {
+        message: "server refused the upload".into(),
+    };
+    repo.record_stop(&alice, "stalled", &later)
+        .await
+        .expect("replace");
+
+    db.pool().close().await;
+    let db = Database::new(&path).await.expect("restart");
+    let repo = PublisherRepository::new(db.pool().clone());
+    assert_eq!(
+        repo.stop_reasons(&alice).await.expect("reasons"),
+        vec![("stalled".to_string(), later)]
+    );
+
+    // Finishing clears it, and a finished operation can't get one again.
+    repo.complete(&alice, "stalled", &json!({"done":true}))
+        .await
+        .expect("complete");
+    assert!(repo.stop_reasons(&alice).await.expect("cleared").is_empty());
+    repo.record_stop(&alice, "stalled", &timeout)
+        .await
+        .expect("ignored");
+    assert!(repo
+        .stop_reasons(&alice)
+        .await
+        .expect("still clear")
+        .is_empty());
+
+    // A discarded publish is history too.
+    repo.begin(&alice, &operation("dropped"))
+        .await
+        .expect("begin");
+    repo.record_stop(&alice, "dropped", &timeout)
+        .await
+        .expect("record");
+    repo.discard(&alice, "dropped").await.expect("discard");
+    assert!(repo.stop_reasons(&alice).await.expect("hidden").is_empty());
+}
+
+#[test]
+fn stop_reasons_never_store_credentials_or_unbounded_text() {
+    use arcadestr_core::adp_publish_contract::PublishAdpListingError as Error;
+    let plain = Error::Relay {
+        message: "relay query timed out".into(),
+    };
+    assert_eq!(storable_stop_reason(&plain), plain);
+    let leaky = Error::Transport {
+        message: "https://user:secret@operator.test/upload".into(),
+    };
+    let stored = storable_stop_reason(&leaky);
+    assert!(!format!("{stored:?}").contains("secret"), "{stored:?}");
+    let embedded = Error::Upload {
+        message: "failed to reach https://user:secret@operator.test/upload: timed out".into(),
+    };
+    let stored = storable_stop_reason(&embedded);
+    assert!(!format!("{stored:?}").contains("secret"), "{stored:?}");
+    // Ordinary URLs are kept.
+    let ordinary = Error::Upload {
+        message: "failed to reach https://operator.test/upload: timed out".into(),
+    };
+    assert_eq!(storable_stop_reason(&ordinary), ordinary);
+    let huge = Error::Other {
+        message: "x".repeat(10_000),
+    };
+    match storable_stop_reason(&huge) {
+        Error::Other { message } => assert_eq!(message.chars().count(), 300),
+        other => panic!("unexpected {other:?}"),
+    }
+}

@@ -1816,6 +1816,21 @@ pub async fn invoke_resume_publisher_operation(
 ) -> Result<serde_json::Value, PublishAdpListingError> {
     Err(PublishAdpListingError::UnsupportedPlatform)
 }
+#[cfg(not(feature = "web"))]
+pub async fn invoke_discard_publisher_operation(
+    publisher: String,
+    operation_id: String,
+) -> Result<(), String> {
+    crate::tauri_invoke::invoke(
+        "discard_publisher_operation",
+        serde_json::json!({"expectedPublisherNpub":publisher,"operationId":operation_id}),
+    )
+    .await
+}
+#[cfg(feature = "web")]
+pub async fn invoke_discard_publisher_operation(_: String, _: String) -> Result<(), String> {
+    Err("Publisher recovery requires the desktop app".into())
+}
 
 #[cfg(not(feature = "web"))]
 pub async fn invoke_check_adp_server(server_url: String) -> Result<AdpServerInfo, String> {

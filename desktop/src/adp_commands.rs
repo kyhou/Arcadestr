@@ -340,18 +340,31 @@ enum CoordinateOccupancy {
 /// resolving to that game's fulfillment key, which looks healthy while the
 /// published listing is overwritten.
 ///
-/// Only confirmed absence permits a resume. Minting a fresh identity is always
-/// safe, so incomplete relay coverage falls back to it rather than guessing.
+/// Only confirmed absence permits a resume. Before anything external has
+/// happened, minting a fresh identity is safe, so incomplete relay coverage
+/// falls back to it rather than guessing. Once the operation has `committed`
+/// steps under this identity (a provisioned key, a published authorization),
+/// a fresh identity would orphan them and publish a second game, so the
+/// resume waits for relays that can answer instead.
 fn pending_d_tag_to_resume(
     pending_d_tag: &str,
     occupancy: CoordinateOccupancy,
+    committed: bool,
 ) -> Result<Option<String>, String> {
     match occupancy {
         CoordinateOccupancy::ConfirmedAbsent => Ok(Some(pending_d_tag.to_string())),
         CoordinateOccupancy::Occupied => Err(RESUMED_COORDINATE_IS_LIVE.to_string()),
+        CoordinateOccupancy::Indeterminate if committed => {
+            Err(RESUMED_COORDINATE_UNCONFIRMED.to_string())
+        }
         CoordinateOccupancy::Indeterminate => Ok(None),
     }
 }
+
+/// Refusal shown when a resume can't confirm its identity is still free.
+const RESUMED_COORDINATE_UNCONFIRMED: &str =
+    "not every relay answered, so it couldn't be confirmed that this game's identifier is still free; \
+     nothing new was sent. Try again when your relays are reachable";
 
 /// One relay query for a coordinate, together with how completely it was
 /// answered.
@@ -464,6 +477,7 @@ async fn resumable_pending_d_tag(
     state: &State<'_, AppState>,
     developer_pubkey: nostr::PublicKey,
     pending_d_tag: Option<&str>,
+    committed: bool,
 ) -> Result<Option<String>, String> {
     let Some(pending) = pending_d_tag.filter(|value| !value.is_empty()) else {
         return Ok(None);
@@ -476,7 +490,7 @@ async fn resumable_pending_d_tag(
         pending,
         query_coordinate(state, developer_pubkey, pending).await,
     );
-    pending_d_tag_to_resume(pending, occupancy)
+    pending_d_tag_to_resume(pending, occupancy, committed)
 }
 
 /// Identity for a replacement edit. The authoritative value comes from the
@@ -4586,13 +4600,26 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
             .await
         })
         .await;
-    if let Ok(result) = &result {
-        repo.complete(
-            &publisher,
-            &operation_id.to_string(),
-            &serde_json::to_value(result).map_err(|_| "Invalid publisher result".to_string())?,
-        )
-        .await?;
+    match &result {
+        Ok(result) => {
+            repo.complete(
+                &publisher,
+                &operation_id.to_string(),
+                &serde_json::to_value(result)
+                    .map_err(|_| "Invalid publisher result".to_string())?,
+            )
+            .await?;
+        }
+        // Often between journal steps (a relay query timing out), where no
+        // checkpoint records it. Best effort: the original error is returned.
+        Err(error) => {
+            if let Err(record_error) = repo
+                .record_stop(&publisher, &operation_id.to_string(), error)
+                .await
+            {
+                tracing::warn!("publish stop reason was not recorded: {record_error}");
+            }
+        }
     }
     session.ensure_current()?;
     match result {
@@ -4977,9 +5004,24 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     } else {
         // A carried-over identity is only resumable onto a coordinate the
         // relays confirm is free; anything else falls back to a fresh one.
-        let resumable =
-            resumable_pending_d_tag(&state, developer_pubkey, request.pending_d_tag.as_deref())
-                .await?;
+        let committed = match crate::publisher_commands::journal() {
+            Some(journal) => arcadestr_core::publisher_recovery::retained_game_identity(
+                &journal.publisher,
+                &journal
+                    .repo
+                    .steps(&journal.publisher, &journal.operation_id)
+                    .await?,
+            )?
+            .is_some(),
+            None => false,
+        };
+        let resumable = resumable_pending_d_tag(
+            &state,
+            developer_pubkey,
+            request.pending_d_tag.as_deref(),
+            committed,
+        )
+        .await?;
         let identifier =
             resolve_new_game_identifier(request.existing_d_tag.as_deref(), resumable.as_deref())?;
         (
@@ -4988,6 +5030,19 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
         )
     };
     let game_d_tag = game.d_tag();
+    // The operation's recorded coordinate is provisional until here: a first
+    // publish may have minted a new identity above. Settle it before any
+    // external step so recovery finds and finishes this game, not another.
+    if let Some(journal) = crate::publisher_commands::journal() {
+        journal
+            .repo
+            .settle_coordinate(
+                &journal.publisher,
+                &journal.operation_id,
+                &game.to_coordinate_string(),
+            )
+            .await?;
+    }
     session.ensure_current()?;
     let _coordinate_lease = state.settlement_recovery.claim(
         &developer_npub,
@@ -6897,7 +6952,11 @@ mod tests {
 
         assert_eq!(occupancy, CoordinateOccupancy::ConfirmedAbsent);
         assert_eq!(
-            pending_d_tag_to_resume(&pending, occupancy),
+            pending_d_tag_to_resume(&pending, occupancy, false),
+            Ok(Some(pending.clone()))
+        );
+        assert_eq!(
+            pending_d_tag_to_resume(&pending, occupancy, true),
             Ok(Some(pending.clone()))
         );
     }
@@ -6918,7 +6977,11 @@ mod tests {
         let occupancy = coordinate_occupancy(publisher.public_key(), &pending, query);
 
         assert_eq!(occupancy, CoordinateOccupancy::Occupied);
-        let error = pending_d_tag_to_resume(&pending, occupancy)
+        assert_eq!(
+            pending_d_tag_to_resume(&pending, occupancy, true),
+            Err(RESUMED_COORDINATE_IS_LIVE.to_string())
+        );
+        let error = pending_d_tag_to_resume(&pending, occupancy, false)
             .expect_err("a live coordinate must not be published over");
         assert_eq!(error, RESUMED_COORDINATE_IS_LIVE);
         assert_ne!(
@@ -6959,10 +7022,23 @@ mod tests {
 
         // Falling back to a fresh identity is the safe direction, so this is
         // not an error: the publication proceeds under a new coordinate.
-        assert_eq!(pending_d_tag_to_resume(&pending, partial), Ok(None));
+        assert_eq!(pending_d_tag_to_resume(&pending, partial, false), Ok(None));
         let identifier = resolve_new_game_identifier(None, None)
             .expect("the fallback should mint a fresh identity");
         assert_ne!(identifier.d_tag(), pending);
+    }
+
+    #[test]
+    fn an_unanswered_query_never_mints_once_steps_were_committed() {
+        let pending = resolve_new_game_identifier(None, None)
+            .expect("an id should mint")
+            .d_tag();
+        // A key was provisioned and an authorization published under this
+        // identity; a fresh one would orphan both and publish a second game.
+        assert_eq!(
+            pending_d_tag_to_resume(&pending, CoordinateOccupancy::Indeterminate, true),
+            Err(RESUMED_COORDINATE_UNCONFIRMED.to_string())
+        );
     }
 
     #[test]

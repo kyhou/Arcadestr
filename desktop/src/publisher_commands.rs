@@ -353,6 +353,48 @@ pub async fn delete_publisher_draft(
     Ok(())
 }
 
+/// Abandons an unfinished game publish whose game page was never signed.
+/// Nothing is sent: steps that already happened elsewhere stay as they are.
+#[tauri::command]
+pub async fn discard_publisher_operation(
+    expected_publisher_npub: String,
+    operation_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let (publisher, session) = account(&state, &expected_publisher_npub).await?;
+    // Never while the publish, or a resume of it, is running.
+    let _resume_lease = state
+        .settlement_recovery
+        .claim(&publisher, &format!("publisher-resume:{operation_id}"))?;
+    let _operation_lease = state
+        .settlement_recovery
+        .claim(&publisher, &format!("publish-operation:{operation_id}"))?;
+    let repo = PublisherRepository::new(state.database.pool().clone());
+    session.ensure_current()?;
+    repo.discard(&publisher, &operation_id).await?;
+    session.ensure_current()?;
+    Ok(())
+}
+
+/// The coordinate a listing operation will finish under: the game its
+/// retained external steps name, else the coordinate it recorded. Other
+/// operation kinds keep their recorded coordinate.
+pub(crate) fn effective_listing_coordinate(
+    publisher: &str,
+    operation: &PublisherOperation,
+    steps: &[PublisherCheckpoint],
+) -> Result<String, String> {
+    if operation.kind != "listing" {
+        return Ok(operation.coordinate.clone());
+    }
+    Ok(
+        match arcadestr_core::publisher_recovery::retained_game_identity(publisher, steps)? {
+            Some(d_tag) => format!("30402:{publisher}:{d_tag}"),
+            None => operation.coordinate.clone(),
+        },
+    )
+}
+
 #[tauri::command]
 pub async fn publisher_recovery_state(
     expected_publisher_npub: String,
@@ -361,19 +403,25 @@ pub async fn publisher_recovery_state(
     let (publisher, session) = account(&state, &expected_publisher_npub).await?;
     let repo = PublisherRepository::new(state.database.pool().clone());
     let drafts = repo.drafts(&publisher).await?;
-    let operations = repo.operations(&publisher).await?;
+    let mut operations = repo.operations(&publisher).await?;
     let mut checkpoints = Vec::new();
-    for operation in &operations {
-        checkpoints.push((
-            operation.operation_id.clone(),
-            repo.steps(&publisher, &operation.operation_id).await?,
-        ));
+    for operation in &mut operations {
+        let steps = repo.steps(&publisher, &operation.operation_id).await?;
+        // Report the game a resume would finish, so the operation is shown
+        // with that game's draft and editor. Unreadable evidence is left for
+        // the resume to refuse rather than hiding every other operation.
+        if let Ok(coordinate) = effective_listing_coordinate(&publisher, operation, &steps) {
+            operation.coordinate = coordinate;
+        }
+        checkpoints.push((operation.operation_id.clone(), steps));
     }
+    let stop_reasons = repo.stop_reasons(&publisher).await?;
     session.ensure_current()?;
     Ok(PublisherRecoveryState {
         drafts,
         operations,
         checkpoints,
+        stop_reasons,
     })
 }
 
@@ -430,6 +478,36 @@ pub async fn resume_publisher_operation<R: tauri::Runtime>(
     signer_state: State<'_, Arc<tokio::sync::Mutex<arcadestr_core::nip46::AppSignerState>>>,
     archive_service: State<'_, crate::archive_selection::ArchiveSelectionService>,
 ) -> Result<Value, arcadestr_core::adp_publish_contract::PublishAdpListingError> {
+    let npub = request.expected_publisher_npub.clone();
+    let operation_id = request.operation_id.clone();
+    let result = resume_publisher_operation_inner(
+        request,
+        app,
+        state.clone(),
+        signer_state,
+        archive_service,
+    )
+    .await;
+    if let Err(error) = &result {
+        // Only for the account that owns the operation; a wrong-account
+        // refusal records nothing.
+        if let Ok((publisher, _)) = account(&state, &npub).await {
+            let repo = PublisherRepository::new(state.database.pool().clone());
+            if let Err(record_error) = repo.record_stop(&publisher, &operation_id, error).await {
+                tracing::warn!("publish stop reason was not recorded: {record_error}");
+            }
+        }
+    }
+    result
+}
+
+async fn resume_publisher_operation_inner<R: tauri::Runtime>(
+    request: ResumePublisherOperationRequest,
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    signer_state: State<'_, Arc<tokio::sync::Mutex<arcadestr_core::nip46::AppSignerState>>>,
+    archive_service: State<'_, crate::archive_selection::ArchiveSelectionService>,
+) -> Result<Value, arcadestr_core::adp_publish_contract::PublishAdpListingError> {
     use arcadestr_core::adp_publish_contract::PublishAdpListingError as Error;
     let message = |text: &str| Error::from(text.to_owned());
     if !request.confirm_resume {
@@ -448,6 +526,9 @@ pub async fn resume_publisher_operation<R: tauri::Runtime>(
         return operation
             .result
             .ok_or_else(|| message("Completed operation result is unavailable"));
+    }
+    if operation.state != "incomplete" {
+        return Err(message("This publish was discarded and can't be resumed"));
     }
     let journal = PublisherJournal {
         repo: repo.clone(),
@@ -484,25 +565,30 @@ pub async fn resume_publisher_operation<R: tauri::Runtime>(
         }
         extension.operation_id = Some(request.operation_id.clone());
         let steps = repo.steps(&publisher, &request.operation_id).await?;
+        // Finish under the game its external steps already set up; the
+        // recorded coordinate may predate the identity the publish settled on.
+        let coordinate = effective_listing_coordinate(&publisher, &operation, &steps)?;
+        if intent.existing_event_id.is_none() {
+            if let Some(d_tag) =
+                arcadestr_core::publisher_recovery::listing_d_tag(&publisher, &coordinate)
+            {
+                intent.pending_d_tag = Some(d_tag.to_owned());
+            }
+        }
         let signed_listing = steps
             .iter()
             .find(|s| s.kind == "signed_event" && s.step_id.starts_with("signed:30402:"))
             .map(|s| serde_json::from_value::<Event>(s.intent.clone()))
             .transpose()
             .map_err(|_| message("Invalid retained listing"))?;
-        let current =
-            crate::adp_commands::recovery_current_listing(&state, &operation.coordinate).await?;
+        let current = crate::adp_commands::recovery_current_listing(&state, &coordinate).await?;
         if let Some(current) = current {
             if signed_listing
                 .as_ref()
                 .is_some_and(|saved| saved.id == current.id)
             {
                 intent.existing_event_id = Some(current.id.to_hex());
-                intent.existing_d_tag = operation
-                    .coordinate
-                    .splitn(3, ':')
-                    .nth(2)
-                    .map(str::to_owned);
+                intent.existing_d_tag = coordinate.splitn(3, ':').nth(2).map(str::to_owned);
                 // Builds that were not reselected reuse the digests the
                 // published revision signed; `durable_request` recorded them.
             } else if intent.existing_event_id.as_deref() != Some(current.id.to_hex().as_str()) {
@@ -615,10 +701,14 @@ pub(crate) async fn reconcile_authorizations(
         .repo
         .operation(&journal.publisher, &journal.operation_id)
         .await?;
-    for step in journal
+    let steps = journal
         .repo
         .steps(&journal.publisher, &journal.operation_id)
-        .await?
+        .await?;
+    // Retained authority must name the game this operation will finish
+    // under, which may differ from a provisional recorded coordinate.
+    let coordinate = effective_listing_coordinate(&journal.publisher, &operation, &steps)?;
+    for step in steps
         .into_iter()
         .filter(|step| step.kind == "signed_event" && step.step_id.starts_with("signed:30406:"))
     {
@@ -654,7 +744,7 @@ pub(crate) async fn reconcile_authorizations(
         events.push(event.clone());
         let authority = arcadestr_core::authorization::resolve_authorization(event.id, &events)
             .map_err(|_| "Retained authority is invalid or ambiguous")?;
-        if authority.terms.coordinate != operation.coordinate
+        if authority.terms.coordinate != coordinate
             || authority.developer_pubkey.to_hex() != journal.publisher
         {
             return Err(
@@ -679,6 +769,48 @@ pub(crate) async fn reconcile_authorizations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_finishes_under_the_game_its_steps_set_up() {
+        let publisher = "a".repeat(64);
+        let operation = |kind: &str| PublisherOperation {
+            operation_id: "op".into(),
+            kind: kind.into(),
+            coordinate: format!("30402:{publisher}:provisional"),
+            intent: json!({}),
+            artifact_hash: None,
+            state: "incomplete".into(),
+            result: None,
+        };
+        let provisioned = PublisherCheckpoint {
+            step_id: "provision:https://operator.test:minted".into(),
+            kind: "provision".into(),
+            target: "https://operator.test".into(),
+            intent: json!({"scope":"minted","operator":"op"}),
+            state: "acknowledged".into(),
+            outcome: None,
+            last_error: None,
+        };
+        // Nothing external yet: the recorded coordinate stands.
+        assert_eq!(
+            effective_listing_coordinate(&publisher, &operation("listing"), &[]),
+            Ok(format!("30402:{publisher}:provisional"))
+        );
+        // A provisioned key names the game the publish settled on.
+        assert_eq!(
+            effective_listing_coordinate(
+                &publisher,
+                &operation("listing"),
+                std::slice::from_ref(&provisioned)
+            ),
+            Ok(format!("30402:{publisher}:minted"))
+        );
+        // Other operation kinds keep their own coordinate.
+        assert_eq!(
+            effective_listing_coordinate(&publisher, &operation("store_page"), &[provisioned]),
+            Ok(format!("30402:{publisher}:provisional"))
+        );
+    }
     use arcadestr_core::{
         settlement_recovery::RecoveryCoordinator,
         signers::{NostrSigner, SignerError},

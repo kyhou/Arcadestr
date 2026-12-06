@@ -37,6 +37,45 @@ pub struct PublisherRecoveryState {
     pub drafts: Vec<PublisherDraft>,
     pub operations: Vec<PublisherOperation>,
     pub checkpoints: Vec<(String, Vec<PublisherCheckpoint>)>,
+    /// Why each unfinished operation last stopped, by operation ID.
+    #[serde(default)]
+    pub stop_reasons: Vec<(String, crate::adp_publish_contract::PublishAdpListingError)>,
+}
+
+/// Largest stop reason kept as is; a longer one keeps only its summary.
+const MAX_STOP_REASON_BYTES: usize = 4096;
+
+/// The stop reason to persist: the structured error when it is small, else
+/// its first few hundred characters. Anything a draft couldn't hold (a
+/// credential, a file path) is never stored.
+pub fn storable_stop_reason(
+    reason: &crate::adp_publish_contract::PublishAdpListingError,
+) -> crate::adp_publish_contract::PublishAdpListingError {
+    use crate::adp_publish_contract::PublishAdpListingError as Error;
+    let summary = |text: String| Error::Other {
+        message: text.chars().take(300).collect(),
+    };
+    let Ok(value) = serde_json::to_value(reason) else {
+        return summary(reason.to_string());
+    };
+    // Error messages embed URLs mid-sentence, where the whole-string URL
+    // check in `validate_draft_payload` can't see them.
+    let embeds_credentials = value
+        .to_string()
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | ','))
+        .any(|token| {
+            url::Url::parse(token.trim_end_matches(['.', ':', ';']))
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        });
+    if embeds_credentials || validate_draft_payload(&value).is_err() {
+        return summary(
+            "Stopped with an error whose details can't be stored on this device.".into(),
+        );
+    }
+    if value.to_string().len() > MAX_STOP_REASON_BYTES {
+        return summary(reason.to_string());
+    }
+    reason.clone()
 }
 
 pub fn verify_reselected_artifact(expected: &str, verified_actual: &str) -> Result<(), String> {
@@ -120,6 +159,101 @@ mod artifact_pin_tests {
         assert!(verify_reselected_artifact_pin(&pins, "linux", &"ab".repeat(32)).is_err());
         assert!(verify_reselected_artifact_pin(&pins, "mac", &"ab".repeat(32)).is_err());
     }
+}
+
+/// The `d` tag of `30402:<publisher>:<d>`, only when it names a listing of `publisher`.
+pub fn listing_d_tag<'a>(publisher: &str, coordinate: &'a str) -> Option<&'a str> {
+    let mut parts = coordinate.splitn(3, ':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("30402"), Some(author), Some(d_tag)) if author == publisher && !d_tag.is_empty() => {
+            Some(d_tag)
+        }
+        _ => None,
+    }
+}
+
+/// The game identifier a listing operation's external steps committed to,
+/// or `None` while nothing names one yet.
+///
+/// Provisioning is scoped to it, and the signed listing (`d`) and its
+/// distribution authorization (`a`) name it. Once any of these exists, the
+/// operation can only finish under that identifier: anything else would leave
+/// the provisioned key and the published authorization orphaned and publish a
+/// second game. Steps naming different games, or another publisher's
+/// listing, are refused.
+pub fn retained_game_identity(
+    publisher: &str,
+    steps: &[PublisherCheckpoint],
+) -> Result<Option<String>, String> {
+    fn tag_value(event: &Value, name: &str) -> Option<String> {
+        event.get("tags")?.as_array()?.iter().find_map(|tag| {
+            let tag = tag.as_array()?;
+            (tag.first()?.as_str()? == name)
+                .then(|| tag.get(1)?.as_str().map(str::to_owned))
+                .flatten()
+        })
+    }
+    let mismatch = || "Retained publish steps name different games; no external action was taken";
+    let mut identity: Option<String> = None;
+    for step in steps {
+        let named = match step.kind.as_str() {
+            "provision" => Some(
+                step.intent
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .ok_or("Invalid retained provisioning step")?
+                    .to_owned(),
+            ),
+            "signing" | "signed_event" => match step.intent.get("kind").and_then(Value::as_u64) {
+                Some(30402) => Some(tag_value(&step.intent, "d").ok_or(mismatch())?),
+                Some(30406) => {
+                    let coordinate = tag_value(&step.intent, "a").ok_or(mismatch())?;
+                    Some(
+                        listing_d_tag(publisher, &coordinate)
+                            .ok_or(mismatch())?
+                            .to_owned(),
+                    )
+                }
+                _ => None,
+            },
+            "upload" => {
+                let coordinate = step
+                    .intent
+                    .get("coordinate")
+                    .and_then(Value::as_str)
+                    .ok_or("Invalid retained upload step")?;
+                Some(
+                    listing_d_tag(publisher, coordinate)
+                        .ok_or(mismatch())?
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        };
+        match (named, identity.as_deref()) {
+            (Some(named), Some(known)) if named != known => return Err(mismatch().into()),
+            (Some(named), None) if !named.is_empty() => identity = Some(named),
+            (Some(_), None) => return Err(mismatch().into()),
+            _ => {}
+        }
+    }
+    Ok(identity)
+}
+
+/// A step that signed, or was about to sign, a game page (kind 30402). Once
+/// one exists the page may be live, so the publish can't be discarded.
+pub fn signs_game_page(step: &PublisherCheckpoint) -> bool {
+    matches!(step.kind.as_str(), "signing" | "signed_event")
+        && step.intent.get("kind").and_then(Value::as_u64) == Some(30402)
+        || step.step_id.starts_with("signed:30402:")
+        || step.step_id.starts_with("intent:signed:30402:")
+}
+
+/// Whether an unfinished publish may be discarded instead of finished.
+pub fn can_discard(operation: &PublisherOperation, steps: &[PublisherCheckpoint]) -> bool {
+    operation.kind == "listing"
+        && operation.state == "incomplete"
+        && !steps.iter().any(signs_game_page)
 }
 
 /// No native capability or credential can be restored from an operation.
@@ -390,13 +524,121 @@ pub mod repository {
             publisher: &str,
             operation: &str,
         ) -> Result<Vec<PublisherCheckpoint>, String> {
-            sqlx::query("SELECT * FROM publisher_checkpoints WHERE publisher=? AND operation_id=? ORDER BY updated_at,step_id")
-                .bind(publisher).bind(operation).fetch_all(&self.pool).await.map_err(db)?.into_iter().map(|row| Ok(PublisherCheckpoint {
-                    step_id: row.get("step_id"), kind: row.get("kind"), target: row.get("target"), state: row.get("state"),
-                    intent: serde_json::from_str(&row.get::<String,_>("intent_json")).map_err(|_| "Invalid checkpoint")?,
-                    outcome: row.get::<Option<String>,_>("outcome_json").map(|s| serde_json::from_str(&s)).transpose().map_err(|_| "Invalid checkpoint result")?,
-                    last_error: row.get("last_error"),
-                })).collect()
+            sqlx::query(STEPS_QUERY)
+                .bind(publisher)
+                .bind(operation)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db)?
+                .iter()
+                .map(checkpoint_from_row)
+                .collect()
+        }
+
+        /// Records why an unfinished operation stopped, replacing the previous
+        /// reason. Failures often happen between steps, where no checkpoint
+        /// records them. A finished or discarded operation is left as is.
+        pub async fn record_stop(
+            &self,
+            publisher: &str,
+            operation: &str,
+            reason: &crate::adp_publish_contract::PublishAdpListingError,
+        ) -> Result<(), String> {
+            let reason = serde_json::to_string(&storable_stop_reason(reason))
+                .map_err(|_| "Invalid stop reason")?;
+            sqlx::query("UPDATE publisher_operations SET stop_reason=? WHERE publisher=? AND operation_id=? AND state='incomplete'")
+                .bind(reason).bind(publisher).bind(operation)
+                .execute(&self.pool).await.map_err(db)?;
+            Ok(())
+        }
+
+        /// Why each unfinished operation of `publisher` last stopped.
+        /// Unreadable reasons are skipped rather than hiding the others.
+        pub async fn stop_reasons(
+            &self,
+            publisher: &str,
+        ) -> Result<Vec<(String, crate::adp_publish_contract::PublishAdpListingError)>, String>
+        {
+            Ok(sqlx::query("SELECT operation_id,stop_reason FROM publisher_operations WHERE publisher=? AND state='incomplete' AND stop_reason IS NOT NULL ORDER BY updated_at DESC")
+                .bind(publisher)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db)?
+                .iter()
+                .filter_map(|row| {
+                    let reason = serde_json::from_str(&row.get::<String, _>("stop_reason")).ok()?;
+                    Some((row.get("operation_id"), reason))
+                })
+                .collect())
+        }
+
+        /// Abandons an unfinished listing publish, keeping its record.
+        ///
+        /// Only allowed while its game page was never signed: once it was,
+        /// it may already be live, and the publish must be finished instead.
+        /// Steps that already happened elsewhere (a provisioned key, a
+        /// published authorization) stay as they are; a discarded operation
+        /// can't be resumed, checkpointed or completed.
+        pub async fn discard(&self, publisher: &str, operation: &str) -> Result<(), String> {
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            let steps = sqlx::query(STEPS_QUERY)
+                .bind(publisher)
+                .bind(operation)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db)?
+                .iter()
+                .map(checkpoint_from_row)
+                .collect::<Result<Vec<_>, String>>()?;
+            if steps.iter().any(signs_game_page) {
+                return Err("This publish already signed its game page, so it may be live. Finish it instead of discarding it".into());
+            }
+            let changed = sqlx::query("UPDATE publisher_operations SET state='discarded',updated_at=unixepoch() WHERE publisher=? AND operation_id=? AND kind='listing' AND state='incomplete'")
+                .bind(publisher).bind(operation)
+                .execute(&mut *tx).await.map_err(db)?.rows_affected();
+            if changed != 1 {
+                return Err("Only an unfinished game publish can be discarded".into());
+            }
+            tx.commit().await.map_err(db)
+        }
+
+        /// Records the game coordinate a listing operation settled on.
+        ///
+        /// A first publish may mint a new identifier after the operation
+        /// began, so the coordinate recorded by `begin` is provisional until
+        /// the pipeline settles it, which it does before any external step.
+        /// Once retained steps name a game, only that game's coordinate is
+        /// accepted: finishing elsewhere would orphan them.
+        pub async fn settle_coordinate(
+            &self,
+            publisher: &str,
+            operation: &str,
+            coordinate: &str,
+        ) -> Result<(), String> {
+            let d_tag = listing_d_tag(publisher, coordinate)
+                .ok_or("Invalid game coordinate for this publisher")?;
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            let steps = sqlx::query(STEPS_QUERY)
+                .bind(publisher)
+                .bind(operation)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(db)?
+                .iter()
+                .map(checkpoint_from_row)
+                .collect::<Result<Vec<_>, String>>()?;
+            if let Some(retained) = retained_game_identity(publisher, &steps)? {
+                if retained != d_tag {
+                    return Err("This publish already set up a different game identifier; it can only be finished under that one. No external action was taken".into());
+                }
+            }
+            let changed = sqlx::query("UPDATE publisher_operations SET coordinate=?,updated_at=unixepoch() WHERE publisher=? AND operation_id=? AND kind='listing' AND state='incomplete'")
+                .bind(coordinate).bind(publisher).bind(operation)
+                .execute(&mut *tx).await.map_err(db)?.rows_affected();
+            if changed != 1 {
+                return Err("Publisher operation is missing or already completed".into());
+            }
+            tx.commit().await.map_err(db)
         }
 
         pub async fn complete(
@@ -406,7 +648,7 @@ pub mod repository {
             result: &Value,
         ) -> Result<(), String> {
             let result = serde_json::to_string(result).map_err(|_| "Invalid result")?;
-            let changed = sqlx::query("UPDATE publisher_operations SET state='complete',result_json=?,updated_at=unixepoch() WHERE publisher=? AND operation_id=? AND (result_json IS NULL OR result_json=?)")
+            let changed = sqlx::query("UPDATE publisher_operations SET state='complete',result_json=?,stop_reason=NULL,updated_at=unixepoch() WHERE publisher=? AND operation_id=? AND state<>'discarded' AND (result_json IS NULL OR result_json=?)")
                 .bind(&result).bind(publisher).bind(operation).bind(&result).execute(&self.pool).await.map_err(db)?.rows_affected();
             if changed != 1 {
                 return Err("Completed publisher result conflicts with retained evidence".into());
@@ -414,7 +656,29 @@ pub mod repository {
             Ok(())
         }
     }
-    fn db(_: sqlx::Error) -> String {
-        "Publisher database operation failed; no further external action was authorized".into()
+    /// The UI gets a fixed message; the cause goes to the log so a failure
+    /// (a locked database, an exhausted pool, a schema problem) can be told apart.
+    const STEPS_QUERY: &str = "SELECT * FROM publisher_checkpoints WHERE publisher=? AND operation_id=? ORDER BY updated_at,step_id";
+
+    fn checkpoint_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PublisherCheckpoint, String> {
+        Ok(PublisherCheckpoint {
+            step_id: row.get("step_id"),
+            kind: row.get("kind"),
+            target: row.get("target"),
+            state: row.get("state"),
+            intent: serde_json::from_str(&row.get::<String, _>("intent_json"))
+                .map_err(|_| "Invalid checkpoint")?,
+            outcome: row
+                .get::<Option<String>, _>("outcome_json")
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|_| "Invalid checkpoint result")?,
+            last_error: row.get("last_error"),
+        })
+    }
+
+    fn db(error: sqlx::Error) -> String {
+        tracing::warn!(error = %error, "publisher database operation failed");
+        "Couldn't read or save publishing data on this device. Nothing was sent; try again.".into()
     }
 }
