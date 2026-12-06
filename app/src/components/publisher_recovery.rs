@@ -2,6 +2,8 @@ use crate::tauri_bridge::{
     self, BuildSelectionRef, HashSelectedArchiveRequest, InspectArchiveRequest,
     SelectArchiveRequest,
 };
+use arcadestr_core::archive_inspection_contract::{ArchiveFileSelection, ArchivePrepareProgress};
+use arcadestr_core::publisher_recovery::ArtifactPins;
 
 #[cfg(debug_assertions)]
 #[component]
@@ -51,10 +53,11 @@ pub fn PublisherRecoveryPanel(
     /// Runs after an operation finished successfully.
     #[prop(optional)]
     on_finished: Option<Callback<()>>,
-    /// A build already selected in the editor, reused when its fingerprint
-    /// matches the operation's, so the file needn't be chosen again.
+    /// Build files picked in the open editor. With the files saved in the
+    /// game's drafts, they are tried before asking for a file: one whose
+    /// fingerprint matches a build of the interrupted publish is used.
     #[prop(optional, into)]
-    current_build: Option<Signal<Option<BuildSelectionRef>>>,
+    current_selections: Option<Signal<Vec<ArchiveFileSelection>>>,
 ) -> impl IntoView {
     let auth = use_context::<crate::AuthContext>().expect("AuthContext not provided");
     let scoped = game_d_tag.is_some();
@@ -71,6 +74,10 @@ pub fn PublisherRecoveryPanel(
     let busy = RwSignal::new(false);
     // Reselected archives, one per build the interrupted publish leased.
     let selection = RwSignal::new(Vec::<BuildSelectionRef>::new());
+    // Byte progress while a remembered build file is copied and checked.
+    let prepare_progress = RwSignal::new(None::<ArchivePrepareProgress>);
+    let preparing_id =
+        RwSignal::new(None::<arcadestr_core::archive_inspection_contract::ArchiveSelectionId>);
     let refresh = RwSignal::new(0_u64);
     let query_auth = auth.clone();
     let loaded_epoch = StoredValue::new(None::<u64>);
@@ -183,50 +190,111 @@ pub fn PublisherRecoveryPanel(
         let epoch = resume_auth.current_auth_flow();
         let response_auth = resume_auth.clone();
         let allow_uncertain = uncertain.get_untracked();
-        let build = if needs_archive {
-            let pins = state.with_untracked(|state| {
-                state
-                    .as_ref()
-                    .and_then(|state| {
-                        state
-                            .operations
-                            .iter()
-                            .find(|operation| operation.operation_id == operation_id)
-                            .and_then(|operation| operation.artifact_hash.clone())
-                    })
-                    .and_then(|pins| {
-                        arcadestr_core::publisher_recovery::decode_artifact_pins(&pins).ok()
-                    })
-                    .unwrap_or_default()
-            });
-            let mut candidates = selection.get_untracked();
-            if let Some(current) = current_build.and_then(|build| build.get_untracked()) {
-                candidates.push(current);
+        let (pins, remembered) = state.with_untracked(|state| {
+            let Some(state) = state.as_ref() else {
+                return (ArtifactPins::new(), Vec::new());
+            };
+            let operation = state
+                .operations
+                .iter()
+                .find(|operation| operation.operation_id == operation_id);
+            let pins = operation
+                .and_then(|operation| operation.artifact_hash.clone())
+                .and_then(|pins| {
+                    arcadestr_core::publisher_recovery::decode_artifact_pins(&pins).ok()
+                })
+                .unwrap_or_default();
+            // Files saved with this game's drafts.
+            let remembered = operation
+                .and_then(|operation| {
+                    operation
+                        .coordinate
+                        .splitn(3, ':')
+                        .nth(2)
+                        .map(str::to_owned)
+                })
+                .map(|d_tag| super::publish::draft_build_selections_for_game(&state.drafts, &d_tag))
+                .unwrap_or_default();
+            (pins, remembered)
+        });
+        let mut candidates = current_selections
+            .map(|selections| selections.get_untracked())
+            .unwrap_or_default();
+        for selection in remembered {
+            if !candidates
+                .iter()
+                .any(|known| known.selection_id == selection.selection_id)
+            {
+                candidates.push(selection);
             }
-            // Each reselected archive serves the build whose pinned digest it reproduces.
-            let mut matched = Vec::<(String, BuildSelectionRef)>::new();
-            for build in candidates {
-                if let Some((artifact_id, _)) = pins
-                    .iter()
-                    .find(|(_, digest)| digest.as_str() == build.sha256.as_str())
-                {
-                    if !matched.iter().any(|(id, _)| id == artifact_id) {
-                        matched.push((artifact_id.clone(), build));
-                    }
-                }
-            }
-            matched
-        } else {
-            Vec::new()
-        };
+        }
+        let chosen = selection.get_untracked();
         busy.set(true);
         authorized.set(false);
         spawn_local(async move {
+            let mut matched = if needs_archive {
+                match_pins(&pins, &chosen)
+            } else {
+                Vec::new()
+            };
+            if needs_archive
+                && !unmatched_pins(&pins, &matched).is_empty()
+                && !candidates.is_empty()
+            {
+                // Copy and hash remembered files until every build has its
+                // file; one that matches no build is simply not used.
+                let stop_listening =
+                    tauri_bridge::listen_archive_prepare_progress(move |progress| {
+                        let current = preparing_id.try_get_untracked().flatten();
+                        if current.as_ref() == Some(&progress.selection_id) {
+                            let _ = prepare_progress.try_set(Some(progress));
+                        }
+                    })
+                    .await
+                    .ok();
+                for candidate in candidates {
+                    if unmatched_pins(&pins, &matched).is_empty()
+                        || !response_auth.is_current_auth_flow(epoch)
+                    {
+                        break;
+                    }
+                    let _ = message.try_set(Some(format!(
+                        "Checking {} against the interrupted publish…",
+                        candidate.safe_filename.as_str()
+                    )));
+                    let _ = prepare_progress.try_set(None);
+                    let _ = preparing_id.try_set(Some(candidate.selection_id.clone()));
+                    if let Ok(build) = prepare_remembered(candidate, publisher.clone()).await {
+                        matched.extend(match_pins_excluding(&pins, &[build], &matched));
+                    }
+                }
+                if let Some(stop_listening) = stop_listening {
+                    stop_listening();
+                }
+                let _ = preparing_id.try_set(None);
+                let _ = prepare_progress.try_set(None);
+            }
+            if !response_auth.is_current_auth_flow(epoch) {
+                return;
+            }
+            let missing = if needs_archive {
+                unmatched_pins(&pins, &matched)
+            } else {
+                Vec::new()
+            };
+            if !missing.is_empty() {
+                busy.set(false);
+                message.set(Some(format!(
+                    "Select the build file for {} — it must be the same file that was being published.",
+                    missing.join(", ")
+                )));
+                return;
+            }
             let result = tauri_bridge::invoke_resume_publisher_operation(
                 publisher,
                 operation_id,
                 allow_uncertain,
-                build,
+                matched,
             )
             .await;
             if !response_auth.is_current_auth_flow(epoch) {
@@ -285,11 +353,7 @@ pub fn PublisherRecoveryPanel(
                         <article class="v2-hub-role-row">
                             <p class="v2-hub-row-title">{operation_label(&operation.kind)}</p>
                             {needs_archive.then(|| view! {
-                                <p class="v2-create-help">{if current_build.is_some() {
-                                    "This publish included a build. If the build file chosen in Delivery & builds is the same one, it's used; otherwise select it again. A different file is rejected."
-                                } else {
-                                    "This publish included a build. Select the same build file again before resuming; a different file is rejected."
-                                }}</p>
+                                <p class="v2-create-help">"This publish included a build. The build files saved with this game are checked first; select a file only if they don't match. A different file is rejected."</p>
                             })}
                             <details class="v2-create-disclosure">
                                 <summary class="v2-create-disclosure-summary">"Technical details"</summary>
@@ -310,9 +374,88 @@ pub fn PublisherRecoveryPanel(
             <label class="v2-create-checkbox-row"><input type="checkbox" prop:checked=move || authorized.get() on:change:target=move |event| authorized.set(event.target().checked()) />"Resume with my active account."</label>
             <label class="v2-create-checkbox-row"><input type="checkbox" prop:checked=move || uncertain.get() on:change:target=move |event| uncertain.set(event.target().checked()) />"If it's unclear whether an upload finished, it's OK to send the same build again."</label>
             {move || message.get().map(|message| view! { <p class="v2-create-inline-note" role="status">{message}</p> })}
+            {move || prepare_progress.get().map(|progress| view! {
+                <p class="v2-create-help">{format!("{} {}%", match progress.phase {
+                    arcadestr_core::archive_inspection_contract::ArchivePreparePhase::Copying => "Copying the build file…",
+                    arcadestr_core::archive_inspection_contract::ArchivePreparePhase::Verifying => "Checking the copy…",
+                }, progress.percent())}</p>
+            })}
         </section>
         </Show>
     }
+}
+
+/// Each candidate serves the build whose pinned fingerprint it reproduces;
+/// one file never serves two builds, and a build takes the first match.
+fn match_pins(
+    pins: &ArtifactPins,
+    builds: &[BuildSelectionRef],
+) -> Vec<(String, BuildSelectionRef)> {
+    let mut matched = Vec::new();
+    let found = match_pins_excluding(pins, builds, &matched);
+    matched.extend(found);
+    matched
+}
+
+fn match_pins_excluding(
+    pins: &ArtifactPins,
+    builds: &[BuildSelectionRef],
+    already: &[(String, BuildSelectionRef)],
+) -> Vec<(String, BuildSelectionRef)> {
+    let mut found = Vec::<(String, BuildSelectionRef)>::new();
+    for build in builds {
+        let taken = |artifact_id: &str| {
+            already
+                .iter()
+                .chain(found.iter())
+                .any(|(id, _)| id == artifact_id)
+        };
+        if let Some((artifact_id, _)) = pins
+            .iter()
+            .find(|(id, digest)| digest.as_str() == build.sha256.as_str() && !taken(id))
+        {
+            found.push((artifact_id.clone(), build.clone()));
+        }
+    }
+    found
+}
+
+/// Builds of the interrupted publish that still have no file.
+fn unmatched_pins(pins: &ArtifactPins, matched: &[(String, BuildSelectionRef)]) -> Vec<String> {
+    pins.keys()
+        .filter(|artifact_id| !matched.iter().any(|(id, _)| id == *artifact_id))
+        .cloned()
+        .collect()
+}
+
+/// Inspects a remembered build file in place, then copies and hashes it.
+/// Fails for a file that was moved, rebuilt or is unsafe to publish.
+async fn prepare_remembered(
+    selection: ArchiveFileSelection,
+    publisher: String,
+) -> Result<BuildSelectionRef, String> {
+    let inspected = tauri_bridge::invoke_inspect_archive(InspectArchiveRequest {
+        request_id: super::publish::archive_request_id().map_err(archive_error)?,
+        selection_id: selection.selection_id.clone(),
+        expected_publisher_npub: publisher.clone(),
+        expected_format: None,
+    })
+    .await
+    .map_err(archive_error)?;
+    if inspected.summary.blocking_hazards {
+        return Err("This archive has problems and can't be used.".to_string());
+    }
+    let hash = tauri_bridge::invoke_hash_selected_archive(HashSelectedArchiveRequest {
+        request_id: super::publish::archive_request_id().map_err(archive_error)?,
+        selection_id: selection.selection_id,
+        expected_publisher_npub: publisher,
+    })
+    .await
+    .map_err(archive_error)?;
+    Ok(BuildSelectionRef {
+        selection_id: hash.selection_id,
+        sha256: hash.sha256,
+    })
 }
 
 /// "linux: <digest>, win: <digest>" for an operation's pinned builds.
@@ -415,6 +558,101 @@ mod checkpoint_label_tests {
         assert!(!operation_matches_game("malformed", "malformed"));
         // Legacy identifiers may contain colons; everything after the second belongs to the tag.
         assert!(operation_matches_game("30402:abc:old:id", "old:id"));
+    }
+
+    fn build(digest: &str) -> super::BuildSelectionRef {
+        super::BuildSelectionRef {
+            selection_id: arcadestr_core::archive_inspection_contract::ArchiveSelectionId::parse(
+                &uuid::Uuid::new_v4().to_string(),
+            )
+            .expect("selection"),
+            sha256: arcadestr_core::distribution::Sha256Digest::parse(&digest.repeat(32))
+                .expect("digest"),
+        }
+    }
+
+    #[test]
+    fn remembered_files_serve_only_the_builds_they_reproduce() {
+        use super::{match_pins, match_pins_excluding, unmatched_pins};
+        let pins = [("linux", "aa"), ("win", "bb")]
+            .into_iter()
+            .map(|(id, digest)| (id.to_string(), digest.repeat(32)))
+            .collect::<arcadestr_core::publisher_recovery::ArtifactPins>();
+        let linux = build("aa");
+        let stranger = build("cc");
+
+        let matched = match_pins(&pins, &[linux.clone(), stranger]);
+        assert_eq!(matched, vec![("linux".to_string(), linux.clone())]);
+        assert_eq!(unmatched_pins(&pins, &matched), vec!["win".to_string()]);
+
+        // A second file with the same fingerprint doesn't take another build.
+        assert!(match_pins_excluding(&pins, &[build("aa")], &matched).is_empty());
+        let mut matched = matched;
+        matched.extend(match_pins_excluding(&pins, &[build("bb")], &matched));
+        assert!(unmatched_pins(&pins, &matched).is_empty());
+    }
+
+    #[test]
+    fn a_game_s_drafts_supply_its_remembered_build_files() {
+        let selection = |id: &str| {
+            serde_json::json!([1, {
+                "selection_id": id,
+                "safe_filename": "game.zip",
+                "file_size": 1,
+                "expires_at_unix": 1
+            }])
+        };
+        let draft = |draft_id: &str, kind: &str, identity: serde_json::Value, ids: &[&str]| {
+            arcadestr_core::publisher_recovery::PublisherDraft {
+                draft_id: draft_id.into(),
+                kind: kind.into(),
+                payload: serde_json::json!({
+                    "identity": identity,
+                    "selections": ids.iter().map(|id| selection(id)).collect::<Vec<_>>(),
+                }),
+                revision: 1,
+            }
+        };
+        let a = "2f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b";
+        let b = "3f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b";
+        let c = "4f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b";
+        let drafts = vec![
+            draft(
+                "listing:neon",
+                "listing",
+                serde_json::json!({"d_tag": "neon"}),
+                &[a],
+            ),
+            // A first publication only knows its pending identifier.
+            draft(
+                "local:x",
+                "listing",
+                serde_json::json!({"pending_d_tag": "neon"}),
+                &[a, b],
+            ),
+            draft(
+                "listing:other",
+                "listing",
+                serde_json::json!({"d_tag": "other"}),
+                &[c],
+            ),
+            draft(
+                "page",
+                "store_page",
+                serde_json::json!({"d_tag": "neon"}),
+                &[c],
+            ),
+        ];
+
+        let ids = crate::components::publish::draft_build_selections_for_game(&drafts, "neon")
+            .into_iter()
+            .map(|selection| selection.selection_id.as_str().to_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, vec![a.to_string(), b.to_string()]);
+        assert!(
+            crate::components::publish::draft_build_selections_for_game(&drafts, "").is_empty()
+        );
     }
 
     #[test]

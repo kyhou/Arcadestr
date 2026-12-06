@@ -639,6 +639,41 @@ pub struct DiscardArchiveSelectionResponse {
     pub discarded: bool,
 }
 
+/// Desktop event carrying [`ArchivePrepareProgress`].
+pub const ARCHIVE_PREPARE_PROGRESS_EVENT: &str = "archive-prepare-progress";
+
+/// Which part of preparing a picked build for publishing is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchivePreparePhase {
+    /// Copying the picked file into private staging while hashing it.
+    Copying,
+    /// Reading the staged copy back to check it holds what was inspected.
+    Verifying,
+}
+
+/// Progress of preparing one picked build for publishing. Reported at most
+/// once per whole percent of each phase.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivePrepareProgress {
+    pub selection_id: ArchiveSelectionId,
+    pub phase: ArchivePreparePhase,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl ArchivePrepareProgress {
+    /// Whole percent of the current phase, 0 to 100.
+    pub fn percent(&self) -> u8 {
+        if self.total_bytes == 0 {
+            return 100;
+        }
+        let processed = u128::from(self.processed_bytes.min(self.total_bytes));
+        let percent = processed * 100 / u128::from(self.total_bytes);
+        u8::try_from(percent).unwrap_or(100)
+    }
+}
+
 /// Publication reference to a hash-verified, mutation-checked selection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildSelectionRef {
@@ -662,6 +697,8 @@ pub enum ArchiveHandleFailure {
     Unknown,
     Discarded,
     MissingStaging,
+    /// The picked file was moved, renamed or deleted since it was selected.
+    SourceMissing,
 }
 
 /// Snapshot mutation detected after the file was selected.

@@ -7,7 +7,8 @@ use arcadestr_core::adp_publish_contract::{
     PublishAdpListingError, PublishAdpListingRequestExtension,
 };
 use arcadestr_core::adp_settlement::{
-    FeePolicy, PublisherCommercialIntent, PublisherTermsContext, PublisherTermsReview,
+    FeePolicy, PaymentRole, PublisherCommercialIntent, PublisherTermsContext, PublisherTermsReview,
+    ServiceFeeOffer,
 };
 use arcadestr_core::archive_inspection_contract::ArchiveSelectionError;
 use arcadestr_core::distribution::ProfileId;
@@ -551,10 +552,17 @@ struct DurableListingDraft {
     servers: Vec<String>,
     mode: FulfillmentMode,
     acquisition: AcquisitionKind,
-    /// Build slots (artifact IDs, targets, signed digests). Freshly selected
-    /// archives are never persisted; they must be selected again.
+    /// Build slots (artifact IDs, targets, signed digests).
     #[serde(default)]
     builds: Vec<BuildDraft>,
+    /// Files picked for build slots. Only opaque selection IDs: the desktop
+    /// keeps the file locations, and checks each file is unchanged when the
+    /// draft is opened again.
+    #[serde(default)]
+    selections: Vec<(
+        crate::publish_state::DraftRowId,
+        arcadestr_core::archive_inspection_contract::ArchiveFileSelection,
+    )>,
     commercial_intent: String,
     commercial_review: Option<PublisherTermsReview>,
     #[serde(default)]
@@ -624,6 +632,123 @@ fn fee_policy_label(policy: &FeePolicy) -> String {
                 label.push_str(&format!(" · at most {}", msat_text(*maximum)));
             }
             label
+        }
+    }
+}
+
+/// The fee check of one upload server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceFeeCheck {
+    Checking,
+    Known(ServiceFeeOffer),
+    Unreachable,
+}
+
+/// What the publisher needs to know about service fees for the chosen servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceFeeSummary {
+    NoServices,
+    Checking,
+    /// The game has no price, so no fee can apply.
+    FreeGame,
+    NoFee,
+    /// No fee, but these services refuse paid sales without fee terms.
+    PaidSalesDeclined(Vec<String>),
+    /// Every service charges a fee under terms that need acceptance.
+    NeedsTerms(Vec<(String, FeePolicy)>),
+    /// Services with and without fee terms can't share one paid listing.
+    Mixed {
+        with_terms: Vec<String>,
+        without_terms: Vec<String>,
+    },
+    Unsupported(Vec<(String, String)>),
+    Unreachable(Vec<String>),
+}
+
+fn service_host(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn join_hosts(hosts: &[String]) -> String {
+    match hosts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn summarize_service_fees(checks: &[(String, ServiceFeeCheck)], paid: bool) -> ServiceFeeSummary {
+    if checks.is_empty() {
+        return ServiceFeeSummary::NoServices;
+    }
+    if !paid {
+        return ServiceFeeSummary::FreeGame;
+    }
+    if checks
+        .iter()
+        .any(|(_, check)| *check == ServiceFeeCheck::Checking)
+    {
+        return ServiceFeeSummary::Checking;
+    }
+    let unreachable = checks
+        .iter()
+        .filter(|(_, check)| *check == ServiceFeeCheck::Unreachable)
+        .map(|(url, _)| service_host(url))
+        .collect::<Vec<_>>();
+    if !unreachable.is_empty() {
+        return ServiceFeeSummary::Unreachable(unreachable);
+    }
+    let offers = checks
+        .iter()
+        .filter_map(|(url, check)| match check {
+            ServiceFeeCheck::Known(offer) => Some((service_host(url), offer)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let unsupported = offers
+        .iter()
+        .filter_map(|(host, offer)| match offer {
+            ServiceFeeOffer::Unsupported { reason } => Some((host.clone(), reason.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        return ServiceFeeSummary::Unsupported(unsupported);
+    }
+    let with_terms = offers
+        .iter()
+        .filter_map(|(host, offer)| match offer {
+            ServiceFeeOffer::Terms { fee } => Some((host.clone(), fee.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let without_terms = offers
+        .iter()
+        .filter(|(_, offer)| matches!(offer, ServiceFeeOffer::NoFee { .. }))
+        .map(|(host, _)| host.clone())
+        .collect::<Vec<_>>();
+    match (with_terms.is_empty(), without_terms.is_empty()) {
+        (false, false) => ServiceFeeSummary::Mixed {
+            with_terms: with_terms.into_iter().map(|(host, _)| host).collect(),
+            without_terms,
+        },
+        (false, true) => ServiceFeeSummary::NeedsTerms(with_terms),
+        _ => {
+            let declined = offers
+                .iter()
+                .filter(|(_, offer)| matches!(offer, ServiceFeeOffer::NoFee { paid_sales: false }))
+                .map(|(host, _)| host.clone())
+                .collect::<Vec<_>>();
+            if declined.is_empty() {
+                ServiceFeeSummary::NoFee
+            } else {
+                ServiceFeeSummary::PaidSalesDeclined(declined)
+            }
         }
     }
 }
@@ -1431,6 +1556,12 @@ pub(crate) async fn discard_listing_draft(
         .find(|draft| draft.draft_id == draft_id)
         .map(|draft| pending_staged_ids(&draft.payload))
         .unwrap_or_default();
+    let builds = state
+        .drafts
+        .iter()
+        .find(|draft| draft.draft_id == draft_id)
+        .map(|draft| pending_build_selections(&draft.payload))
+        .unwrap_or_default();
     crate::tauri_bridge::invoke_delete_publisher_draft(
         publisher.clone(),
         draft_id,
@@ -1439,7 +1570,64 @@ pub(crate) async fn discard_listing_draft(
     )
     .await?;
     discard_staged_media(&publisher, staged).await;
+    discard_selections(builds, publisher);
     Ok(())
+}
+
+/// Build files saved with the drafts of the game whose listing identifier is
+/// `d_tag`, published or still pending. An interrupted publish of that game
+/// can be finished with them instead of asking for the files again.
+pub(crate) fn draft_build_selections_for_game(
+    drafts: &[arcadestr_core::publisher_recovery::PublisherDraft],
+    d_tag: &str,
+) -> Vec<arcadestr_core::archive_inspection_contract::ArchiveFileSelection> {
+    let owns = |payload: &serde_json::Value| {
+        let identity = payload.get("identity");
+        ["d_tag", "pending_d_tag"].iter().any(|key| {
+            identity
+                .and_then(|identity| identity.get(key))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.is_empty() && value == d_tag)
+        })
+    };
+    let mut selections = Vec::new();
+    for draft in drafts
+        .iter()
+        .filter(|draft| draft.kind == "listing" && owns(&draft.payload))
+    {
+        for selection in pending_build_selections(&draft.payload) {
+            if !selections.iter().any(
+                |known: &arcadestr_core::archive_inspection_contract::ArchiveFileSelection| {
+                    known.selection_id == selection.selection_id
+                },
+            ) {
+                selections.push(selection);
+            }
+        }
+    }
+    selections
+}
+
+/// Build files a saved draft picked but never published.
+pub(crate) fn pending_build_selections(
+    payload: &serde_json::Value,
+) -> Vec<arcadestr_core::archive_inspection_contract::ArchiveFileSelection> {
+    payload
+        .get("selections")
+        .cloned()
+        .and_then(|value| {
+            serde_json::from_value::<
+                Vec<(
+                    crate::publish_state::DraftRowId,
+                    arcadestr_core::archive_inspection_contract::ArchiveFileSelection,
+                )>,
+            >(value)
+            .ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, selection)| selection)
+        .collect()
 }
 
 /// Staged ids of the media a saved draft still holds pending, wherever the
@@ -1492,7 +1680,7 @@ fn stored_listing_draft_revision(
 }
 
 /// Releases backend archive handles that no build slot references anymore.
-pub(super) fn discard_selections(
+pub(crate) fn discard_selections(
     selections: Vec<arcadestr_core::archive_inspection_contract::ArchiveFileSelection>,
     expected_publisher_npub: String,
 ) {
@@ -1508,6 +1696,99 @@ pub(super) fn discard_selections(
                 .await;
             }
         });
+    }
+}
+
+/// Inspects one build's selected archive in place. Also used for a restored
+/// draft, where it checks the file is still the one that was picked. Returns
+/// the failure to show, if any; a stale result is dropped silently.
+async fn inspect_build_archive(
+    publish_draft: RwSignal<PublishState>,
+    build_row: crate::publish_state::DraftRowId,
+    expected_publisher_npub: String,
+) -> Option<ArchiveSelectionError> {
+    let request_id = match archive_request_id() {
+        Ok(request_id) => request_id,
+        Err(error) => return Some(error),
+    };
+    let (operation, selection_id) = publish_draft
+        .try_update(|state| {
+            let archive = state.archive_of_mut(build_row)?;
+            let selection_id = archive.selection.as_ref()?.selection_id.clone();
+            archive
+                .begin_selection_operation(request_id.clone())
+                .map(|operation| (operation, selection_id))
+        })
+        .flatten()?;
+    let inspection = invoke_inspect_archive(InspectArchiveRequest {
+        request_id,
+        selection_id,
+        expected_publisher_npub,
+        expected_format: None,
+    })
+    .await
+    .map(|response| response.summary);
+    let error = inspection.as_ref().err().cloned();
+    let transition = publish_draft
+        .try_update(|state| {
+            state
+                .archive_of_mut(build_row)
+                .map(|archive| archive.apply_summary(&operation, inspection))
+        })
+        .flatten()
+        .unwrap_or(Transition::Stale);
+    match transition {
+        Transition::Applied(()) => error,
+        Transition::Stale => None,
+    }
+}
+
+/// Stages and hashes one build's picked file for publishing: the copy is
+/// what gets uploaded, and its hash goes into the listing.
+async fn prepare_build_archive(
+    publish_draft: RwSignal<PublishState>,
+    build_row: crate::publish_state::DraftRowId,
+    selection_id: arcadestr_core::archive_inspection_contract::ArchiveSelectionId,
+    expected_publisher_npub: String,
+) -> Result<(), ArchiveSelectionError> {
+    let request_id = archive_request_id()?;
+    let operation = publish_draft
+        .try_update(|state| {
+            state
+                .archive_of_mut(build_row)
+                .filter(|archive| {
+                    archive
+                        .selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.selection_id == selection_id)
+                })
+                .and_then(|archive| archive.begin_selection_operation(request_id.clone()))
+        })
+        .flatten()
+        .ok_or(ArchiveSelectionError::SelectedBuildRequired)?;
+    let hashed = invoke_hash_selected_archive(HashSelectedArchiveRequest {
+        request_id,
+        selection_id,
+        expected_publisher_npub,
+    })
+    .await
+    .map(|response| BuildSelectionRef {
+        selection_id: response.selection_id,
+        sha256: response.sha256,
+    });
+    let error = hashed.as_ref().err().cloned();
+    let transition = publish_draft
+        .try_update(|state| {
+            state
+                .archive_of_mut(build_row)
+                .map(|archive| archive.apply_hash(&operation, hashed))
+        })
+        .flatten()
+        .unwrap_or(Transition::Stale);
+    match (transition, error) {
+        (Transition::Applied(()), Some(error)) => Err(error),
+        (Transition::Applied(()), None) => Ok(()),
+        (Transition::Stale, _) => Err(ArchiveSelectionError::SelectedBuildRequired),
     }
 }
 
@@ -1551,6 +1832,31 @@ fn should_rebase_edit_distribution(
     authority_ready && operator_initialized && user_revision == 0
 }
 
+/// Publish button text while picked builds are copied and checked:
+/// "Copying build file (1 of 2)… 45%".
+fn prepare_label(
+    index: usize,
+    total: usize,
+    progress: Option<&arcadestr_core::archive_inspection_contract::ArchivePrepareProgress>,
+) -> String {
+    use arcadestr_core::archive_inspection_contract::ArchivePreparePhase;
+    let which = if total > 1 {
+        format!(" ({} of {total})", index + 1)
+    } else {
+        String::new()
+    };
+    match progress {
+        Some(progress) => {
+            let action = match progress.phase {
+                ArchivePreparePhase::Copying => "Copying build file",
+                ArchivePreparePhase::Verifying => "Checking build file",
+            };
+            format!("{action}{which}… {}%", progress.percent())
+        }
+        None => format!("Preparing build file{which}…"),
+    }
+}
+
 /// One message per archive failure category, so an expired selection, a
 /// rejected archive, local storage and transport problems are never reported
 /// as each other (or as an unrelated launch-profile problem).
@@ -1559,9 +1865,10 @@ pub(super) fn archive_error_message(error: &ArchiveSelectionError) -> String {
     match error {
         E::Account { .. } => "This build selection belongs to a different or signed-out account. Select the build again with the active account.".into(),
         E::Expired { .. } => "The build selection expired after inactivity. Select the build file again.".into(),
+        E::Handle { failure: arcadestr_core::archive_inspection_contract::ArchiveHandleFailure::SourceMissing, .. } => "The build file was moved, renamed or deleted since you picked it. Select it again.".into(),
         E::Handle { .. } => "The staged build is missing or was discarded. Select the build file again.".into(),
         E::Busy { .. } => "Another build-file operation is still running. Wait for it to finish, then retry.".into(),
-        E::Mutation { .. } => "The selected build file changed after it was selected. Select it again so the published hash matches the file.".into(),
+        E::Mutation { .. } => "The build file changed since you picked it (for example, it was rebuilt). Select it again so the published hash matches the file.".into(),
         E::NonRegularFile => "The selection is not a regular file. Choose a build archive file.".into(),
         E::PickerFailed => "The file picker could not open. Retry the selection.".into(),
         E::SelectedBuildRequired => "Select a build file before continuing.".into(),
@@ -2297,6 +2604,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn service_fee_summary_reports_fee_free_services_as_no_fee() {
+        let known = |url: &str, offer| (url.to_string(), ServiceFeeCheck::Known(offer));
+        let no_fee = ServiceFeeOffer::NoFee { paid_sales: true };
+        let terms = ServiceFeeOffer::Terms {
+            fee: FeePolicy::Fixed { amount_msat: 1000 },
+        };
+        let host = "dist.example.com".to_string();
+        assert_eq!(
+            summarize_service_fees(&[], true),
+            ServiceFeeSummary::NoServices
+        );
+        assert_eq!(
+            summarize_service_fees(&[known("https://dist.example.com/", no_fee.clone())], true),
+            ServiceFeeSummary::NoFee
+        );
+        assert_eq!(
+            summarize_service_fees(&[known("https://dist.example.com", terms.clone())], false),
+            ServiceFeeSummary::FreeGame
+        );
+        assert_eq!(
+            summarize_service_fees(
+                &[known(
+                    "https://dist.example.com",
+                    ServiceFeeOffer::NoFee { paid_sales: false }
+                )],
+                true
+            ),
+            ServiceFeeSummary::PaidSalesDeclined(vec![host.clone()])
+        );
+        assert_eq!(
+            summarize_service_fees(&[known("https://dist.example.com", terms.clone())], true),
+            ServiceFeeSummary::NeedsTerms(vec![(
+                host.clone(),
+                FeePolicy::Fixed { amount_msat: 1000 }
+            )])
+        );
+        assert_eq!(
+            summarize_service_fees(
+                &[
+                    known("https://dist.example.com", terms),
+                    known("https://other.example.com", no_fee.clone())
+                ],
+                true
+            ),
+            ServiceFeeSummary::Mixed {
+                with_terms: vec![host.clone()],
+                without_terms: vec!["other.example.com".into()],
+            }
+        );
+        assert_eq!(
+            summarize_service_fees(
+                &[
+                    known("https://dist.example.com", no_fee),
+                    (
+                        "https://other.example.com".into(),
+                        ServiceFeeCheck::Checking
+                    )
+                ],
+                true
+            ),
+            ServiceFeeSummary::Checking
+        );
+        assert_eq!(
+            summarize_service_fees(
+                &[(
+                    "https://dist.example.com".into(),
+                    ServiceFeeCheck::Unreachable
+                )],
+                true
+            ),
+            ServiceFeeSummary::Unreachable(vec![host])
+        );
+    }
+
+    #[test]
     fn archive_errors_keep_their_precise_cause() {
         use arcadestr_core::archive_inspection_contract::{
             ArchiveDetectionFailure, ArchiveHandleFailure, ArchiveMutationFailure,
@@ -2321,7 +2703,7 @@ mod tests {
                 ArchiveSelectionError::Mutation {
                     failure: ArchiveMutationFailure::TimestampChanged,
                 },
-                "changed after",
+                "changed since",
             ),
             (
                 ArchiveSelectionError::InsufficientStorage {
@@ -4503,10 +4885,34 @@ mod publish_request_tests {
     }
 
     #[test]
-    fn a_restored_draft_with_a_new_build_must_reselect_the_file() {
-        // Drafts persist build slots, never archive handles: a slot whose file
-        // was freshly selected comes back empty and must be selected again
-        // rather than publishing nothing for that build.
+    fn the_publish_button_shows_which_build_is_prepared_and_how_far() {
+        use arcadestr_core::archive_inspection_contract::{
+            ArchivePreparePhase, ArchivePrepareProgress,
+        };
+        let progress = |phase, processed| ArchivePrepareProgress {
+            selection_id: ArchiveSelectionId::parse("2f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b")
+                .expect("selection"),
+            phase,
+            processed_bytes: processed,
+            total_bytes: 200,
+        };
+        assert_eq!(prepare_label(0, 1, None), "Preparing build file…");
+        assert_eq!(
+            prepare_label(0, 2, Some(&progress(ArchivePreparePhase::Copying, 90))),
+            "Copying build file (1 of 2)… 45%"
+        );
+        assert_eq!(
+            prepare_label(1, 2, Some(&progress(ArchivePreparePhase::Verifying, 200))),
+            "Checking build file (2 of 2)… 100%"
+        );
+        assert_eq!(
+            prepare_label(0, 1, Some(&progress(ArchivePreparePhase::Copying, 999))),
+            "Copying build file… 100%"
+        );
+    }
+
+    #[test]
+    fn a_build_slot_without_a_file_blocks_publishing() {
         let mut input = new_game();
         choose(&mut input, DeliveryChoice::DownloadOnly);
         input.servers = vec![server(SERVICE)];
@@ -4519,6 +4925,70 @@ mod publish_request_tests {
             build_publish_request(input),
             Err(PublishBlocked::Message(message)) if message.contains("file for every build")
         ));
+    }
+
+    #[test]
+    fn a_restored_draft_keeps_its_picked_build_file() {
+        // The draft keeps the opaque selection; reopening it puts the file
+        // back on its slot, to be inspected again, instead of asking for it.
+        let mut input = new_game();
+        select_new_build(&mut input);
+        let saved = input.publish_state.durable_selections();
+        let json = serde_json::to_value(&saved).expect("encode selections");
+        let decoded: Vec<(
+            crate::publish_state::DraftRowId,
+            arcadestr_core::archive_inspection_contract::ArchiveFileSelection,
+        )> = serde_json::from_value(json.clone()).expect("decode selections");
+        assert_eq!(
+            pending_build_selections(&serde_json::json!({ "selections": json })),
+            saved
+                .iter()
+                .map(|(_, selection)| selection.clone())
+                .collect::<Vec<_>>()
+        );
+
+        let mut reopened = new_game();
+        let builds = input
+            .publish_state
+            .builds
+            .iter()
+            .map(|build| build.draft.clone())
+            .collect();
+        let _ = reopened
+            .publish_state
+            .apply_authoritative(builds, input.publish_state.launch.clone());
+        let restored = reopened.publish_state.restore_selections(decoded);
+
+        assert_eq!(restored.len(), 1);
+        let archive = reopened.publish_state.archive();
+        assert_eq!(
+            archive.selection.as_ref().map(|s| &s.selection_id),
+            saved.first().map(|(_, s)| &s.selection_id)
+        );
+        // Not trusted until inspected again.
+        assert!(!archive.file_ready());
+        assert!(!reopened.publish_state.all_builds_ready());
+    }
+
+    #[test]
+    fn an_inspected_file_is_ready_and_hashed_only_when_publishing() {
+        let mut input = new_game();
+        choose(&mut input, DeliveryChoice::DownloadOnly);
+        input.servers = vec![server(SERVICE)];
+        input.operator_url = SERVICE.into();
+        input.version = "1.0".into();
+        select_new_build(&mut input);
+        input.publish_state.archive_mut().selected_build = None;
+
+        // The build list treats it as having its file...
+        assert!(input.publish_state.all_builds_ready());
+        assert_eq!(input.publish_state.builds_to_prepare().len(), 1);
+        // ...but the request needs the staged copy's hash first.
+        assert!(build_publish_request(input.clone()).is_err());
+
+        select_new_build(&mut input);
+        assert!(input.publish_state.builds_to_prepare().is_empty());
+        assert!(build_publish_request(input).is_ok());
     }
 
     #[test]
@@ -4562,6 +5032,7 @@ mod publish_request_tests {
                 .iter()
                 .map(|build| build.draft.clone())
                 .collect(),
+            selections: input.publish_state.durable_selections(),
             commercial_intent: input.commercial_mode.clone(),
             commercial_review: None,
             accepted_terms: Vec::new(),
@@ -5028,6 +5499,8 @@ pub fn PublishView(
     let commercial_loading = RwSignal::new(false);
     let commercial_error = RwSignal::new(None::<String>);
     let commercial_generation = RwSignal::new(0_u64);
+    // Fee arrangement of each upload server, keyed by its URL.
+    let service_fees = RwSignal::new(std::collections::BTreeMap::<String, ServiceFeeCheck>::new());
     let preserved_terms_label = StoredValue::new(
         listing
             .as_ref()
@@ -5181,6 +5654,17 @@ pub fn PublishView(
 
     let is_publishing = RwSignal::new(false);
     let is_hashing = RwSignal::new(false);
+    // While publishing starts: (build being prepared, builds to prepare,
+    // its selection) and the latest byte progress for it.
+    let preparing_builds = RwSignal::new(
+        None::<(
+            usize,
+            usize,
+            arcadestr_core::archive_inspection_contract::ArchiveSelectionId,
+        )>,
+    );
+    let prepare_progress =
+        RwSignal::new(None::<arcadestr_core::archive_inspection_contract::ArchivePrepareProgress>);
     let error_message = RwSignal::new(None::<String>);
     let progress_events = RwSignal::new(Vec::<PublishProgressPayload>::new());
     let upload_progress = RwSignal::new(None::<PublishProgressPayload>);
@@ -5482,109 +5966,12 @@ pub fn PublishView(
                     .await;
                 }
             }
-            let Some(selection_id) = publish_draft.with_untracked(|state| {
-                state
-                    .build(build_row)
-                    .and_then(|build| build.archive.selection.as_ref())
-                    .map(|selection| selection.selection_id.clone())
-            }) else {
-                is_hashing.set(false);
-                return;
-            };
-
-            let inspect_request_id = match archive_request_id() {
-                Ok(request_id) => request_id,
-                Err(error) => {
-                    error_message.set(Some(archive_error_message(&error)));
-                    is_hashing.set(false);
-                    return;
-                }
-            };
-            let Some(inspect_operation) = publish_draft
-                .try_update(|state| {
-                    state.archive_of_mut(build_row).and_then(|archive| {
-                        archive.begin_selection_operation(inspect_request_id.clone())
-                    })
-                })
-                .flatten()
-            else {
-                is_hashing.set(false);
-                return;
-            };
-            let inspection = invoke_inspect_archive(InspectArchiveRequest {
-                request_id: inspect_request_id,
-                selection_id: selection_id.clone(),
-                expected_publisher_npub: expected_publisher_npub.clone(),
-                expected_format: None,
-            })
-            .await
-            .map(|response| response.summary);
-            let safe_to_hash = inspection
-                .as_ref()
-                .is_ok_and(|summary| !summary.blocking_hazards);
-            let inspection_error = inspection.as_ref().err().cloned();
-            let summary_transition = publish_draft
-                .try_update(|state| {
-                    state
-                        .archive_of_mut(build_row)
-                        .map(|archive| archive.apply_summary(&inspect_operation, inspection))
-                })
-                .flatten()
-                .unwrap_or(Transition::Stale);
-            if matches!(summary_transition, Transition::Stale) {
-                is_hashing.set(false);
-                return;
-            }
-            if let Some(error) = inspection_error {
+            // Inspected in place now; it's copied and hashed only when
+            // publishing starts.
+            if let Some(error) =
+                inspect_build_archive(publish_draft, build_row, expected_publisher_npub).await
+            {
                 error_message.set(Some(archive_error_message(&error)));
-            }
-            if !safe_to_hash {
-                is_hashing.set(false);
-                return;
-            }
-
-            let hash_request_id = match archive_request_id() {
-                Ok(request_id) => request_id,
-                Err(error) => {
-                    error_message.set(Some(archive_error_message(&error)));
-                    is_hashing.set(false);
-                    return;
-                }
-            };
-            let Some(hash_operation) = publish_draft
-                .try_update(|state| {
-                    state.archive_of_mut(build_row).and_then(|archive| {
-                        archive.begin_selection_operation(hash_request_id.clone())
-                    })
-                })
-                .flatten()
-            else {
-                is_hashing.set(false);
-                return;
-            };
-            let hashed = invoke_hash_selected_archive(HashSelectedArchiveRequest {
-                request_id: hash_request_id,
-                selection_id: selection_id.clone(),
-                expected_publisher_npub,
-            })
-            .await
-            .map(|response| BuildSelectionRef {
-                selection_id: response.selection_id,
-                sha256: response.sha256,
-            });
-            let hash_error = hashed.as_ref().err().cloned();
-            let transition = publish_draft
-                .try_update(|state| {
-                    state
-                        .archive_of_mut(build_row)
-                        .map(|archive| archive.apply_hash(&hash_operation, hashed))
-                })
-                .flatten()
-                .unwrap_or(Transition::Stale);
-            if matches!(transition, Transition::Applied(())) {
-                if let Some(error) = hash_error {
-                    error_message.set(Some(archive_error_message(&error)));
-                }
             }
             is_hashing.set(false);
         });
@@ -5780,6 +6167,75 @@ pub fn PublishView(
             commercial_review.set(None);
             commercial_approved.set(false);
             commercial_loading.set(false);
+            commercial_error.set(None);
+            commercial_generation.update(|value| *value = value.wrapping_add(1));
+        }
+    });
+    // Look up the fee arrangement of every upload server once.
+    Effect::new(move |_| {
+        let urls = servers.with(|entries| {
+            entries
+                .iter()
+                .map(|entry| entry.url.trim().to_string())
+                .filter(|url| is_http_url(url))
+                .collect::<Vec<_>>()
+        });
+        for url in urls {
+            if service_fees.with_untracked(|fees| fees.contains_key(&url)) {
+                continue;
+            }
+            service_fees.update(|fees| {
+                fees.insert(url.clone(), ServiceFeeCheck::Checking);
+            });
+            spawn_local(async move {
+                let check = match invoke_check_adp_server(url.clone()).await {
+                    Ok(info) => info
+                        .fee
+                        .map(ServiceFeeCheck::Known)
+                        .unwrap_or(ServiceFeeCheck::Unreachable),
+                    Err(_) => ServiceFeeCheck::Unreachable,
+                };
+                service_fees.update(|fees| {
+                    fees.insert(url, check);
+                });
+            });
+        }
+    });
+    let fee_summary = Memo::new(move |_| {
+        let checks = servers.with(|entries| {
+            service_fees.with(|fees| {
+                entries
+                    .iter()
+                    .map(|entry| entry.url.trim().to_string())
+                    .filter(|url| is_http_url(url))
+                    .map(|url| {
+                        let check = fees.get(&url).cloned().unwrap_or(ServiceFeeCheck::Checking);
+                        (url, check)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        summarize_service_fees(&checks, acquisition_kind.get() == AcquisitionKind::Gated)
+    });
+    let retry_fee_checks = move || {
+        service_fees.update(|fees| fees.retain(|_, check| *check != ServiceFeeCheck::Unreachable));
+    };
+    // Without earlier accepted terms there is nothing to keep: accepting the
+    // service's terms is required exactly when it charges a fee on a paid game.
+    Effect::new(move |_| {
+        if durable_accepted_terms.with_value(|terms| !terms.is_empty()) {
+            return;
+        }
+        let wanted = match fee_summary.get() {
+            ServiceFeeSummary::NeedsTerms(_) => "replace",
+            ServiceFeeSummary::Checking => return,
+            _ => "preserve",
+        };
+        if commercial_mode.get_untracked() != wanted {
+            commercial_mode.set(wanted.to_string());
+            commercial_review.set(None);
+            commercial_approved.set(false);
+            commercial_error.set(None);
             commercial_generation.update(|value| *value = value.wrapping_add(1));
         }
     });
@@ -5854,6 +6310,7 @@ pub fn PublishView(
                 .map(|build| build.draft.clone())
                 .collect()
         }),
+        selections: publish_draft.with(PublishState::durable_selections),
         commercial_intent: commercial_mode.get(),
         commercial_review: commercial_review.get(),
         accepted_terms: durable_accepted_terms.get_value(),
@@ -5983,12 +6440,16 @@ pub fn PublishView(
                     return;
                 }
             };
-            // A freshly selected archive is never persisted: builds without a
-            // signed file must be selected again.
-            let had_build = snapshot
-                .builds
-                .iter()
-                .any(|build| build.existing.is_none() && !build.targets.is_empty());
+            // Picked files come back with their build slots; a slot that
+            // never had one, and isn't published yet, still needs a file.
+            let needs_file = snapshot.builds.iter().any(|build| {
+                build.existing.is_none()
+                    && !build.targets.is_empty()
+                    && !snapshot
+                        .selections
+                        .iter()
+                        .any(|(row, _)| *row == build.row_id)
+            });
             title.set(snapshot.form.title);
             description.set(snapshot.form.description);
             tag_input.set(snapshot.form.tags);
@@ -6022,18 +6483,37 @@ pub fn PublishView(
             );
             published_identity.set(snapshot.identity);
             let mut discarded = Vec::new();
+            let mut restored = Vec::new();
             publish_draft.update(|state| {
                 if snapshot.builds.is_empty() {
                     state.launch = snapshot.launch;
                     state.sync_launch_targets();
                 } else {
                     discarded = state.apply_authoritative(snapshot.builds, snapshot.launch);
+                    restored = state.restore_selections(snapshot.selections);
                 }
             });
-            discard_selections(
-                discarded,
-                publish_draft.with_untracked(|state| state.archive().owner_npub.clone()),
-            );
+            let owner = publish_draft.with_untracked(|state| state.archive().owner_npub.clone());
+            // The draft's own selections are back on their slots; only
+            // selections it no longer references are released.
+            discarded
+                .retain(|selection| !restored.iter().any(|(_, id)| *id == selection.selection_id));
+            discard_selections(discarded, owner.clone());
+            if !restored.is_empty() {
+                // Inspected again in place; this also refuses a file that was
+                // moved or rebuilt since it was picked.
+                is_hashing.set(true);
+                spawn_local(async move {
+                    for (row, _) in restored {
+                        if let Some(error) =
+                            inspect_build_archive(publish_draft, row, owner.clone()).await
+                        {
+                            let _ = error_message.try_set(Some(archive_error_message(&error)));
+                        }
+                    }
+                    let _ = is_hashing.try_set(false);
+                });
+            }
             commercial_mode.set(snapshot.commercial_intent);
             commercial_review.set(snapshot.commercial_review);
             commercial_approved.set(false);
@@ -6047,8 +6527,8 @@ pub fn PublishView(
                     .map(|value| value.to_string()),
             );
             draft_save_status.set(DraftSaveStatus::Saved);
-            draft_message.set(Some(if had_build {
-                "Restored your unpublished changes. Select your build file again before publishing; it must match the one you chose before.".into()
+            draft_message.set(Some(if needs_file {
+                "Restored your unpublished changes. Some builds still need a file before publishing.".into()
             } else {
                 "Restored your unpublished changes.".into()
             }));
@@ -6424,7 +6904,7 @@ pub fn PublishView(
         },
     );
     let submit_auth = auth.clone();
-    let on_submit = Callback::new(move |()| {
+    let submit_prepared = Callback::new(move |()| {
         if !can_dispatch(is_hashing.get_untracked(), is_publishing.get_untracked()) {
             return;
         }
@@ -6538,6 +7018,85 @@ pub fn PublishView(
         });
     });
 
+    // Picked build files are copied and hashed only now, right before the
+    // publication is built: the copy is what gets uploaded.
+    let prepare_auth = auth.clone();
+    let on_submit = Callback::new(move |()| {
+        if !can_dispatch(is_hashing.get_untracked(), is_publishing.get_untracked()) {
+            return;
+        }
+        let pending = publish_draft.with_untracked(PublishState::builds_to_prepare);
+        if pending.is_empty() {
+            submit_prepared.run(());
+            return;
+        }
+        let Some(expected_publisher_npub) = prepare_auth.npub.get_untracked() else {
+            error_message.set(Some(
+                "Sign in before starting network publication".to_string(),
+            ));
+            return;
+        };
+        let epoch = prepare_auth.current_auth_flow();
+        let response_auth = prepare_auth.clone();
+        is_hashing.set(true);
+        error_message.set(None);
+        preparing_builds.set(
+            pending
+                .first()
+                .map(|(_, first)| (0, pending.len(), first.clone())),
+        );
+        prepare_progress.set(None);
+        spawn_local(async move {
+            // Progress for the build being prepared now; anything else (a
+            // recovery running elsewhere) is ignored.
+            let stop_listening =
+                crate::tauri_bridge::listen_archive_prepare_progress(move |progress| {
+                    let current = preparing_builds
+                        .try_with_untracked(|preparing| {
+                            preparing.as_ref().map(|(_, _, id)| id.clone())
+                        })
+                        .flatten();
+                    if current.as_ref() == Some(&progress.selection_id) {
+                        let _ = prepare_progress.try_set(Some(progress));
+                    }
+                })
+                .await
+                .ok();
+            let total = pending.len();
+            let mut failure = None;
+            for (index, (row, selection_id)) in pending.into_iter().enumerate() {
+                let _ = preparing_builds.try_set(Some((index, total, selection_id.clone())));
+                let _ = prepare_progress.try_set(None);
+                if let Err(error) = prepare_build_archive(
+                    publish_draft,
+                    row,
+                    selection_id,
+                    expected_publisher_npub.clone(),
+                )
+                .await
+                {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if let Some(stop_listening) = stop_listening {
+                stop_listening();
+            }
+            let _ = preparing_builds.try_set(None);
+            let _ = prepare_progress.try_set(None);
+            let _ = is_hashing.try_set(false);
+            if !response_auth.is_current_auth_flow(epoch) {
+                return;
+            }
+            match failure {
+                Some(error) => {
+                    let _ = error_message.try_set(Some(archive_error_message(&error)));
+                }
+                None => submit_prepared.run(()),
+            }
+        });
+    });
+
     let dismiss_removal_confirmation = Callback::new(move |()| {
         removal_confirmation_generation
             .update(|generation| *generation = generation.wrapping_add(1));
@@ -6610,19 +7169,9 @@ pub fn PublishView(
         ));
     });
 
-    on_cleanup(move || {
-        let (selections, expected_publisher_npub) = publish_draft.with_untracked(|state| {
-            (
-                state
-                    .builds
-                    .iter()
-                    .filter_map(|build| build.archive.selection.clone())
-                    .collect::<Vec<_>>(),
-                state.archive().owner_npub.clone(),
-            )
-        });
-        discard_selections(selections, expected_publisher_npub);
-    });
+    // Leaving the page keeps picked files: they belong to the saved draft and
+    // come back when it is opened again. The desktop forgets them once the
+    // build is published, replaced or removed, or the draft is abandoned.
 
     let checklist = move || {
         readiness_checklist(
@@ -7265,15 +7814,18 @@ pub fn PublishView(
                 && !is_dirty_for_button()
                 && matches!(phase(), PublicationPhase::Idle | PublicationPhase::Published))
     });
-    let publish_label = move || {
-        if uploading_media.get() {
-            "Uploading images…"
+    let publish_label = move || -> String {
+        if let Some((index, total, _)) = preparing_builds.get() {
+            // Large builds take a while to copy and hash.
+            prepare_label(index, total, prepare_progress.get().as_ref())
+        } else if uploading_media.get() {
+            "Uploading images…".into()
         } else if is_publishing.get() {
-            "Publishing…"
+            "Publishing…".into()
         } else if editing {
-            "Publish changes"
+            "Publish changes".into()
         } else {
-            "Publish game"
+            "Publish game".into()
         }
     };
     // Publishing always goes through a buyer's-view preview first.
@@ -7769,7 +8321,15 @@ pub fn PublishView(
                     identity.d_tag.or(identity.pending_d_tag)
                 })
                 refresh_key=Signal::derive(move || recovery_refresh.get())
-                current_build=Signal::derive(move || publish_draft.get().archive().selected_build.clone())
+                current_selections=Signal::derive(move || {
+                    publish_draft.with(|state| {
+                        state
+                            .builds
+                            .iter()
+                            .filter_map(|build| build.archive.selection.clone())
+                            .collect::<Vec<_>>()
+                    })
+                })
                 on_finished=Callback::new(move |()| {
                     publication_state.set(PublicationState::default());
                     error_message.set(None);
@@ -8104,7 +8664,7 @@ pub fn PublishView(
                                                 on:click={on_select_file} disabled={move || is_hashing.get() || is_publishing.get()}>
                                                 {move || if is_hashing.get() { "Checking the file…".to_string() } else { publish_draft.get().archive().selection.clone().map(|selection| format!("{} · choose another file", selection.safe_filename.as_str())).unwrap_or_else(|| if file_hash.get().is_some() { "Current build · choose a new file".to_string() } else { "Choose a file (ZIP, tar.gz or tar.zst)…".to_string() }) }}
                                             </button>
-                                            <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if is_hashing.get() { "Checking the file's contents…".to_string() } else if file_hash.get().is_some() { "File checked.".to_string() } else { "No file chosen yet.".to_string() }}</p>
+                                            <p id="publish-hash-status" aria-live="polite" class="v2-create-help">{move || if preparing_builds.get().is_some() { match prepare_progress.get().map(|progress| progress.phase) { Some(arcadestr_core::archive_inspection_contract::ArchivePreparePhase::Verifying) => "Checking the copy matches the file you picked…".to_string(), _ => "Copying and hashing the file for publishing…".to_string() } } else if is_hashing.get() { "Checking the file's contents…".to_string() } else if file_hash.get().is_some() { "File checked.".to_string() } else if publish_draft.get().archive().file_ready() { "File checked. It's copied and hashed when you publish.".to_string() } else { "No file chosen yet.".to_string() }}</p>
                                         </div>
                                     </div>
                                 </super::publish_launch::PublishLaunchEditor>
@@ -8152,37 +8712,30 @@ pub fn PublishView(
                                     >
                                         <div class="v2-hub-field">
                                             <label for="publish-provider-url" class="v2-create-field-label">"Service address"</label>
-                                            <div class="v2-create-inline-row">
-                                                <input id="publish-provider-url" class="v2-input" placeholder="https://service.example.com"
-                                                    aria-invalid=move || { let url = operator_url.get(); if !url.trim().is_empty() && !is_http_url(&url) { "true" } else { "false" } }
-                                                    prop:value={move || operator_url.get()} on:input:target=move |ev| {
-                                                    let next = ev.target().value();
-                                                    operator_url.set(next.clone());
-                                                    distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                                    if operator_auto_added.get_untracked().is_some() { sync_operator_server(next); }
-                                                } />
-                                                <Show when=move || !servers.get().is_empty()>
-                                                    <select aria-label="Pick one of your upload servers" class="v2-input" on:change:target=move |ev| {
-                                                        let selected = ev.target().value();
-                                                        if !selected.is_empty() {
-                                                            operator_url.set(selected.clone());
-                                                            distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
-                                                            if operator_auto_added.get_untracked().is_some() { sync_operator_server(selected); }
-                                                        }
-                                                    }>
-                                                        <option value="">"Pick one of your servers…"</option>
-                                                        {move || servers.get().into_iter().map(|server| {
-                                                            let url = server.url.clone();
-                                                            let text = if server.label.trim().is_empty() || server.label == server.url { server.url.clone() } else { format!("{} · {}", server.label, server.url) };
-                                                            view! { <option value={url}>{text}</option> }
-                                                        }).collect_view()}
-                                                    </select>
-                                                </Show>
-                                            </div>
+                                            // One field: known servers are offered as suggestions
+                                            // instead of a second control that repeats the address.
+                                            <input id="publish-provider-url" class="v2-input" placeholder="https://service.example.com"
+                                                list="publish-provider-suggestions" autocomplete="off"
+                                                aria-invalid=move || { let url = operator_url.get(); if !url.trim().is_empty() && !is_http_url(&url) { "true" } else { "false" } }
+                                                prop:value={move || operator_url.get()} on:input:target=move |ev| {
+                                                let next = ev.target().value();
+                                                operator_url.set(next.clone());
+                                                distribution_user_revision.update(|revision| *revision = revision.wrapping_add(1));
+                                                if operator_auto_added.get_untracked().is_some() { sync_operator_server(next); }
+                                            } />
+                                            <datalist id="publish-provider-suggestions">
+                                                {move || {
+                                                    let mut urls = servers.get().into_iter().map(|server| server.url).collect::<Vec<_>>();
+                                                    urls.extend(discovered_servers.get().into_iter().map(|server| server.url));
+                                                    urls.sort();
+                                                    urls.dedup();
+                                                    urls.into_iter().map(|url| view! { <option value={url}></option> }).collect_view()
+                                                }}
+                                            </datalist>
                                             {move || {
                                                 let url = operator_url.get();
                                                 if url.trim().is_empty() {
-                                                    Some(view! { <p class="v2-create-help">"No service chosen yet. Enter its address or pick one of your servers."</p> }.into_any())
+                                                    Some(view! { <p class="v2-create-help">"No service chosen yet. Enter its address or pick a suggested one."</p> }.into_any())
                                                 } else if !is_http_url(&url) {
                                                     Some(view! { <p class="v2-create-inline-error">"The address must start with http:// or https://."</p> }.into_any())
                                                 } else {
@@ -8205,41 +8758,104 @@ pub fn PublishView(
                                     </Show>
                                 </div>
 
-                                <Show when=move || fulfillment_mode.get() != FulfillmentMode::Delegate || !operator_url.get().trim().is_empty() || commercial_mode.get() == "replace">
+                                <Show when=move || !servers.get().is_empty() || durable_accepted_terms.with_value(|terms| !terms.is_empty())>
                                 <section class="v2-hub-card" aria-labelledby="publish-fee-terms-title">
                                     <h4 id="publish-fee-terms-title" class="v2-hub-card-title">"Service fee"</h4>
-                                    <p class="v2-create-help">"A service may keep a fee from each sale. Past sales and purchases are never affected."</p>
-                                    <div class="v2-hub-radio-row" role="radiogroup" aria-label="Fee terms">
-                                        {[("preserve", "Keep the terms I already accepted"), ("replace", "Review and accept new terms")].into_iter().map(|(value, label)| view! {
-                                            <label class="v2-create-checkbox-row">
-                                                <input type="radio" name="publish-fee-terms" value=value
-                                                    prop:checked=move || commercial_mode.get() == value
-                                                    disabled=move || is_publishing.get()
-                                                    on:change:target=move |event| {
-                                                        if event.target().checked() {
-                                                            commercial_mode.set(value.to_string());
-                                                            commercial_review.set(None);
-                                                            commercial_approved.set(false);
-                                                            commercial_loading.set(false);
-                                                            commercial_generation.update(|generation| *generation = generation.wrapping_add(1));
-                                                        }
-                                                    } />
-                                                {label}
-                                            </label>
-                                        }).collect_view()}
+                                    <div aria-live="polite">
+                                    {move || {
+                                        let plural = |hosts: &[String]| hosts.len() > 1;
+                                        match fee_summary.get() {
+                                            ServiceFeeSummary::NoServices => view! {
+                                                <p class="v2-create-help">"Add an upload server to see what it charges."</p>
+                                            }.into_any(),
+                                            ServiceFeeSummary::Checking => view! {
+                                                <p class="v2-create-help">"Checking what the service charges…"</p>
+                                            }.into_any(),
+                                            ServiceFeeSummary::FreeGame => view! {
+                                                <p class="v2-create-inline-note"><strong>"No fee"</strong>" · Players don't pay for this game, so no service fee applies."</p>
+                                            }.into_any(),
+                                            ServiceFeeSummary::NoFee => {
+                                                let hosts = servers.get().iter().map(|server| service_host(&server.url)).collect::<Vec<_>>();
+                                                let verb = if plural(&hosts) { "keep" } else { "keeps" };
+                                                view! {
+                                                    <p class="v2-create-inline-note"><strong>"No service fee"</strong>{format!(" · {} {verb} nothing from your sales. There are no fee terms to accept.", join_hosts(&hosts))}</p>
+                                                }.into_any()
+                                            }
+                                            ServiceFeeSummary::PaidSalesDeclined(hosts) => {
+                                                let verb = if plural(&hosts) { "don't" } else { "doesn't" };
+                                                view! {
+                                                    <p class="v2-create-inline-note"><strong>"No service fee"</strong></p>
+                                                    <p role="status" class="v2-hub-section-issue">{format!("{} {verb} sell paid games without fee terms, so players won't be able to buy through it. Use another service, or make the game free.", join_hosts(&hosts))}</p>
+                                                }.into_any()
+                                            }
+                                            ServiceFeeSummary::NeedsTerms(fees) => view! {
+                                                <dl class="v2-create-review-facts">
+                                                    {fees.into_iter().map(|(host, fee)| view! {
+                                                        <div><dt>{host}</dt><dd>{fee_policy_label(&fee)}</dd></div>
+                                                    }).collect_view()}
+                                                </dl>
+                                                <p class="v2-create-help">"The service sets this fee in signed terms. Review them and the payout split, then accept them to publish. Past sales are never affected."</p>
+                                            }.into_any(),
+                                            ServiceFeeSummary::Mixed { with_terms, without_terms } => view! {
+                                                <p role="status" class="v2-hub-section-issue">{format!(
+                                                    "{} {} a fee under signed terms, but {} {} no fee terms. A paid game can't sell through both kinds of service: keep only one kind under Advanced options · Upload servers.",
+                                                    join_hosts(&with_terms), if plural(&with_terms) { "charge" } else { "charges" },
+                                                    join_hosts(&without_terms), if plural(&without_terms) { "have" } else { "has" },
+                                                )}</p>
+                                            }.into_any(),
+                                            ServiceFeeSummary::Unsupported(entries) => view! {
+                                                {entries.into_iter().map(|(host, reason)| view! {
+                                                    <p role="status" class="v2-hub-section-issue">{format!("{host} charges a fee this app can't handle: {reason}. Players may not be able to buy through it.")}</p>
+                                                }).collect_view()}
+                                            }.into_any(),
+                                            ServiceFeeSummary::Unreachable(hosts) => view! {
+                                                <div class="v2-create-row-between">
+                                                    <p role="status" class="v2-hub-section-issue">{format!("Couldn't reach {} to check its fee.", join_hosts(&hosts))}</p>
+                                                    <button type="button" class="v2-btn-secondary" on:click=move |_| retry_fee_checks()>"Check again"</button>
+                                                </div>
+                                            }.into_any(),
+                                        }
+                                    }}
                                     </div>
-                                    <Show when=move || commercial_mode.get() == "preserve">
-                                        <details class="v2-hub-more">
-                                            <summary>"Terms you accepted"</summary>
-                                            <p class="v2-create-mono-value">{move || preserved_terms_label.get_value()}</p>
-                                        </details>
+                                    // Choosing between old and new terms only makes sense when
+                                    // this game already accepted some.
+                                    <Show when=move || durable_accepted_terms.with_value(|terms| !terms.is_empty())>
+                                        <div class="v2-hub-radio-row" role="radiogroup" aria-label="Fee terms">
+                                            {[("preserve", "Keep the fee terms you accepted"), ("replace", "Review the service's current terms")].into_iter().map(|(value, label)| view! {
+                                                <label class="v2-create-checkbox-row">
+                                                    <input type="radio" name="publish-fee-terms" value=value
+                                                        prop:checked=move || commercial_mode.get() == value
+                                                        disabled=move || is_publishing.get()
+                                                        on:change:target=move |event| {
+                                                            if event.target().checked() {
+                                                                commercial_mode.set(value.to_string());
+                                                                commercial_review.set(None);
+                                                                commercial_approved.set(false);
+                                                                commercial_loading.set(false);
+                                                                commercial_error.set(None);
+                                                                commercial_generation.update(|generation| *generation = generation.wrapping_add(1));
+                                                            }
+                                                        } />
+                                                    {label}
+                                                </label>
+                                            }).collect_view()}
+                                        </div>
+                                        <Show when=move || commercial_mode.get() == "preserve">
+                                            <details class="v2-hub-more">
+                                                <summary>"Terms you accepted"</summary>
+                                                <p class="v2-create-mono-value">{move || preserved_terms_label.get_value()}</p>
+                                            </details>
+                                            <Show when=move || matches!(fee_summary.get(), ServiceFeeSummary::NoFee | ServiceFeeSummary::PaidSalesDeclined(_))>
+                                                <p role="status" class="v2-hub-section-issue">"This game accepted fee terms from a service that no longer offers fee terms, so updating it with those terms will fail."</p>
+                                            </Show>
+                                        </Show>
                                     </Show>
                                     <Show when=move || commercial_mode.get() == "replace">
                                         <div class="v2-create-inline-row">
-                                            <button type="button" class="v2-btn-secondary" disabled=move || commercial_loading.get() || is_publishing.get() on:click=move |_| on_review_terms.run(())>{move || if commercial_loading.get() { "Checking the service's terms…" } else { "Get the service's terms" }}</button>
+                                            <button type="button" class="v2-btn-secondary" disabled=move || commercial_loading.get() || is_publishing.get() on:click=move |_| on_review_terms.run(())>{move || if commercial_loading.get() { "Getting the signed terms…" } else if commercial_review.with(Option::is_some) { "Review the terms again" } else { "Review the fee terms" }}</button>
                                         </div>
                                         {move || commercial_review.get().map(|review| view! {
-                                            <div class="v2-create-fields" aria-live="polite">
+                                            <div class="v2-create-fields">
                                                 <dl class="v2-create-review-facts">
                                                     <div><dt>"Sale price"</dt><dd>{format!("{} sats", review.context.price_sats)}</dd></div>
                                                     {review.offers.iter().map(|offer| view! {
@@ -8247,7 +8863,7 @@ pub fn PublishView(
                                                         <div><dt>"Limitations"</dt><dd>{if offer.limitations.is_empty() { "None".to_string() } else { offer.limitations.join("; ") }}</dd></div>
                                                     }).collect_view()}
                                                     {review.legs.iter().map(|leg| view! {
-                                                        <div><dt>{format!("Payout · {:?}", leg.role)}</dt><dd>{format!("{} to {}", msat_text(leg.amount_msat), leg.destination)}</dd></div>
+                                                        <div><dt>{match leg.role { PaymentRole::Developer => "Paid to you", PaymentRole::Operator => "Paid to the service" }}</dt><dd>{format!("{} to {}", msat_text(leg.amount_msat), leg.destination)}</dd></div>
                                                     }).collect_view()}
                                                 </dl>
                                                 <details class="v2-hub-more">
@@ -8257,14 +8873,14 @@ pub fn PublishView(
                                                     }).collect_view()}
                                                     {review.legs.into_iter().map(|leg| view! { <p class="v2-create-mono-value">{format!("{:?}: {} → {} · {} msat", leg.role, leg.recipient_pubkey, leg.destination, leg.amount_msat)}</p> }).collect_view()}
                                                 </details>
+                                                <label class="v2-create-checkbox-row">
+                                                    <input type="checkbox"
+                                                        aria-invalid=move || if commercial_approved.get() { "false" } else { "true" }
+                                                        disabled=move || is_publishing.get() prop:checked=move || commercial_approved.get() on:change:target=move |event| commercial_approved.set(event.target().checked()) />
+                                                    "I accept these fee terms and this payout split for this game. Any later change needs a new review."
+                                                </label>
                                             </div>
                                         })}
-                                        <label class="v2-create-checkbox-row">
-                                            <input type="checkbox"
-                                                aria-invalid=move || if commercial_approved.get() { "false" } else { "true" }
-                                                disabled=move || commercial_review.get().is_none() || is_publishing.get() prop:checked=move || commercial_approved.get() on:change:target=move |event| commercial_approved.set(event.target().checked()) />
-                                            "I accept these fee terms and this payout split for this game. Any later change needs a new review."
-                                        </label>
                                     </Show>
                                     {move || commercial_error.get().map(|error| view! { <p role="alert" class="v2-hub-section-issue">{error}</p> })}
                                 </section>
@@ -8393,7 +9009,7 @@ pub fn PublishView(
                                     let label = super::publish_launch::build_label(&digest);
                                     let mut single = snapshot.clone();
                                     single.select_build(build.draft.row_id);
-                                    format!("{label}: {}", single.active_build_digest().map(|hash| format_sha256(&hash)).unwrap_or_else(|| "none".into()))
+                                    format!("{label}: {}", single.active_build_digest().map(|hash| format_sha256(&hash)).unwrap_or_else(|| if build.archive.file_ready() { "computed when you publish".into() } else { "none".into() }))
                                 }).collect::<Vec<_>>();
                                 if lines.is_empty() { "none".to_string() } else { lines.join(" · ") }
                             }}</dd></div>

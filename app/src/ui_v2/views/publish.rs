@@ -886,12 +886,17 @@ fn PublishedGamesView(
             return;
         };
         pending_draft_delete.set(None);
-        // Media the draft added but never uploaded goes with it.
-        let staged = saved_drafts.with_untracked(|drafts| {
+        // Media and build files the draft added but never published go with it.
+        let (staged, builds) = saved_drafts.with_untracked(|drafts| {
             drafts
                 .iter()
                 .find(|saved| saved.draft_id == draft.draft_id)
-                .map(|saved| crate::components::publish::pending_staged_ids(&saved.payload))
+                .map(|saved| {
+                    (
+                        crate::components::publish::pending_staged_ids(&saved.payload),
+                        crate::components::publish::pending_build_selections(&saved.payload),
+                    )
+                })
                 .unwrap_or_default()
         });
         spawn_local(async move {
@@ -904,7 +909,8 @@ fn PublishedGamesView(
             .await
             {
                 Ok(()) => {
-                    crate::components::publish::discard_staged_media(&publisher, staged).await
+                    crate::components::publish::discard_staged_media(&publisher, staged).await;
+                    crate::components::publish::discard_selections(builds, publisher.clone());
                 }
                 Err(error) => warn!("publisher draft could not be deleted: {}", error),
             }

@@ -192,6 +192,9 @@ const MIGRATION_30_BLOSSOM_SERVER_LIST_IMPORTS: &str =
 // Migration 31: draft Store Page media picked but not uploaded yet
 const MIGRATION_31_BLOSSOM_STAGED_MEDIA: &str =
     include_str!("../../migrations/031_blossom_staged_media.sql");
+// Migration 32: draft build archives picked but not published yet
+const MIGRATION_32_ARCHIVE_SELECTIONS: &str =
+    include_str!("../../migrations/032_archive_selections.sql");
 
 #[cfg(test)]
 const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
@@ -297,6 +300,11 @@ const EXTERNAL_MIGRATIONS: &[(usize, &str, &str)] = &[
         31,
         "031_blossom_staged_media.sql",
         MIGRATION_31_BLOSSOM_STAGED_MEDIA,
+    ),
+    (
+        32,
+        "032_archive_selections.sql",
+        MIGRATION_32_ARCHIVE_SELECTIONS,
     ),
 ];
 
@@ -431,6 +439,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         name: "031_blossom_staged_media.sql",
         sql: MIGRATION_31_BLOSSOM_STAGED_MEDIA,
+    },
+    Migration {
+        name: "032_archive_selections.sql",
+        sql: MIGRATION_32_ARCHIVE_SELECTIONS,
     },
 ];
 
@@ -1446,6 +1458,7 @@ mod tests {
         let mut expected = vec![
             "accounts",
             "adp_provisioning",
+            "archive_selections",
             "badge_awards",
             "badge_definitions",
             "blossom_server_list_imports",

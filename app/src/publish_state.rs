@@ -250,6 +250,36 @@ impl ArchiveSelectionState {
         self.error = Some(error);
     }
 
+    /// The selected file was inspected and can be published. Its hash comes
+    /// later: publishing stages and hashes it first.
+    pub(crate) fn file_ready(&self) -> bool {
+        self.summary
+            .as_ref()
+            .filter(|summary| !summary.blocking_hazards)
+            .zip(self.selection.as_ref())
+            .is_some_and(|(summary, selection)| {
+                summary.selection.selection_id == selection.selection_id
+            })
+    }
+
+    /// A file that is ready but not yet staged and hashed for publishing.
+    pub(crate) fn needs_preparing(&self) -> bool {
+        self.file_ready() && !self.build_ready()
+    }
+
+    /// Restores a selection kept with a saved draft. It must be inspected
+    /// again, which also checks the file is still the one that was picked.
+    pub(crate) fn restore_selection(&mut self, selection: ArchiveFileSelection) {
+        self.selection = Some(selection);
+        self.summary = None;
+        self.selected_build = None;
+        self.error = None;
+        self.queries.invalidate();
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+    }
+
+    /// The file is ready and staged with its hash, so it can be published.
+    ///
     /// `expires_at_unix` is intentionally not consulted here. It is display
     /// data and a scheduling hint; only an authoritative backend response may
     /// change selection lifecycle state.
@@ -287,7 +317,8 @@ pub(crate) fn archive_error_is_terminal(error: &ArchiveSelectionError) -> bool {
             | ArchiveSelectionError::Handle {
                 failure: ArchiveHandleFailure::Unknown
                     | ArchiveHandleFailure::Discarded
-                    | ArchiveHandleFailure::MissingStaging,
+                    | ArchiveHandleFailure::MissingStaging
+                    | ArchiveHandleFailure::SourceMissing,
                 ..
             }
             | ArchiveSelectionError::Expired { .. }
@@ -306,17 +337,22 @@ impl DraftRowId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ArchiveBoundChoice<T> {
     pub selection_id: ArchiveSelectionId,
     pub value: T,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(bound = "")]
+#[serde(bound(
+    serialize = "T: serde::Serialize",
+    deserialize = "T: serde::Deserialize<'de>"
+))]
 pub(crate) struct ArchivePathDraft<T> {
     pub text: String,
-    #[serde(skip)]
+    /// Selections are kept with the draft, so a confirmed path is too. It
+    /// only applies while its selection is the build's selection.
+    #[serde(default)]
     pub confirmed: Option<ArchiveBoundChoice<T>>,
     #[serde(skip)]
     pub authoritative_value: Option<T>,
@@ -420,10 +456,10 @@ impl BuildState {
     /// The selection a fresh build is bound to, if its archive is ready.
     pub(crate) fn ready_selection_id(&self) -> Option<&ArchiveSelectionId> {
         self.archive
-            .build_ready()
-            .then_some(self.archive.selected_build.as_ref())
+            .file_ready()
+            .then_some(self.archive.selection.as_ref())
             .flatten()
-            .map(|build| &build.selection_id)
+            .map(|selection| &selection.selection_id)
     }
 
     /// Detected format of the selected archive, else the signed format.
@@ -442,6 +478,17 @@ impl BuildState {
     }
 }
 
+/// Whether a build has a file to publish: a ready new archive, else the
+/// signed one when no replacement is pending.
+fn build_has_file(build: &BuildState) -> bool {
+    if build.archive.selection.is_some() {
+        return build.archive.file_ready();
+    }
+    build.draft.existing.is_some()
+}
+
+/// The digest a build will publish, once known. A new archive has one only
+/// after publishing staged it.
 fn build_digest(build: &BuildState) -> Option<String> {
     if build.archive.selection.is_some() {
         return build
@@ -1865,11 +1912,59 @@ impl PublishState {
 
     /// Whether every build has a file ready to publish.
     pub(crate) fn all_builds_ready(&self) -> bool {
-        !self.builds.is_empty()
-            && self
-                .builds
-                .iter()
-                .all(|build| build_digest(build).is_some())
+        !self.builds.is_empty() && self.builds.iter().all(build_has_file)
+    }
+
+    /// The picked files to keep with a saved draft, by build slot.
+    pub(crate) fn durable_selections(&self) -> Vec<(DraftRowId, ArchiveFileSelection)> {
+        self.builds
+            .iter()
+            .filter_map(|build| {
+                build
+                    .archive
+                    .selection
+                    .clone()
+                    .map(|selection| (build.draft.row_id, selection))
+            })
+            .collect()
+    }
+
+    /// Puts a saved draft's picked files back on their build slots. Launch
+    /// bindings stay: they were confirmed against these same selections.
+    /// Returns the restored slots, which must be inspected again.
+    pub(crate) fn restore_selections(
+        &mut self,
+        selections: Vec<(DraftRowId, ArchiveFileSelection)>,
+    ) -> Vec<(DraftRowId, ArchiveSelectionId)> {
+        let mut restored = Vec::new();
+        for (row, selection) in selections {
+            let Some(archive) = self.archive_of_mut(row) else {
+                continue;
+            };
+            if archive.selection.is_some() {
+                continue;
+            }
+            let id = selection.selection_id.clone();
+            archive.restore_selection(selection);
+            restored.push((row, id));
+        }
+        restored
+    }
+
+    /// Builds whose picked file still has to be staged and hashed before
+    /// the publication can be sent.
+    pub(crate) fn builds_to_prepare(&self) -> Vec<(DraftRowId, ArchiveSelectionId)> {
+        self.builds
+            .iter()
+            .filter(|build| build.archive.needs_preparing())
+            .filter_map(|build| {
+                build
+                    .archive
+                    .selection
+                    .as_ref()
+                    .map(|selection| (build.draft.row_id, selection.selection_id.clone()))
+            })
+            .collect()
     }
 
     /// Applies signed digests to builds the publisher already edited, by
@@ -1902,7 +1997,7 @@ impl PublishState {
                     .is_some_and(|summary| summary.blocking_hazards))
         {
             BuildStatus::FileProblems
-        } else if build_digest(build).is_none() {
+        } else if !build_has_file(build) {
             if has_selection {
                 BuildStatus::Checking
             } else {
@@ -2791,7 +2886,8 @@ mod tests {
     #[test]
     fn every_build_needs_a_file_targets_and_a_unique_id() {
         let (mut state, windows, linux) = two_build_state();
-        // A pending (unhashed) selection blocks publication.
+        // An inspected file not yet staged and hashed counts as the build's
+        // file, but can't be sent until publishing prepares it.
         state.archive_of_mut(linux).expect("linux").selected_build = None;
         assert_eq!(
             state.artifacts(),
@@ -2799,7 +2895,19 @@ mod tests {
                 ArchiveSelectionError::SelectedBuildRequired
             ))
         );
+        assert!(state.all_builds_ready());
+        assert_eq!(
+            state
+                .builds_to_prepare()
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>(),
+            vec![linux]
+        );
+        // Without an inspected file, the build has no file at all.
+        state.archive_of_mut(linux).expect("linux").summary = None;
         assert!(!state.all_builds_ready());
+        assert!(state.builds_to_prepare().is_empty());
 
         let (mut state, windows_row, _) = two_build_state();
         state.set_build_artifact_id(windows_row, "linux".to_string());
@@ -3217,20 +3325,25 @@ mod tests {
     }
 
     #[test]
-    fn durable_drafts_preserve_text_but_never_restore_archive_capabilities() {
+    fn durable_drafts_keep_bindings_but_never_restore_staged_builds() {
         let (state, _, _) = two_build_state();
         let LaunchMode::Launchable(original) = state.launch.clone() else {
             panic!("launchable");
         };
         let encoded = serde_json::to_value(&original).expect("draft JSON");
-        arcadestr_core::publisher_recovery::validate_durable_payload(&encoded)
+        arcadestr_core::publisher_recovery::validate_draft_payload(&encoded)
             .expect("no native handles");
         let restored: LaunchTierDraft = serde_json::from_value(encoded).expect("restore draft");
         assert_eq!(
             restored.publisher_default_assignments,
             original.publisher_default_assignments
         );
-        assert!(restored.profiles[0].executable.confirmed.is_none());
+        // A confirmed executable stays bound to the selection it was picked
+        // from, which comes back with the draft.
+        assert_eq!(
+            restored.profiles[0].executable.confirmed,
+            original.profiles[0].executable.confirmed
+        );
         let builds = state
             .builds
             .iter()

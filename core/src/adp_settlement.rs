@@ -30,6 +30,21 @@ pub enum FeePolicy {
     },
 }
 
+/// What a distribution service advertises about fees, as the publisher sees it.
+/// Derived from the service's public capabilities; the signed terms event stays
+/// authoritative for any fee that is actually accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ServiceFeeOffer {
+    /// The service has no fee terms and keeps nothing from sales.
+    /// `paid_sales` says whether it still sells paid games on those terms.
+    NoFee { paid_sales: bool },
+    /// The service charges a fee under signed terms the publisher must accept.
+    Terms { fee: FeePolicy },
+    /// The service offers fee terms this app cannot use.
+    Unsupported { reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommercialTerms {
     pub version: u16,

@@ -129,6 +129,52 @@ pub struct AdpServerInfo {
     pub settlement: Option<AdpSettlementInfo>,
 }
 
+impl AdpServerInfo {
+    /// Classify the advertised fee arrangement. A service without fee splitting
+    /// is a valid fee-free service, not an incompatible one.
+    pub fn fee_offer(&self) -> crate::adp_settlement::ServiceFeeOffer {
+        use crate::adp_settlement::{
+            ServiceFeeOffer, QUOTE_KIND, RECOVERY_KIND, SETTLEMENT_VERSION, TERMS_KIND,
+        };
+        let Some(settlement) = &self.settlement else {
+            // Services that predate fee settlement sell without any fee.
+            return ServiceFeeOffer::NoFee { paid_sales: true };
+        };
+        if !settlement.split_enabled {
+            return ServiceFeeOffer::NoFee {
+                paid_sales: settlement.legacy_paid_sales != "decline",
+            };
+        }
+        let unsupported = |reason: &str| ServiceFeeOffer::Unsupported {
+            reason: reason.into(),
+        };
+        if settlement.version != SETTLEMENT_VERSION {
+            return ServiceFeeOffer::Unsupported {
+                reason: format!(
+                    "it uses fee settlement version {}, but this app supports version {SETTLEMENT_VERSION}",
+                    settlement.version
+                ),
+            };
+        }
+        let kinds_match = self.event_kinds.as_ref().is_some_and(|kinds| {
+            kinds.commercial_terms == Some(TERMS_KIND)
+                && kinds.private_quote == Some(QUOTE_KIND)
+                && kinds.recovery_evidence == Some(RECOVERY_KIND)
+        });
+        if !kinds_match {
+            return unsupported(
+                "it announces fee settlement with different event kinds than this app uses",
+            );
+        }
+        if settlement.terms_event_id.is_none() {
+            return unsupported("it charges a fee but hasn't published its fee terms");
+        }
+        ServiceFeeOffer::Terms {
+            fee: settlement.fee.clone(),
+        }
+    }
+}
+
 /// Response returned by `POST /provision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionResponse {
@@ -1250,6 +1296,69 @@ mod tests {
     }
 
     use super::*;
+
+    fn server_info(value: serde_json::Value) -> AdpServerInfo {
+        let mut base = serde_json::json!({
+            "adp_version": "0.3.0",
+            "pubkey": "5f607a886cafffba83471820eb544a6e0a92500aaef1777d0907d843e07875d2",
+            "name": null,
+            "url": null,
+            "event_kinds": {"entitlement_grant":1030,"adp_campaign":1031,
+                "commercial_terms":1032,"private_quote":1033,"recovery_evidence":1034},
+        });
+        if let (Some(base), Some(extra)) = (base.as_object_mut(), value.as_object()) {
+            base.extend(extra.clone());
+        }
+        serde_json::from_value(base).expect("server info")
+    }
+
+    #[test]
+    fn fee_offer_treats_disabled_splitting_as_fee_free_not_incompatible() {
+        use crate::adp_settlement::{FeePolicy, ServiceFeeOffer};
+        let settlement = |split: bool, terms: Option<&str>, legacy: &str| {
+            serde_json::json!({"settlement": {"version":1,"split_enabled":split,
+                "terms_event_id":terms,"fee":{"type":"basis_points","basis_points":500},
+                "legacy_paid_sales":legacy}})
+        };
+        assert_eq!(
+            server_info(serde_json::json!({})).fee_offer(),
+            ServiceFeeOffer::NoFee { paid_sales: true }
+        );
+        assert_eq!(
+            server_info(settlement(false, None, "accept_fee_free")).fee_offer(),
+            ServiceFeeOffer::NoFee { paid_sales: true }
+        );
+        assert_eq!(
+            server_info(settlement(false, None, "decline")).fee_offer(),
+            ServiceFeeOffer::NoFee { paid_sales: false }
+        );
+        assert_eq!(
+            server_info(settlement(true, Some(&"11".repeat(32)), "decline")).fee_offer(),
+            ServiceFeeOffer::Terms {
+                fee: FeePolicy::BasisPoints {
+                    basis_points: 500,
+                    minimum_msat: None,
+                    maximum_msat: None
+                }
+            }
+        );
+        assert!(matches!(
+            server_info(settlement(true, None, "decline")).fee_offer(),
+            ServiceFeeOffer::Unsupported { .. }
+        ));
+        let mut wrong_kinds = settlement(true, Some(&"11".repeat(32)), "decline");
+        wrong_kinds["event_kinds"] = serde_json::json!({"entitlement_grant":1030,"adp_campaign":1031,"commercial_terms":9999});
+        assert!(matches!(
+            server_info(wrong_kinds).fee_offer(),
+            ServiceFeeOffer::Unsupported { .. }
+        ));
+        let mut future = settlement(true, Some(&"11".repeat(32)), "decline");
+        future["settlement"]["version"] = serde_json::json!(2);
+        assert!(matches!(
+            server_info(future).fee_offer(),
+            ServiceFeeOffer::Unsupported { .. }
+        ));
+    }
 
     #[test]
     fn upload_acknowledgement_is_exact_canonical_safe_and_idempotent() {

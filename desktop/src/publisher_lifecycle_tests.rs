@@ -425,7 +425,7 @@ mod isolated_lifecycle {
         let signer = app.state::<Arc<AsyncMutex<AppSignerState>>>();
         let service = app.state::<ArchiveSelectionService>();
         let selection = service
-            .stage_source(
+            .select_source(
                 path.to_owned(),
                 publisher,
                 crate::archive_commands::account_check(&state, &signer),

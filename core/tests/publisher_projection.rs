@@ -197,9 +197,12 @@ async fn additive_projection_migration_preserves_existing_rows_and_allows_verifi
     // Recreate a complete version-24 database in this isolated DB: roll back
     // every later migration's schema and identity row, so the unchanged
     // identity validation sees a consistent pre-25 ledger.
-    // One rollback per migration after 24, newest first (029 down to 025).
+    // One rollback per migration after 24, newest first (032 down to 025).
     // Migration 029 adds two columns; dropping both is one rollback step.
     let rollbacks = [
+        "DROP TABLE archive_selections",
+        "DROP TABLE blossom_staged_media",
+        "DROP TABLE blossom_server_list_imports",
         "ALTER TABLE installations DROP COLUMN artifact_id; \
          ALTER TABLE retained_packages DROP COLUMN artifact_id",
         "DROP TABLE refund_address_preferences",

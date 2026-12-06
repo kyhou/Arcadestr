@@ -1,4 +1,14 @@
-//! Immutable account-bound native archive staging and selection registry.
+//! Account-bound build archive selections and their publication staging.
+//!
+//! Picking a build records only where it is and a cheap identity (size,
+//! modification time, device/inode), and inspects it in place. Nothing is
+//! copied or hashed until the publisher starts publishing: [`hash`] then
+//! copies the archive into private staging, hashes the copy, and checks the
+//! copy still has the contents that were inspected. Only that staged copy is
+//! ever uploaded. With a store attached, selections outlive the app so a
+//! restored draft keeps its build files.
+//!
+//! [`hash`]: ArchiveSelectionService::hash
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, Metadata, OpenOptions};
@@ -23,10 +33,16 @@ use sha2::{Digest, Sha256};
 use sysinfo::Disks;
 use uuid::Uuid;
 
+use crate::archive_selection_store::{
+    from_unix_nanos, unix_nanos, ArchiveSelectionStore, StoreError, StoredIdentity, StoredSelection,
+};
+
 const SELECTION_TTL: Duration = Duration::from_secs(15 * 60);
 const JANITOR_INTERVAL: Duration = Duration::from_secs(60);
 const STORAGE_MARGIN: u64 = 512 * 1024 * 1024;
-const MAX_LIVE_SELECTIONS: usize = 4;
+/// Selections are only references until publishing, so this bounds memory,
+/// not disk: every build of a few open drafts fits comfortably.
+const MAX_LIVE_SELECTIONS: usize = 32;
 /// Ephemeral lifecycle retention; records are deterministically evicted oldest-first.
 const MAX_TOMBSTONES: usize = 4096;
 const STAGED_PREFIX: &str = "arcadestr-archive-v1-";
@@ -40,6 +56,71 @@ pub(crate) type AccountCheck = Arc<
         + Send
         + Sync,
 >;
+
+/// Receives progress while a picked build is prepared for publishing.
+pub(crate) type PrepareProgress = Arc<dyn Fn(ArchivePrepareProgress) + Send + Sync>;
+
+/// Turns byte counts into at most one report per whole percent per phase.
+struct ProgressReporter {
+    sink: PrepareProgress,
+    selection_id: ArchiveSelectionId,
+    total: u64,
+    last: Option<(ArchivePreparePhase, u8)>,
+}
+
+impl ProgressReporter {
+    fn new(sink: PrepareProgress, selection_id: ArchiveSelectionId, total: u64) -> Self {
+        Self {
+            sink,
+            selection_id,
+            total,
+            last: None,
+        }
+    }
+
+    fn report(&mut self, phase: ArchivePreparePhase, processed: u64) {
+        let progress = ArchivePrepareProgress {
+            selection_id: self.selection_id.clone(),
+            phase,
+            processed_bytes: processed.min(self.total),
+            total_bytes: self.total,
+        };
+        let step = (phase, progress.percent());
+        if self.last == Some(step) {
+            return;
+        }
+        self.last = Some(step);
+        (self.sink)(progress);
+    }
+}
+
+/// Reports how far into the staged copy a re-inspection has read. Formats
+/// that seek (ZIP reads its directory at the end) never move it backwards.
+struct ProgressReader<'a, R> {
+    inner: R,
+    position: u64,
+    furthest: u64,
+    reporter: &'a mut ProgressReporter,
+}
+
+impl<R: Read> Read for ProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.position = self.position.saturating_add(read as u64);
+        self.furthest = self.furthest.max(self.position);
+        self.reporter
+            .report(ArchivePreparePhase::Verifying, self.furthest);
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for ProgressReader<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let position = self.inner.seek(pos)?;
+        self.position = position;
+        Ok(position)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileIdentity {
@@ -86,6 +167,43 @@ impl FileIdentity {
         }
         Ok(())
     }
+
+    fn stored(&self) -> StoredIdentity {
+        StoredIdentity {
+            size: self.size,
+            modified_unix_nanos: self.modified.and_then(unix_nanos),
+            #[cfg(unix)]
+            device: Some(self.dev),
+            #[cfg(not(unix))]
+            device: None,
+            #[cfg(unix)]
+            inode: Some(self.ino),
+            #[cfg(not(unix))]
+            inode: None,
+        }
+    }
+
+    fn from_stored(stored: &StoredIdentity) -> Self {
+        Self {
+            size: stored.size,
+            modified: stored.modified_unix_nanos.and_then(from_unix_nanos),
+            #[cfg(unix)]
+            dev: stored.device.unwrap_or_default(),
+            #[cfg(unix)]
+            ino: stored.inode.unwrap_or_default(),
+        }
+    }
+}
+
+/// The private copy that is hashed and uploaded.
+#[derive(Debug)]
+struct StagedCopy {
+    path: PathBuf,
+    file: Arc<File>,
+    digest: Sha256Digest,
+    /// The copy as written. Checks between the full hashes compare this
+    /// instead of reading a possibly multi-GB file again.
+    identity: FileIdentity,
 }
 
 #[derive(Debug)]
@@ -93,16 +211,14 @@ struct Selection {
     publisher: String,
     source_path: PathBuf,
     source_identity: FileIdentity,
-    path: PathBuf,
-    file: Arc<File>,
-    identity: FileIdentity,
     filename: SafeArchiveFilename,
     last_access: Instant,
     generation: u64,
     in_progress: bool,
     publication_token: Option<Uuid>,
     ready: Option<Arc<ReadySnapshot>>,
-    digest: Sha256Digest,
+    /// Present from the start of publishing until the copy is released.
+    staged: Option<StagedCopy>,
 }
 
 #[derive(Debug)]
@@ -134,13 +250,37 @@ struct Registry {
     selections: HashMap<String, Selection>,
     tombstones: VecDeque<Tombstone>,
     reservations: usize,
+    /// Selections are stored and reload on demand, so idling only releases
+    /// the staged copy instead of expiring the selection.
+    persistent: bool,
 }
 
-#[derive(Debug, Clone)]
+impl Registry {
+    fn new(persistent: bool) -> Self {
+        Self {
+            selections: HashMap::new(),
+            tombstones: VecDeque::new(),
+            reservations: 0,
+            persistent,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct ArchiveSelectionService {
     registry: Arc<Mutex<Registry>>,
     staging_dir: Arc<PathBuf>,
     _session_lock: Arc<File>,
+    store: Option<Arc<ArchiveSelectionStore>>,
+}
+
+impl std::fmt::Debug for ArchiveSelectionService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveSelectionService")
+            .field("staging_dir", &self.staging_dir)
+            .field("persistent", &self.store.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -160,8 +300,21 @@ pub(crate) enum LeaseUploadError {
 }
 
 impl PublicationLease {
+    /// Re-hashes the whole staged copy. Done once per publication, right
+    /// before the listing that commits to the digest is signed.
     pub(crate) async fn verify_digest(&self) -> Result<(), ArchiveSelectionError> {
         self.service.verify_lease_digest(self).await
+    }
+
+    /// Cheap check that the staged copy is still the file that was hashed:
+    /// present at its path, with the size, modification time and (on Unix)
+    /// device and inode it had when written.
+    pub(crate) async fn verify_unchanged(&self) -> Result<(), ArchiveSelectionError> {
+        let (file, path, identity) = self.service.private_lease_identity(self)?;
+        let id = self.id.clone();
+        tokio::task::spawn_blocking(move || check_staged(&file, &path, &identity, &id))
+            .await
+            .map_err(|_| registry_unavailable())?
     }
 
     pub(crate) async fn upload_with_progress<F>(
@@ -181,7 +334,9 @@ impl PublicationLease {
             .service
             .private_lease_file(self)
             .map_err(LeaseUploadError::Archive)?;
-        verify_file_digest(Arc::clone(&file), &self.digest)
+        // Hashed in full before the listing was signed; here only confirm
+        // nothing replaced or rewrote the copy since.
+        self.verify_unchanged()
             .await
             .map_err(LeaseUploadError::Archive)?;
         let authorization = client
@@ -211,11 +366,15 @@ impl PublicationLease {
         Ok(response)
     }
 
+    /// The archive was published: the selection and its staged copy are done.
     pub(crate) async fn finish(mut self) {
-        let path = self.service.remove_selection_sync(&self.id, self.token);
-        self.released = path.is_some();
-        if let Some(path) = path {
-            best_effort_delete(path).await;
+        let removed = self.service.remove_selection_sync(&self.id, self.token);
+        self.released = removed.is_some();
+        if let Some((publisher, path)) = removed {
+            if let Some(path) = path {
+                best_effort_delete(path).await;
+            }
+            self.service.forget_stored(&self.id, &publisher).await;
         }
     }
 }
@@ -327,20 +486,18 @@ impl Drop for ReservationGuard {
 }
 
 impl ArchiveSelectionService {
-    pub fn new() -> Result<Self, ArchiveSelectionError> {
+    /// A service whose selections outlive the app when `store` is given.
+    pub fn new(store: Option<Arc<ArchiveSelectionStore>>) -> Result<Self, ArchiveSelectionError> {
         let root = dirs::cache_dir()
             .ok_or_else(registry_unavailable)?
             .join("arcadestr")
             .join("archive-selections");
         let (staging_dir, session_lock) = initialize_session(&root)?;
         let service = Self {
-            registry: Arc::new(Mutex::new(Registry {
-                selections: HashMap::new(),
-                tombstones: VecDeque::new(),
-                reservations: 0,
-            })),
+            registry: Arc::new(Mutex::new(Registry::new(store.is_some()))),
             staging_dir: Arc::new(staging_dir),
             _session_lock: Arc::new(session_lock),
+            store,
         };
         service.start_janitor();
         Ok(service)
@@ -349,6 +506,11 @@ impl ArchiveSelectionService {
     fn start_janitor(&self) {
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
+            if let Some(store) = service.store.as_ref() {
+                if store.prune_expired().await.is_err() {
+                    tracing::warn!(name: "archive.selection.prune.failed", "abandoned build selections could not be pruned");
+                }
+            }
             loop {
                 tokio::time::sleep(JANITOR_INTERVAL).await;
                 service.prune_expired().await;
@@ -356,7 +518,9 @@ impl ArchiveSelectionService {
         });
     }
 
-    pub async fn stage_source(
+    /// Records a picked build. Only its location and identity are kept; the
+    /// file is neither copied nor hashed until publishing starts.
+    pub async fn select_source(
         &self,
         source: PathBuf,
         expected_publisher: &str,
@@ -382,53 +546,126 @@ impl ArchiveSelectionService {
                 held: true,
             }
         };
-        let (source_path, source_identity, path, file, identity, digest) =
-            tokio::task::spawn_blocking({
-                let staging = Arc::clone(&self.staging_dir);
-                move || stage_file(&source, &staging)
-            })
-            .await
-            .map_err(|_| registry_unavailable())??;
-        let actual = match (account_check)().await {
-            Ok(actual) => actual,
-            Err(error) => {
-                best_effort_delete(path).await;
-                return Err(error);
-            }
-        };
-        if let Err(error) = require_account(expected_publisher, &actual) {
-            best_effort_delete(path).await;
-            return Err(error);
+        let (source_path, source_identity) =
+            tokio::task::spawn_blocking(move || open_source(&source))
+                .await
+                .map_err(|_| registry_unavailable())??;
+        let actual = (account_check)().await?;
+        require_account(expected_publisher, &actual)?;
+        let id_text = Uuid::new_v4().to_string();
+        let id = ArchiveSelectionId::parse(&id_text).map_err(|_| registry_unavailable())?;
+        if let Some(store) = self.store.as_ref() {
+            store
+                .insert(&StoredSelection {
+                    selection_id: id_text.clone(),
+                    publisher_npub: actual.clone(),
+                    source_path: source_path.clone(),
+                    filename: filename.as_str().to_owned(),
+                    identity: source_identity.stored(),
+                    created_at: unix_now(),
+                })
+                .await
+                .map_err(store_error)?;
         }
         let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
         reservation.release_into(&mut registry);
-        let id_text = Uuid::new_v4().to_string();
-        let id = ArchiveSelectionId::parse(&id_text).map_err(|_| registry_unavailable())?;
-        let now = Instant::now();
+        let size = source_identity.size;
         registry.selections.insert(
             id_text,
             Selection {
                 publisher: actual,
                 source_path,
                 source_identity,
-                path,
-                file: Arc::new(file),
-                identity: identity.clone(),
                 filename: filename.clone(),
-                last_access: now,
+                last_access: Instant::now(),
                 generation: 0,
                 in_progress: false,
                 publication_token: None,
                 ready: None,
-                digest,
+                staged: None,
             },
         );
         Ok(ArchiveFileSelection {
             selection_id: id,
             safe_filename: filename,
-            file_size: identity.size,
+            file_size: size,
             expires_at_unix: unix_now().saturating_add(SELECTION_TTL.as_secs()),
         })
+    }
+
+    /// Brings a stored selection back into memory after a restart, if the
+    /// picked file is still the one that was selected. A moved or changed
+    /// file ends the selection: the publisher has to pick it again.
+    async fn ensure_loaded(
+        &self,
+        id: &ArchiveSelectionId,
+        expected: &str,
+        active: &str,
+    ) -> Result<(), ArchiveSelectionError> {
+        require_account(expected, active)?;
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        {
+            let registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+            if registry.selections.contains_key(id.as_str())
+                || registry
+                    .tombstones
+                    .iter()
+                    .any(|value| value.id == id.as_str())
+            {
+                return Ok(());
+            }
+        }
+        let Some(record) = store
+            .get(id.as_str(), expected)
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(());
+        };
+        let filename =
+            SafeArchiveFilename::parse(&record.filename).map_err(|_| registry_unavailable())?;
+        let identity = FileIdentity::from_stored(&record.identity);
+        let checked = tokio::task::spawn_blocking({
+            let path = record.source_path.clone();
+            let identity = identity.clone();
+            let id = id.clone();
+            move || restat_source(&path, &identity, &id)
+        })
+        .await
+        .map_err(|_| registry_unavailable())?;
+        if let Err(error) = checked {
+            if source_gone(&error) {
+                self.forget_stored(id, expected).await;
+            }
+            return Err(error);
+        }
+        let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+        registry
+            .selections
+            .entry(id.as_str().to_owned())
+            .or_insert_with(|| Selection {
+                publisher: record.publisher_npub,
+                source_path: record.source_path,
+                source_identity: identity,
+                filename,
+                last_access: Instant::now(),
+                generation: 0,
+                in_progress: false,
+                publication_token: None,
+                ready: None,
+                staged: None,
+            });
+        Ok(())
+    }
+
+    async fn forget_stored(&self, id: &ArchiveSelectionId, publisher: &str) {
+        if let Some(store) = self.store.as_ref() {
+            if store.remove(id.as_str(), publisher).await.is_err() {
+                tracing::warn!(name: "archive.selection.forget.failed", "a finished build selection could not be removed from storage");
+            }
+        }
     }
 
     pub async fn inspect(
@@ -438,7 +675,9 @@ impl ArchiveSelectionService {
         account_check: AccountCheck,
     ) -> Result<InspectArchiveResponse, ArchiveSelectionError> {
         let id = request.selection_id.clone();
-        let (file, generation, selection, cached, baseline, source) = {
+        self.ensure_loaded(&id, &request.expected_publisher_npub, active)
+            .await?;
+        let (generation, selection, cached, source) = {
             let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
             let entry = bound(&mut registry, &id, &request.expected_publisher_npub, active)?;
             if entry.in_progress || entry.publication_token.is_some() {
@@ -449,11 +688,9 @@ impl ArchiveSelectionService {
             let cached = entry.ready.clone();
             entry.in_progress = true;
             (
-                Arc::clone(&entry.file),
                 entry.generation,
                 selection_dto(&id, entry),
                 cached,
-                entry.digest.clone(),
                 (entry.source_path.clone(), entry.source_identity.clone()),
             )
         };
@@ -463,29 +700,22 @@ impl ArchiveSelectionService {
         };
         let work = async {
             if let Some(ready) = cached {
-                tokio::task::spawn_blocking(move || restat(&source.0, &source.1))
-                    .await
-                    .map_err(|_| registry_unavailable())??;
-                verify_file_digest(file, &baseline).await?;
+                let checked_id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    restat_source(&source.0, &source.1, &checked_id)
+                })
+                .await
+                .map_err(|_| registry_unavailable())??;
                 let active_after_work = (account_check)().await?;
                 require_account(&request.expected_publisher_npub, &active_after_work)?;
                 return Ok((ready.summary.clone(), None, active_after_work));
             }
-            let expected = baseline.clone();
+            // Read in place: the picked file is only opened, never copied.
+            let checked_id = id.clone();
             let (format, inspection) = tokio::task::spawn_blocking(move || {
-                let mut file = file
-                    .try_clone()
-                    .map_err(|_| storage(ArchiveStorageOperation::Open))?;
-                file.seek(SeekFrom::Start(0))
-                    .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
-                let result = inspect_detected_archive(
-                    file.try_clone()
-                        .map_err(|_| storage(ArchiveStorageOperation::Open))?,
-                )
-                .map_err(map_detect)?;
-                file.seek(SeekFrom::Start(0))
-                    .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
-                verify_digest_text(hash_reader(&mut file)?, &expected)?;
+                let file = open_matching(&source.0, &source.1, &checked_id)?;
+                let result = inspect_detected_archive(file).map_err(map_detect)?;
+                restat_source(&source.0, &source.1, &checked_id)?;
                 Ok(result)
             })
             .await
@@ -515,14 +745,30 @@ impl ArchiveSelectionService {
         })
     }
 
+    /// [`Self::hash_with_progress`] without a progress listener.
+    #[cfg(test)]
     pub async fn hash(
         &self,
         request: HashSelectedArchiveRequest,
         active: &str,
         account_check: AccountCheck,
     ) -> Result<HashSelectedArchiveResponse, ArchiveSelectionError> {
+        self.hash_with_progress(request, active, account_check, Arc::new(|_| {}))
+            .await
+    }
+
+    /// Prepares a picked build for publishing, reporting byte progress.
+    pub async fn hash_with_progress(
+        &self,
+        request: HashSelectedArchiveRequest,
+        active: &str,
+        account_check: AccountCheck,
+        progress: PrepareProgress,
+    ) -> Result<HashSelectedArchiveResponse, ArchiveSelectionError> {
         let id = request.selection_id.clone();
-        let (file, generation, digest) = {
+        self.ensure_loaded(&id, &request.expected_publisher_npub, active)
+            .await?;
+        let (generation, source, staged, ready) = {
             let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
             let entry = bound(&mut registry, &id, &request.expected_publisher_npub, active)?;
             if entry.in_progress || entry.publication_token.is_some() {
@@ -530,11 +776,22 @@ impl ArchiveSelectionService {
                     request_id: request.request_id,
                 });
             }
+            // Only an inspected archive without blocking hazards is staged.
+            let ready = entry.ready.clone().ok_or_else(registry_unavailable)?;
+            if ready.summary.blocking_hazards {
+                return Err(ArchiveSelectionError::BlockingHazards {
+                    counts: ready.summary.counts.hazards.clone(),
+                });
+            }
             entry.in_progress = true;
             (
-                Arc::clone(&entry.file),
                 entry.generation,
-                entry.digest.clone(),
+                (entry.source_path.clone(), entry.source_identity.clone()),
+                entry
+                    .staged
+                    .as_ref()
+                    .map(|staged| (Arc::clone(&staged.file), staged.digest.clone())),
+                ready,
             )
         };
         let _operation = OperationGuard {
@@ -542,22 +799,78 @@ impl ArchiveSelectionService {
             id: id.as_str().to_owned(),
         };
         let work = async {
-            verify_file_digest(file, &digest).await?;
-            let active_after_work = (account_check)().await?;
-            require_account(&request.expected_publisher_npub, &active_after_work)?;
-            Ok((digest, active_after_work))
+            if let Some((file, digest)) = staged {
+                // Already staged: the copy must be intact and the picked
+                // file must not have been rebuilt since.
+                let reporter =
+                    ProgressReporter::new(Arc::clone(&progress), id.clone(), source.1.size);
+                verify_staged_copy(file, &digest, reporter).await?;
+                let checked_id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    restat_source(&source.0, &source.1, &checked_id)
+                })
+                .await
+                .map_err(|_| registry_unavailable())??;
+                let active_after_work = (account_check)().await?;
+                require_account(&request.expected_publisher_npub, &active_after_work)?;
+                return Ok((digest, None, active_after_work));
+            }
+            let staging = Arc::clone(&self.staging_dir);
+            let checked_id = id.clone();
+            let progress = Arc::clone(&progress);
+            let copy = tokio::task::spawn_blocking(move || {
+                stage_inspected(
+                    &source.0,
+                    &source.1,
+                    &checked_id,
+                    &staging,
+                    &ready,
+                    progress,
+                )
+            })
+            .await
+            .map_err(|_| registry_unavailable())??;
+            let account = async {
+                let active_after_work = (account_check)().await?;
+                require_account(&request.expected_publisher_npub, &active_after_work)?;
+                Ok(active_after_work)
+            }
+            .await;
+            match account {
+                Ok(active_after_work) => Ok((copy.digest.clone(), Some(copy), active_after_work)),
+                Err(error) => {
+                    best_effort_delete(copy.path).await;
+                    Err(error)
+                }
+            }
         }
         .await;
-        let (digest, active_after_work) = work?;
-        let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
-        let entry = bound(
-            &mut registry,
-            &id,
-            &active_after_work,
-            &request.expected_publisher_npub,
-        )?;
-        if entry.generation != generation {
-            return Err(unknown(id));
+        let (digest, copy, active_after_work) = work?;
+        let stale_copy = {
+            let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+            match bound(
+                &mut registry,
+                &id,
+                &active_after_work,
+                &request.expected_publisher_npub,
+            ) {
+                Ok(entry) if entry.generation == generation => {
+                    if let Some(copy) = copy {
+                        if let Some(previous) = entry.staged.replace(copy) {
+                            delete_paths_async(vec![previous.path]);
+                        }
+                    }
+                    None
+                }
+                Ok(_) => Some((copy, unknown(id.clone()))),
+                Err(error) => Some((copy, error)),
+            }
+        };
+        if let Some((copy, error)) = stale_copy {
+            if let Some(copy) = copy {
+                best_effort_delete(copy.path).await;
+            }
+            return Err(error);
         }
         Ok(HashSelectedArchiveResponse {
             selection_id: id,
@@ -655,32 +968,68 @@ impl ArchiveSelectionService {
         r: DiscardArchiveSelectionRequest,
         active: &str,
     ) -> Result<DiscardArchiveSelectionResponse, ArchiveSelectionError> {
+        require_account(&r.expected_publisher_npub, active)?;
         let value = {
             let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
-            let entry = bound(
-                &mut registry,
-                &r.selection_id,
-                &r.expected_publisher_npub,
-                active,
-            )?;
-            if entry.in_progress || entry.publication_token.is_some() {
-                return Err(ArchiveSelectionError::Busy {
-                    request_id: r.request_id,
-                });
+            if registry.selections.contains_key(r.selection_id.as_str()) {
+                let entry = bound(
+                    &mut registry,
+                    &r.selection_id,
+                    &r.expected_publisher_npub,
+                    active,
+                )?;
+                if entry.in_progress || entry.publication_token.is_some() {
+                    return Err(ArchiveSelectionError::Busy {
+                        request_id: r.request_id,
+                    });
+                }
+                let value = registry.selections.remove(r.selection_id.as_str());
+                if let Some(value) = value.as_ref() {
+                    tombstone(
+                        &mut registry,
+                        r.selection_id.as_str().to_owned(),
+                        value.publisher.clone(),
+                        TombstoneState::Discarded,
+                    );
+                }
+                value
+            } else {
+                None
             }
-            let value = registry.selections.remove(r.selection_id.as_str());
-            if let Some(value) = value.as_ref() {
+        };
+        // A stored selection that was never reloaded is discarded too.
+        let stored = match self.store.as_ref() {
+            Some(store) => store
+                .remove(r.selection_id.as_str(), &r.expected_publisher_npub)
+                .await
+                .map_err(store_error)?,
+            None => false,
+        };
+        match value {
+            Some(value) => {
+                if let Some(staged) = value.staged {
+                    best_effort_delete(staged.path).await;
+                }
+            }
+            None if stored => {
+                let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
                 tombstone(
                     &mut registry,
                     r.selection_id.as_str().to_owned(),
-                    value.publisher.clone(),
+                    r.expected_publisher_npub.clone(),
                     TombstoneState::Discarded,
                 );
             }
-            value
-        };
-        if let Some(value) = value {
-            best_effort_delete(value.path).await;
+            None => {
+                // Unknown, expired or already discarded: report which.
+                let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+                bound(
+                    &mut registry,
+                    &r.selection_id,
+                    &r.expected_publisher_npub,
+                    active,
+                )?;
+            }
         }
         Ok(DiscardArchiveSelectionResponse {
             selection_id: r.selection_id,
@@ -696,7 +1045,9 @@ impl ArchiveSelectionService {
         account_check: AccountCheck,
     ) -> Result<PublicationLease, ArchiveSelectionError> {
         let token = Uuid::new_v4();
-        let (file, generation, actual, file_size, path) = {
+        self.ensure_loaded(&reference.selection_id, expected, active)
+            .await?;
+        let (file, generation, file_size, path, staged_identity) = {
             let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
             let entry = bound(&mut registry, &reference.selection_id, expected, active)?;
             if entry.in_progress || entry.publication_token.is_some() {
@@ -710,19 +1061,31 @@ impl ArchiveSelectionService {
                     counts: ready.summary.counts.hazards.clone(),
                 });
             }
-            if entry.digest != reference.sha256 {
+            let staged = entry
+                .staged
+                .as_ref()
+                .ok_or_else(|| ArchiveSelectionError::Handle {
+                    selection_id: reference.selection_id.clone(),
+                    failure: ArchiveHandleFailure::MissingStaging,
+                })?;
+            if staged.digest != reference.sha256 {
                 return Err(ArchiveSelectionError::DigestMismatch {
                     expected: reference.sha256.clone(),
-                    actual: entry.digest.clone(),
+                    actual: staged.digest.clone(),
                 });
             }
+            let staged = (
+                Arc::clone(&staged.file),
+                staged.path.clone(),
+                staged.identity.clone(),
+            );
             entry.publication_token = Some(token);
             (
-                Arc::clone(&entry.file),
+                staged.0,
                 entry.generation,
-                entry.digest.clone(),
-                entry.identity.size,
-                entry.path.clone(),
+                entry.source_identity.size,
+                staged.1,
+                staged.2,
             )
         };
         let reservation = PublicationReservationGuard {
@@ -731,17 +1094,14 @@ impl ArchiveSelectionService {
             token,
             held: true,
         };
-        if let Err(error) = tokio::fs::symlink_metadata(&path).await {
-            return Err(if error.kind() == std::io::ErrorKind::NotFound {
-                ArchiveSelectionError::Handle {
-                    selection_id: reference.selection_id.clone(),
-                    failure: ArchiveHandleFailure::MissingStaging,
-                }
-            } else {
-                storage(ArchiveStorageOperation::Metadata)
-            });
-        }
-        verify_file_digest(file, &actual).await?;
+        // The copy was hashed moments ago while being prepared; the full
+        // re-hash happens once, before the listing is signed.
+        let checked_id = reference.selection_id.clone();
+        tokio::task::spawn_blocking(move || {
+            check_staged(&file, &path, &staged_identity, &checked_id)
+        })
+        .await
+        .map_err(|_| registry_unavailable())??;
         let active_after_work = (account_check)().await?;
         require_account(expected, &active_after_work)?;
         {
@@ -773,6 +1133,7 @@ impl ArchiveSelectionService {
         expected: &str,
         active: &str,
     ) -> Result<Arc<ReadySnapshot>, ArchiveSelectionError> {
+        self.ensure_loaded(id, expected, active).await?;
         let ready = {
             let mut registry = self.registry.lock().map_err(|_| registry_unavailable())?;
             let entry = bound(&mut registry, id, expected, active)?;
@@ -780,7 +1141,12 @@ impl ArchiveSelectionService {
         };
         Ok(ready)
     }
-    fn remove_selection_sync(&self, id: &ArchiveSelectionId, token: Uuid) -> Option<PathBuf> {
+    /// Ends a published selection: its publisher and staged copy, if any.
+    fn remove_selection_sync(
+        &self,
+        id: &ArchiveSelectionId,
+        token: Uuid,
+    ) -> Option<(String, Option<PathBuf>)> {
         let mut registry = self.registry.lock().ok()?;
         let entry = registry.selections.get(id.as_str())?;
         if entry.publication_token != Some(token) {
@@ -793,7 +1159,7 @@ impl ArchiveSelectionService {
             value.publisher.clone(),
             TombstoneState::Discarded,
         );
-        Some(value.path)
+        Some((value.publisher, value.staged.map(|staged| staged.path)))
     }
     async fn prune_expired(&self) {
         let paths = self
@@ -812,10 +1178,38 @@ impl ArchiveSelectionService {
             .selections
             .get(lease.id.as_str())
             .ok_or_else(|| unknown(lease.id.clone()))?;
-        if entry.publication_token != Some(lease.token) || entry.digest != lease.digest {
+        let staged = entry
+            .staged
+            .as_ref()
+            .filter(|staged| staged.digest == lease.digest)
+            .ok_or_else(|| unknown(lease.id.clone()))?;
+        if entry.publication_token != Some(lease.token) {
             return Err(unknown(lease.id.clone()));
         }
-        Ok((Arc::clone(&entry.file), entry.filename.clone()))
+        Ok((Arc::clone(&staged.file), entry.filename.clone()))
+    }
+    fn private_lease_identity(
+        &self,
+        lease: &PublicationLease,
+    ) -> Result<(Arc<File>, PathBuf, FileIdentity), ArchiveSelectionError> {
+        let registry = self.registry.lock().map_err(|_| registry_unavailable())?;
+        let entry = registry
+            .selections
+            .get(lease.id.as_str())
+            .ok_or_else(|| unknown(lease.id.clone()))?;
+        let staged = entry
+            .staged
+            .as_ref()
+            .filter(|staged| staged.digest == lease.digest)
+            .ok_or_else(|| unknown(lease.id.clone()))?;
+        if entry.publication_token != Some(lease.token) {
+            return Err(unknown(lease.id.clone()));
+        }
+        Ok((
+            Arc::clone(&staged.file),
+            staged.path.clone(),
+            staged.identity.clone(),
+        ))
     }
     async fn verify_lease_digest(
         &self,
@@ -826,30 +1220,158 @@ impl ArchiveSelectionService {
     }
 }
 
-fn stage_file(
-    source: &Path,
-    staging: &Path,
-) -> Result<
-    (
-        PathBuf,
-        FileIdentity,
-        PathBuf,
-        File,
-        FileIdentity,
-        Sha256Digest,
-    ),
-    ArchiveSelectionError,
-> {
+/// The picked file's canonical location and identity. Nothing is read.
+fn open_source(source: &Path) -> Result<(PathBuf, FileIdentity), ArchiveSelectionError> {
     let canonical = std::fs::canonicalize(source)
         .map_err(|_| storage(ArchiveStorageOperation::Canonicalize))?;
-    let mut input = File::open(&canonical).map_err(|_| storage(ArchiveStorageOperation::Open))?;
+    let input = File::open(&canonical).map_err(|_| storage(ArchiveStorageOperation::Open))?;
+    let metadata = input
+        .metadata()
+        .map_err(|_| storage(ArchiveStorageOperation::Metadata))?;
+    if !metadata.is_file() {
+        return Err(ArchiveSelectionError::NonRegularFile);
+    }
+    Ok((canonical, FileIdentity::new(&metadata)))
+}
+
+/// Opens the picked file, only if it is still the one that was selected.
+/// The check uses the opened handle, so a swap after the check can't slip in.
+fn open_matching(
+    path: &Path,
+    identity: &FileIdentity,
+    id: &ArchiveSelectionId,
+) -> Result<File, ArchiveSelectionError> {
+    let file = File::open(path).map_err(|error| source_error(&error, id))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| storage(ArchiveStorageOperation::Metadata))?;
+    if !metadata.is_file() {
+        return Err(ArchiveSelectionError::NonRegularFile);
+    }
+    identity.check(&FileIdentity::new(&metadata))?;
+    Ok(file)
+}
+
+/// Whether the picked file is still where it was and unchanged.
+fn restat_source(
+    path: &Path,
+    identity: &FileIdentity,
+    id: &ArchiveSelectionId,
+) -> Result<(), ArchiveSelectionError> {
+    let metadata = std::fs::metadata(path).map_err(|error| source_error(&error, id))?;
+    if !metadata.is_file() {
+        return Err(ArchiveSelectionError::NonRegularFile);
+    }
+    identity.check(&FileIdentity::new(&metadata))
+}
+
+fn source_error(error: &std::io::Error, id: &ArchiveSelectionId) -> ArchiveSelectionError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        ArchiveSelectionError::Handle {
+            selection_id: id.clone(),
+            failure: ArchiveHandleFailure::SourceMissing,
+        }
+    } else {
+        storage(ArchiveStorageOperation::Metadata)
+    }
+}
+
+/// The picked file is gone or is no longer the selected one; the selection
+/// can never become valid again.
+fn source_gone(error: &ArchiveSelectionError) -> bool {
+    matches!(
+        error,
+        ArchiveSelectionError::Handle {
+            failure: ArchiveHandleFailure::SourceMissing,
+            ..
+        } | ArchiveSelectionError::Mutation { .. }
+            | ArchiveSelectionError::NonRegularFile
+    )
+}
+
+fn store_error(error: StoreError) -> ArchiveSelectionError {
+    match error {
+        StoreError::UnsupportedPath => storage(ArchiveStorageOperation::Canonicalize),
+        StoreError::InvalidRecord | StoreError::Storage => registry_unavailable(),
+    }
+}
+
+/// Copies the inspected archive into private staging and hashes the copy,
+/// which is what gets uploaded. The picked file must be unchanged before and
+/// after the copy, and the copy must hold the contents that were inspected.
+fn stage_inspected(
+    source: &Path,
+    identity: &FileIdentity,
+    id: &ArchiveSelectionId,
+    staging: &Path,
+    inspected: &ReadySnapshot,
+    progress: PrepareProgress,
+) -> Result<StagedCopy, ArchiveSelectionError> {
+    let mut reporter = ProgressReporter::new(progress, id.clone(), identity.size);
+    let (path, file, digest, staged_identity) =
+        copy_to_staging(source, identity, id, staging, &mut reporter)?;
+    let matches = (|| {
+        let mut reader = file
+            .try_clone()
+            .map_err(|_| storage(ArchiveStorageOperation::Open))?;
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
+        reporter.report(ArchivePreparePhase::Verifying, 0);
+        let mut reader = ProgressReader {
+            inner: reader,
+            position: 0,
+            furthest: 0,
+            reporter: &mut reporter,
+        };
+        let (format, inspection) = inspect_detected_archive(&mut reader).map_err(map_detect)?;
+        // ZIP checks read only part of the copy; the phase is done either way.
+        reporter.report(ArchivePreparePhase::Verifying, identity.size);
+        Ok::<_, ArchiveSelectionError>(same_contents(inspected, &format, &inspection))
+    })();
+    match matches {
+        Ok(true) => Ok(StagedCopy {
+            path,
+            file: Arc::new(file),
+            digest,
+            identity: staged_identity,
+        }),
+        Ok(false) => {
+            let _ = std::fs::remove_file(&path);
+            Err(ArchiveSelectionError::Mutation {
+                failure: ArchiveMutationFailure::IdentityChanged,
+            })
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            Err(error)
+        }
+    }
+}
+
+/// Whether a fresh inspection describes the archive that was inspected.
+fn same_contents(
+    inspected: &ReadySnapshot,
+    format: &PackageFormat,
+    inspection: &ArchiveInspection,
+) -> bool {
+    &inspected.summary.detected_format == format
+        && inspected.files == selectable_files(inspection)
+        && inspected.directories == selectable_directories(inspection)
+        && inspected.summary.counts.hazards == hazard_counts(&map_hazards(inspection))
+}
+
+fn copy_to_staging(
+    source: &Path,
+    identity: &FileIdentity,
+    id: &ArchiveSelectionId,
+    staging: &Path,
+    reporter: &mut ProgressReporter,
+) -> Result<(PathBuf, File, Sha256Digest, FileIdentity), ArchiveSelectionError> {
+    let mut input = open_matching(source, identity, id)?;
     let before = input
         .metadata()
         .map_err(|_| storage(ArchiveStorageOperation::Metadata))?;
-    if !before.is_file() {
-        return Err(ArchiveSelectionError::NonRegularFile);
-    }
-    let source_identity = FileIdentity::new(&before);
     preflight_storage(staging, before.len())?;
     let path = staging.join(format!("{STAGED_PREFIX}{}{STAGED_SUFFIX}", Uuid::new_v4()));
     let mut options = OpenOptions::new();
@@ -862,7 +1384,15 @@ fn stage_file(
     let mut output = options
         .open(&path)
         .map_err(|error| copy_error(error, before.len(), staging))?;
-    let copied = match std::io::copy(&mut input, &mut output) {
+    // One pass: the bytes written to the copy are the bytes hashed.
+    reporter.report(ArchivePreparePhase::Copying, 0);
+    let mut hashing = HashingWriter {
+        inner: &mut output,
+        hasher: Sha256::new(),
+        written: 0,
+        reporter,
+    };
+    let copied = match std::io::copy(&mut input, &mut hashing) {
         Ok(v) => v,
         Err(error) => {
             let mapped = copy_error(error, before.len(), staging);
@@ -870,6 +1400,7 @@ fn stage_file(
             return Err(mapped);
         }
     };
+    let digest = format!("{:x}", hashing.hasher.finalize());
     output
         .flush()
         .and_then(|_| output.sync_all())
@@ -879,24 +1410,59 @@ fn stage_file(
             mapped
         })?;
     drop(input);
-    if let Err(error) = restat(&canonical, &source_identity) {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
+    let checked = if copied == identity.size {
+        restat_source(source, identity, id)
+    } else {
+        Err(ArchiveSelectionError::Mutation {
+            failure: ArchiveMutationFailure::SizeChanged {
+                selected: identity.size,
+                actual: copied,
+            },
+        })
+    };
+    let finished = checked
+        .and_then(|()| Sha256Digest::parse(&digest).map_err(|_| registry_unavailable()))
+        .and_then(|digest| {
+            output
+                .seek(SeekFrom::Start(0))
+                .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
+            Ok(digest)
+        });
+    match finished {
+        Ok(digest) => match output.metadata() {
+            Ok(metadata) => Ok((path, output, digest, FileIdentity::new(&metadata))),
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                Err(storage(ArchiveStorageOperation::Metadata))
+            }
+        },
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            Err(error)
+        }
     }
-    let metadata = output
-        .metadata()
-        .map_err(|_| storage(ArchiveStorageOperation::Metadata))?;
-    let identity = FileIdentity::new(&metadata);
-    output
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
-    let digest =
-        Sha256Digest::parse(&hash_reader(&mut output)?).map_err(|_| registry_unavailable())?;
-    output
-        .seek(SeekFrom::Start(0))
-        .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
-    let _ = copied;
-    Ok((canonical, source_identity, path, output, identity, digest))
+}
+
+struct HashingWriter<'a> {
+    inner: &'a mut File,
+    hasher: Sha256,
+    written: u64,
+    reporter: &'a mut ProgressReporter,
+}
+
+impl Write for HashingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.written = self.written.saturating_add(written as u64);
+        self.reporter
+            .report(ArchivePreparePhase::Copying, self.written);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn preflight_storage(staging: &Path, size: u64) -> Result<(), ArchiveSelectionError> {
@@ -1178,7 +1744,76 @@ async fn verify_file_digest(
     .await
     .map_err(|_| registry_unavailable())?
 }
+
+/// Whether a staged copy is still the file that was hashed: present at its
+/// path (an open handle must not hide a deleted copy), and with the identity
+/// it had when written, both through the held handle and the path.
+fn check_staged(
+    file: &File,
+    path: &Path,
+    identity: &FileIdentity,
+    id: &ArchiveSelectionId,
+) -> Result<(), ArchiveSelectionError> {
+    let on_disk = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ArchiveSelectionError::Handle {
+                selection_id: id.clone(),
+                failure: ArchiveHandleFailure::MissingStaging,
+            })
+        }
+        Err(_) => return Err(storage(ArchiveStorageOperation::Metadata)),
+    };
+    if !on_disk.file_type().is_file() {
+        return Err(ArchiveSelectionError::NonRegularFile);
+    }
+    identity.check(&FileIdentity::new(&on_disk))?;
+    let held = file
+        .metadata()
+        .map_err(|_| storage(ArchiveStorageOperation::Metadata))?;
+    identity.check(&FileIdentity::new(&held))
+}
+
+/// Re-hashes a staged copy against its recorded digest, reporting progress.
+async fn verify_staged_copy(
+    file: Arc<File>,
+    expected: &Sha256Digest,
+    mut reporter: ProgressReporter,
+) -> Result<(), ArchiveSelectionError> {
+    let expected = expected.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut file = file
+            .try_clone()
+            .map_err(|_| storage(ArchiveStorageOperation::Open))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| storage(ArchiveStorageOperation::Seek))?;
+        reporter.report(ArchivePreparePhase::Verifying, 0);
+        let mut reader = ProgressReader {
+            inner: file,
+            position: 0,
+            furthest: 0,
+            reporter: &mut reporter,
+        };
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut reader, &mut hasher)
+            .map_err(|_| storage(ArchiveStorageOperation::Read))?;
+        verify_digest_text(format!("{:x}", hasher.finalize()), &expected)
+    })
+    .await
+    .map_err(|_| registry_unavailable())?
+}
+
+/// Releases what idle selections hold. A stored selection stays selected and
+/// only drops its staged copy; a session-only one expires.
 fn prune_locked(registry: &mut Registry, now: Instant) -> Vec<PathBuf> {
+    if registry.persistent {
+        return registry
+            .selections
+            .values_mut()
+            .filter(|value| idle_expired(value, now))
+            .filter_map(|value| value.staged.take().map(|staged| staged.path))
+            .collect();
+    }
     let ids = registry
         .selections
         .iter()
@@ -1194,7 +1829,7 @@ fn prune_locked(registry: &mut Registry, now: Instant) -> Vec<PathBuf> {
                 value.publisher.clone(),
                 TombstoneState::Expired,
             );
-            Some(value.path)
+            value.staged.map(|staged| staged.path)
         })
         .collect()
 }
@@ -1211,6 +1846,7 @@ fn bound<'a>(
     active: &str,
 ) -> Result<&'a mut Selection, ArchiveSelectionError> {
     require_account(expected, active)?;
+    let persistent = registry.persistent;
     if let Some(tombstone) = registry
         .tombstones
         .iter()
@@ -1234,8 +1870,9 @@ fn bound<'a>(
         return Err(unknown(id.clone()));
     }
     let now = Instant::now();
-    // Never refresh an expired token while waiting for physical cleanup.
-    if idle_expired(value, now) {
+    // Never refresh an expired token while waiting for physical cleanup. A
+    // stored selection doesn't expire; idling only releases its staged copy.
+    if !persistent && idle_expired(value, now) {
         return Err(ArchiveSelectionError::Expired {
             selection_id: id.clone(),
         });
@@ -1265,21 +1902,43 @@ fn account_mismatch() -> ArchiveSelectionError {
         failure: ArchiveAccountFailure::AccountMismatch,
     }
 }
-fn restat(path: &Path, identity: &FileIdentity) -> Result<(), ArchiveSelectionError> {
-    let metadata =
-        std::fs::metadata(path).map_err(|_| storage(ArchiveStorageOperation::Metadata))?;
-    if !metadata.is_file() {
-        return Err(ArchiveSelectionError::NonRegularFile);
-    }
-    identity.check(&FileIdentity::new(&metadata))
-}
 fn selection_dto(id: &ArchiveSelectionId, value: &Selection) -> ArchiveFileSelection {
     ArchiveFileSelection {
         selection_id: id.clone(),
         safe_filename: value.filename.clone(),
-        file_size: value.identity.size,
+        file_size: value.source_identity.size,
         expires_at_unix: unix_now().saturating_add(SELECTION_TTL.as_secs()),
     }
+}
+
+fn selectable_files(inspection: &ArchiveInspection) -> Vec<SelectableArchiveFile> {
+    inspection
+        .index
+        .entries
+        .iter()
+        .filter(|v| matches!(v.kind, EntryKind::File))
+        .filter_map(|v| {
+            RelativePath::parse(&v.raw_path)
+                .ok()
+                .map(|path| SelectableArchiveFile {
+                    path,
+                    declared_size: v.declared_size,
+                })
+        })
+        .collect()
+}
+
+fn selectable_directories(inspection: &ArchiveInspection) -> Vec<SelectableWorkingDirectory> {
+    inspection
+        .index
+        .working_directories()
+        .into_iter()
+        .filter_map(|v| {
+            WorkingDir::parse(&v)
+                .ok()
+                .map(|directory| SelectableWorkingDirectory { directory })
+        })
+        .collect()
 }
 
 fn build_ready(
@@ -1295,30 +1954,8 @@ fn build_ready(
         extension_format: extension.clone(),
         detected_format: format.clone(),
     });
-    let files = inspection
-        .index
-        .entries
-        .iter()
-        .filter(|v| matches!(v.kind, EntryKind::File))
-        .filter_map(|v| {
-            RelativePath::parse(&v.raw_path)
-                .ok()
-                .map(|path| SelectableArchiveFile {
-                    path,
-                    declared_size: v.declared_size,
-                })
-        })
-        .collect::<Vec<_>>();
-    let directories = inspection
-        .index
-        .working_directories()
-        .into_iter()
-        .filter_map(|v| {
-            WorkingDir::parse(&v)
-                .ok()
-                .map(|directory| SelectableWorkingDirectory { directory })
-        })
-        .collect::<Vec<_>>();
+    let files = selectable_files(&inspection);
+    let directories = selectable_directories(&inspection);
     let hazards = map_hazards(&inspection);
     let warnings = map_warnings(&inspection, mismatch.clone());
     let hc = hazard_counts(&hazards);
@@ -1764,16 +2401,27 @@ mod tests {
     const PUBLISHER: &str = "npub-test-publisher";
 
     fn service(root: &Path) -> ArchiveSelectionService {
+        service_with(root, None)
+    }
+
+    fn service_with(
+        root: &Path,
+        store: Option<Arc<ArchiveSelectionStore>>,
+    ) -> ArchiveSelectionService {
         let (staging_dir, session_lock) = initialize_session(root).expect("initialize session");
         ArchiveSelectionService {
-            registry: Arc::new(Mutex::new(Registry {
-                selections: HashMap::new(),
-                tombstones: VecDeque::new(),
-                reservations: 0,
-            })),
+            registry: Arc::new(Mutex::new(Registry::new(store.is_some()))),
             staging_dir: Arc::new(staging_dir),
             _session_lock: Arc::new(session_lock),
+            store,
         }
+    }
+
+    async fn store(root: &Path) -> Arc<ArchiveSelectionStore> {
+        let database = arcadestr_core::storage::Database::new(&root.join("selections.db"))
+            .await
+            .expect("database migrates");
+        Arc::new(ArchiveSelectionStore::new(Arc::new(database)))
     }
 
     fn request_id() -> ArchiveRequestId {
@@ -1787,9 +2435,8 @@ mod tests {
     #[test]
     fn reservation_release_under_held_guard_is_atomic_and_drop_is_noop() {
         let registry = Arc::new(Mutex::new(Registry {
-            selections: HashMap::new(),
-            tombstones: VecDeque::new(),
             reservations: 1,
+            ..Registry::new(false)
         }));
         let mut reservation = ReservationGuard {
             registry: Arc::clone(&registry),
@@ -1809,9 +2456,8 @@ mod tests {
     #[test]
     fn reservation_drop_after_staging_failure_restores_capacity() {
         let registry = Arc::new(Mutex::new(Registry {
-            selections: HashMap::new(),
-            tombstones: VecDeque::new(),
             reservations: 1,
+            ..Registry::new(false)
         }));
         let reservation = ReservationGuard {
             registry: Arc::clone(&registry),
@@ -1895,7 +2541,7 @@ mod tests {
 
     async fn inspected(service: &ArchiveSelectionService, source: PathBuf) -> ArchiveFileSelection {
         let selected = service
-            .stage_source(source, PUBLISHER, account(PUBLISHER))
+            .select_source(source, PUBLISHER, account(PUBLISHER))
             .await
             .expect("stage fixture");
         service
@@ -1917,15 +2563,27 @@ mod tests {
         }
     }
 
+    /// The staged copy of a selection that publishing has prepared.
     async fn staged_path(service: &ArchiveSelectionService, id: &ArchiveSelectionId) -> PathBuf {
         service.registry.lock().expect("registry").selections[id.as_str()]
+            .staged
+            .as_ref()
+            .expect("staged for publishing")
             .path
             .clone()
     }
 
+    async fn prepared(service: &ArchiveSelectionService, id: &ArchiveSelectionId) -> Sha256Digest {
+        service
+            .hash(hash_request(id.clone()), PUBLISHER, account(PUBLISHER))
+            .await
+            .expect("staged for publishing")
+            .sha256
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn a3_5_2_stage_is_private_and_isolated_from_source_mutation() {
+    async fn a3_5_2_stage_is_private_and_a_rebuilt_source_is_refused() {
         use std::os::unix::fs::PermissionsExt;
 
         // Arrange
@@ -1936,20 +2594,11 @@ mod tests {
         let service = service(temp.path());
 
         // Act
-        let selected = service
-            .stage_source(source.clone(), PUBLISHER, account(PUBLISHER))
-            .await
-            .expect("stage");
+        let selected = inspected(&service, source.clone()).await;
+        let digest = prepared(&service, &selected.selection_id).await;
         let path = staged_path(&service, &selected.selection_id).await;
-        std::fs::write(source, b"changed source").expect("mutate original source");
-        let inspection = service
-            .inspect(
-                inspect_request(selected.selection_id.clone()),
-                PUBLISHER,
-                account(PUBLISHER),
-            )
-            .await;
-        let hash = service
+        std::fs::write(&source, b"changed source").expect("mutate original source");
+        let after_rebuild = service
             .hash(
                 hash_request(selected.selection_id),
                 PUBLISHER,
@@ -1967,15 +2616,354 @@ mod tests {
             0o700
         );
         assert_eq!(
-            std::fs::metadata(path)
+            std::fs::metadata(&path)
                 .expect("metadata")
                 .permissions()
                 .mode()
                 & 0o777,
             0o600
         );
-        assert!(inspection.is_ok());
-        assert!(hash.is_ok());
+        let staged_bytes = std::fs::read(&path).expect("staged copy");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&staged_bytes)),
+            digest.as_str()
+        );
+        assert_eq!(staged_bytes, zip(&[("bin/Game.EXE", b"original")]));
+        assert!(matches!(
+            after_rebuild,
+            Err(ArchiveSelectionError::Mutation { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn preparing_reports_copy_then_check_progress_once_per_percent() {
+        let temp = TempDir::new().expect("temp dir");
+        // Large enough for the copy to span many writes.
+        let payload = vec![7_u8; 3 * 1024 * 1024];
+        let source = write_zip(temp.path(), "big.zip", &[("game.bin", payload.as_slice())]);
+        let service = service(temp.path());
+        let selected = inspected(&service, source.clone()).await;
+        let total = std::fs::metadata(&source).expect("metadata").len();
+        let reports = Arc::new(Mutex::new(Vec::<ArchivePrepareProgress>::new()));
+        let sink: PrepareProgress = Arc::new({
+            let reports = Arc::clone(&reports);
+            move |progress| reports.lock().expect("reports").push(progress)
+        });
+
+        service
+            .hash_with_progress(
+                hash_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+                Arc::clone(&sink),
+            )
+            .await
+            .expect("prepared");
+
+        let reports = reports.lock().expect("reports").clone();
+        let phase = |phase| {
+            reports
+                .iter()
+                .filter(|report| report.phase == phase)
+                .map(ArchivePrepareProgress::percent)
+                .collect::<Vec<_>>()
+        };
+        let copying = phase(ArchivePreparePhase::Copying);
+        let verifying = phase(ArchivePreparePhase::Verifying);
+        assert_eq!(copying.first(), Some(&0));
+        assert_eq!(copying.last(), Some(&100));
+        assert!(
+            copying.windows(2).all(|pair| pair[0] < pair[1]),
+            "{copying:?}"
+        );
+        assert_eq!(verifying.last(), Some(&100));
+        assert!(
+            verifying.windows(2).all(|pair| pair[0] < pair[1]),
+            "{verifying:?}"
+        );
+        // Copying always comes first, then the check.
+        let first_check = reports
+            .iter()
+            .position(|report| report.phase == ArchivePreparePhase::Verifying)
+            .expect("check reported");
+        assert!(reports[..first_check]
+            .iter()
+            .all(|report| report.phase == ArchivePreparePhase::Copying));
+        assert!(reports
+            .iter()
+            .all(|report| report.total_bytes == total
+                && report.selection_id == selected.selection_id));
+    }
+
+    #[tokio::test]
+    async fn picking_a_build_neither_copies_nor_hashes_it() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let service = service(temp.path());
+
+        let selected = inspected(&service, source).await;
+
+        let registry = service.registry.lock().expect("registry");
+        let entry = &registry.selections[selected.selection_id.as_str()];
+        assert!(entry.staged.is_none());
+        assert!(entry.ready.is_some());
+        let staged_files = std::fs::read_dir(service.staging_dir.as_path())
+            .expect("staging dir")
+            .filter_map(Result::ok)
+            .filter(|item| item.file_name().to_str().is_some_and(owned_name))
+            .count();
+        assert_eq!(staged_files, 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_before_inspection_is_refused() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let service = service(temp.path());
+        let selected = service
+            .select_source(source.clone(), PUBLISHER, account(PUBLISHER))
+            .await
+            .expect("select");
+        std::fs::write(&source, b"a different, longer build").expect("rebuild");
+
+        let inspection = service
+            .inspect(
+                inspect_request(selected.selection_id),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await;
+
+        assert!(matches!(
+            inspection,
+            Err(ArchiveSelectionError::Mutation { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_moved_build_reports_its_source_missing() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let service = service(temp.path());
+        let selected = inspected(&service, source.clone()).await;
+        std::fs::rename(&source, temp.path().join("moved.zip")).expect("move");
+
+        let hash = service
+            .hash(
+                hash_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await;
+
+        assert_eq!(
+            hash,
+            Err(ArchiveSelectionError::Handle {
+                selection_id: selected.selection_id,
+                failure: ArchiveHandleFailure::SourceMissing,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_uninspected_or_hazardous_build_is_never_staged() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let service = service(temp.path());
+        let selected = service
+            .select_source(source, PUBLISHER, account(PUBLISHER))
+            .await
+            .expect("select");
+
+        let hash = service
+            .hash(
+                hash_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await;
+
+        assert!(hash.is_err());
+        assert!(service.registry.lock().expect("registry").selections
+            [selected.selection_id.as_str()]
+        .staged
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_selection_survives_a_restart_and_publishes_the_picked_file() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let store = store(temp.path()).await;
+        let selected = {
+            let first = service_with(&temp.path().join("first"), Some(Arc::clone(&store)));
+            inspected(&first, source.clone()).await
+        };
+
+        // A new process: nothing in memory, the store remembers the pick.
+        let second = service_with(&temp.path().join("second"), Some(Arc::clone(&store)));
+        second
+            .inspect(
+                inspect_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await
+            .expect("restored selection inspects");
+        let digest = prepared(&second, &selected.selection_id).await;
+        let lease = second
+            .publication_lease(
+                &BuildSelectionRef {
+                    selection_id: selected.selection_id.clone(),
+                    sha256: digest.clone(),
+                },
+                PUBLISHER,
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await
+            .expect("lease");
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(&source).expect("source"))
+            ),
+            digest.as_str()
+        );
+        lease.finish().await;
+
+        // Published selections are forgotten.
+        assert_eq!(
+            store
+                .get(selected.selection_id.as_str(), PUBLISHER)
+                .await
+                .expect("reads"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_selection_of_a_changed_or_foreign_file_is_refused() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let store = store(temp.path()).await;
+        let selected = {
+            let first = service_with(&temp.path().join("first"), Some(Arc::clone(&store)));
+            inspected(&first, source.clone()).await
+        };
+        let second = service_with(&temp.path().join("second"), Some(Arc::clone(&store)));
+
+        // Another account can't load it.
+        let foreign = second
+            .inspect(
+                InspectArchiveRequest {
+                    expected_publisher_npub: "npub-someone-else".into(),
+                    ..inspect_request(selected.selection_id.clone())
+                },
+                "npub-someone-else",
+                account("npub-someone-else"),
+            )
+            .await;
+        assert_eq!(foreign, Err(unknown(selected.selection_id.clone())));
+
+        // The owner can't either once the file was rebuilt, and the stale
+        // selection is dropped.
+        std::fs::write(&source, b"a rebuilt game archive").expect("rebuild");
+        let changed = second
+            .inspect(
+                inspect_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await;
+        assert!(matches!(
+            changed,
+            Err(ArchiveSelectionError::Mutation { .. })
+        ));
+        assert_eq!(
+            store
+                .get(selected.selection_id.as_str(), PUBLISHER)
+                .await
+                .expect("reads"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn discarding_a_stored_selection_forgets_it_without_reloading() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let store = store(temp.path()).await;
+        let selected = {
+            let first = service_with(&temp.path().join("first"), Some(Arc::clone(&store)));
+            inspected(&first, source).await
+        };
+        let second = service_with(&temp.path().join("second"), Some(Arc::clone(&store)));
+
+        let discarded = second
+            .discard(
+                DiscardArchiveSelectionRequest {
+                    request_id: request_id(),
+                    selection_id: selected.selection_id.clone(),
+                    expected_publisher_npub: PUBLISHER.into(),
+                },
+                PUBLISHER,
+            )
+            .await;
+
+        assert!(discarded.is_ok());
+        assert_eq!(
+            store
+                .get(selected.selection_id.as_str(), PUBLISHER)
+                .await
+                .expect("reads"),
+            None
+        );
+        let after = second
+            .inspect(
+                inspect_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await;
+        assert_eq!(
+            after,
+            Err(ArchiveSelectionError::Handle {
+                selection_id: selected.selection_id,
+                failure: ArchiveHandleFailure::Discarded,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_stored_selection_keeps_its_pick_and_drops_its_copy() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let store = store(temp.path()).await;
+        let service = service_with(&temp.path().join("svc"), Some(store));
+        let selected = inspected(&service, source).await;
+        prepared(&service, &selected.selection_id).await;
+        let path = staged_path(&service, &selected.selection_id).await;
+        service
+            .registry
+            .lock()
+            .expect("registry")
+            .selections
+            .get_mut(selected.selection_id.as_str())
+            .expect("entry")
+            .last_access = Instant::now() - SELECTION_TTL;
+
+        service.prune_expired().await;
+
+        assert!(!path.exists());
+        let digest = service
+            .hash(
+                hash_request(selected.selection_id),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await;
+        assert!(digest.is_ok(), "{digest:?}");
     }
 
     #[tokio::test]
@@ -2245,7 +3233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a3_5_2_cached_inspect_hash_and_lease_reject_staged_mutation() {
+    async fn a3_5_2_hash_and_lease_reject_staged_mutation() {
         // Arrange
         let temp = TempDir::new().expect("temp dir");
         let source = write_minimal_valid_archive(temp.path(), "mutation.zip");
@@ -2264,14 +3252,6 @@ mod tests {
         std::fs::write(path, b"mutated staged bytes").expect("mutate staged file");
 
         // Act
-        let inspect_error = service
-            .inspect(
-                inspect_request(selected.selection_id.clone()),
-                PUBLISHER,
-                account(PUBLISHER),
-            )
-            .await
-            .expect_err("cached inspect mutation");
         let hash_error = service
             .hash(
                 hash_request(selected.selection_id.clone()),
@@ -2295,17 +3275,91 @@ mod tests {
 
         // Assert
         assert!(matches!(
-            inspect_error,
-            ArchiveSelectionError::DigestMismatch { .. }
-        ));
-        assert!(matches!(
             hash_error,
             ArchiveSelectionError::DigestMismatch { .. }
         ));
+        // The lease only compares metadata; a rewrite changes it.
         assert!(matches!(
             lease_error,
-            ArchiveSelectionError::DigestMismatch { .. }
+            ArchiveSelectionError::Mutation { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_that_keeps_size_and_time_is_caught_by_the_signing_hash() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let service = service(temp.path());
+        let selected = inspected(&service, source).await;
+        let digest = prepared(&service, &selected.selection_id).await;
+        let path = staged_path(&service, &selected.selection_id).await;
+        let lease = service
+            .publication_lease(
+                &BuildSelectionRef {
+                    selection_id: selected.selection_id.clone(),
+                    sha256: digest,
+                },
+                PUBLISHER,
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await
+            .expect("lease");
+        assert!(lease.verify_unchanged().await.is_ok());
+
+        // Same length, same inode, modification time put back.
+        let modified = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let mut bytes = std::fs::read(&path).expect("read copy");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        {
+            let mut file = OpenOptions::new().write(true).open(&path).expect("open");
+            file.write_all(&bytes).expect("rewrite");
+            file.set_modified(modified).expect("restore mtime");
+        }
+
+        assert!(
+            lease.verify_unchanged().await.is_ok(),
+            "metadata alone can't see it"
+        );
+        assert!(matches!(
+            lease.verify_digest().await,
+            Err(ArchiveSelectionError::DigestMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_staged_copy_is_noticed_without_reading_it() {
+        let temp = TempDir::new().expect("temp dir");
+        let source = write_minimal_valid_archive(temp.path(), "game.zip");
+        let service = service(temp.path());
+        let selected = inspected(&service, source).await;
+        let digest = prepared(&service, &selected.selection_id).await;
+        let lease = service
+            .publication_lease(
+                &BuildSelectionRef {
+                    selection_id: selected.selection_id.clone(),
+                    sha256: digest,
+                },
+                PUBLISHER,
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await
+            .expect("lease");
+        std::fs::remove_file(staged_path(&service, &selected.selection_id).await)
+            .expect("delete copy");
+
+        assert_eq!(
+            lease.verify_unchanged().await,
+            Err(ArchiveSelectionError::Handle {
+                selection_id: selected.selection_id,
+                failure: ArchiveHandleFailure::MissingStaging,
+            })
+        );
     }
 
     #[tokio::test]
@@ -2343,13 +3397,9 @@ mod tests {
         let source = write_zip(temp.path(), "changed.zip", &[("game.exe", b"x")]);
         let service = service(temp.path());
         let selected = service
-            .stage_source(source, PUBLISHER, account(PUBLISHER))
+            .select_source(source, PUBLISHER, account(PUBLISHER))
             .await
             .expect("stage");
-        let baseline_digest = service.registry.lock().expect("registry").selections
-            [selected.selection_id.as_str()]
-        .digest
-        .clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let check: AccountCheck = Arc::new({
             let calls = Arc::clone(&calls);
@@ -2368,9 +3418,19 @@ mod tests {
             )
             .await
             .expect_err("changed account");
-        let after_inspect = service.registry.lock().expect("registry").selections
-            [selected.selection_id.as_str()]
-        .in_progress;
+        let (after_inspect, ready_after_failed_inspect) = {
+            let registry = service.registry.lock().expect("registry");
+            let entry = &registry.selections[selected.selection_id.as_str()];
+            (entry.in_progress, entry.ready.is_some())
+        };
+        service
+            .inspect(
+                inspect_request(selected.selection_id.clone()),
+                PUBLISHER,
+                account(PUBLISHER),
+            )
+            .await
+            .expect("inspect with the original account");
         let hash_error = service
             .hash(
                 hash_request(selected.selection_id.clone()),
@@ -2386,10 +3446,16 @@ mod tests {
         assert_eq!(inspect_error, account_mismatch());
         assert_eq!(hash_error, account_mismatch());
         assert!(!after_inspect);
+        assert!(!ready_after_failed_inspect);
         assert!(!entry.in_progress);
-        assert!(entry.ready.is_none());
-        assert_eq!(entry.digest, baseline_digest);
+        assert!(entry.staged.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let staged_files = std::fs::read_dir(service.staging_dir.as_path())
+            .expect("staging dir")
+            .filter_map(Result::ok)
+            .filter(|item| item.file_name().to_str().is_some_and(owned_name))
+            .count();
+        assert_eq!(staged_files, 0, "an uncommitted copy is deleted");
     }
 
     #[tokio::test]
@@ -2402,13 +3468,13 @@ mod tests {
         for index in 0..MAX_LIVE_SELECTIONS {
             let source = write_zip(temp.path(), &format!("{index}.zip"), &[("game", b"x")]);
             service
-                .stage_source(source, PUBLISHER, account(PUBLISHER))
+                .select_source(source, PUBLISHER, account(PUBLISHER))
                 .await
                 .expect("first four fit");
         }
         let fifth = write_zip(temp.path(), "fifth.zip", &[("game", b"x")]);
         let error = service
-            .stage_source(fifth, PUBLISHER, account(PUBLISHER))
+            .select_source(fifth, PUBLISHER, account(PUBLISHER))
             .await
             .expect_err("fifth rejected");
 
@@ -2656,22 +3722,25 @@ mod tests {
         let source = write_zip(temp.path(), "hazard.zip", &[("../escape", b"x")]);
         let service = service(temp.path());
         let selected = inspected(&service, source).await;
-        let digest = service
+        let hash_error = service
             .hash(
                 hash_request(selected.selection_id.clone()),
                 PUBLISHER,
                 account(PUBLISHER),
             )
             .await
-            .expect("hash")
-            .sha256;
+            .expect_err("a hazardous archive is never staged");
+        assert!(matches!(
+            hash_error,
+            ArchiveSelectionError::BlockingHazards { .. }
+        ));
 
         // Act
         let error = service
             .publication_lease(
                 &BuildSelectionRef {
                     selection_id: selected.selection_id.clone(),
-                    sha256: digest,
+                    sha256: Sha256Digest::parse(&"ab".repeat(32)).expect("digest"),
                 },
                 PUBLISHER,
                 PUBLISHER,
@@ -2696,7 +3765,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let service = service(temp.path());
         let selected = service
-            .stage_source(
+            .select_source(
                 write_zip(temp.path(), "idle.zip", &[("game", b"x")]),
                 PUBLISHER,
                 account(PUBLISHER),
@@ -2775,7 +3844,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let service = service(temp.path());
         let old = service
-            .stage_source(
+            .select_source(
                 write_zip(temp.path(), "old.zip", &[("game", b"x")]),
                 PUBLISHER,
                 account(PUBLISHER),
@@ -2783,13 +3852,20 @@ mod tests {
             .await
             .expect("stage old");
         let fresh = service
-            .stage_source(
+            .select_source(
                 write_zip(temp.path(), "fresh.zip", &[("game", b"y")]),
                 PUBLISHER,
                 account(PUBLISHER),
             )
             .await
             .expect("stage fresh");
+        for id in [&old.selection_id, &fresh.selection_id] {
+            service
+                .inspect(inspect_request(id.clone()), PUBLISHER, account(PUBLISHER))
+                .await
+                .expect("inspect");
+        }
+        prepared(&service, &old.selection_id).await;
         let old_path = staged_path(&service, &old.selection_id).await;
         service
             .registry
@@ -3037,7 +4113,7 @@ mod tests {
 
         // Act
         let selected = service
-            .stage_source(source, PUBLISHER, account(PUBLISHER))
+            .select_source(source, PUBLISHER, account(PUBLISHER))
             .await
             .expect("stage");
         let response = service

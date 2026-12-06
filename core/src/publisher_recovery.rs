@@ -122,8 +122,21 @@ mod artifact_pin_tests {
     }
 }
 
-/// No native capability or credential can be restored from a draft/operation.
+/// No native capability or credential can be restored from an operation.
 pub fn validate_durable_payload(value: &Value) -> Result<(), String> {
+    validate_payload(value, false)
+}
+
+/// What a saved draft may hold: as [`validate_durable_payload`], except that
+/// it may name the build files picked for it by opaque selection ID. The
+/// desktop keeps those selections bound to the publisher that picked them
+/// and re-checks the file before any use, so the ID alone grants nothing.
+/// Staged hashes (`selected_build`) and file paths are still refused.
+pub fn validate_draft_payload(value: &Value) -> Result<(), String> {
+    validate_payload(value, true)
+}
+
+fn validate_payload(value: &Value, allow_selection_ids: bool) -> Result<(), String> {
     if serde_json::to_vec(value)
         .map_err(|_| "Invalid publisher data")?
         .len()
@@ -131,36 +144,37 @@ pub fn validate_durable_payload(value: &Value) -> Result<(), String> {
     {
         return Err("Publisher draft exceeds 2 MiB".into());
     }
-    fn walk(value: &Value, depth: usize) -> Result<(), String> {
+    fn walk(value: &Value, depth: usize, allow_selection_ids: bool) -> Result<(), String> {
         if depth > 64 {
             return Err("Publisher data is too deeply nested".into());
         }
         match value {
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    if matches!(
-                        key.to_ascii_lowercase().as_str(),
+                    let key = key.to_ascii_lowercase();
+                    let forbidden = matches!(
+                        key.as_str(),
                         "nsec"
                             | "private_key"
                             | "secret_key"
                             | "password"
                             | "download_token"
                             | "authorization_header"
-                            | "selection_id"
                             | "selected_build"
                             | "file_path"
-                    ) {
+                    ) || (key == "selection_id" && !allow_selection_ids);
+                    if forbidden {
                         return Err(
                             "Publisher data contains a credential or ephemeral archive capability"
                                 .into(),
                         );
                     }
-                    walk(value, depth + 1)?;
+                    walk(value, depth + 1, allow_selection_ids)?;
                 }
             }
             Value::Array(values) => {
                 for value in values {
-                    walk(value, depth + 1)?;
+                    walk(value, depth + 1, allow_selection_ids)?;
                 }
             }
             Value::String(value)
@@ -173,7 +187,7 @@ pub fn validate_durable_payload(value: &Value) -> Result<(), String> {
         }
         Ok(())
     }
-    walk(value, 0)
+    walk(value, 0, allow_selection_ids)
 }
 
 #[cfg(feature = "native")]
@@ -196,7 +210,7 @@ pub mod repository {
             draft: &PublisherDraft,
             expected: Option<u64>,
         ) -> Result<u64, String> {
-            validate_durable_payload(&draft.payload)?;
+            validate_draft_payload(&draft.payload)?;
             if draft.draft_id.is_empty()
                 || draft.draft_id.len() > 256
                 || !matches!(draft.kind.as_str(), "listing" | "store_page")

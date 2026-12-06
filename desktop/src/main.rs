@@ -63,6 +63,7 @@ use tauri::Emitter;
 mod adp_commands;
 mod archive_commands;
 mod archive_selection;
+mod archive_selection_store;
 pub mod blossom_commands;
 pub mod blossom_settings;
 pub mod blossom_staged_media;
@@ -8629,8 +8630,11 @@ fn main() {
         .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .manage(google_backup_commands::GoogleBackupState::default())
         .manage(
-            archive_selection::ArchiveSelectionService::new()
-                .expect("archive staging service should initialize"),
+            // Picked build files are remembered with their draft.
+            archive_selection::ArchiveSelectionService::new(Some(Arc::new(
+                archive_selection_store::ArchiveSelectionStore::new(database.clone()),
+            )))
+            .expect("archive staging service should initialize"),
         )
         .manage(AppState {
             settlement_recovery: Default::default(),

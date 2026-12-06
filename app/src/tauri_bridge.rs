@@ -1239,6 +1239,9 @@ pub struct AdpServerInfo {
     pub pubkey: String,
     pub name: Option<String>,
     pub url: Option<String>,
+    /// How the service's fee arrangement reads to a publisher.
+    #[serde(default)]
+    pub fee: Option<arcadestr_core::adp_settlement::ServiceFeeOffer>,
 }
 
 /// Request payload for the ADP publish command.
@@ -2031,6 +2034,35 @@ where
     F: FnMut(HashProgressPayload) + 'static,
 {
     Err("Build file hashing is only available in desktop builds.".to_string())
+}
+
+/// Listen for progress while picked builds are prepared for publishing.
+#[cfg(not(feature = "web"))]
+pub async fn listen_archive_prepare_progress<F>(
+    mut callback: F,
+) -> Result<Box<dyn FnOnce()>, String>
+where
+    F: FnMut(arcadestr_core::archive_inspection_contract::ArchivePrepareProgress) + 'static,
+{
+    let cleanup = crate::tauri_invoke::listen(
+        arcadestr_core::archive_inspection_contract::ARCHIVE_PREPARE_PROGRESS_EVENT,
+        move |value| {
+            if let Ok(payload) = serde_json::from_value(value) {
+                callback(payload);
+            }
+        },
+    )
+    .await?;
+    Ok(Box::new(cleanup))
+}
+
+/// Web fallback: builds are only prepared by the desktop app.
+#[cfg(feature = "web")]
+pub async fn listen_archive_prepare_progress<F>(_callback: F) -> Result<Box<dyn FnOnce()>, String>
+where
+    F: FnMut(arcadestr_core::archive_inspection_contract::ArchivePrepareProgress) + 'static,
+{
+    Err("Build files are only prepared by the desktop app.".to_string())
 }
 
 /// Invoke desktop `publish_adp_listing` command.

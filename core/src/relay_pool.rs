@@ -71,15 +71,17 @@ impl RelayPool {
         relays.iter().cloned().collect()
     }
 
-    /// Relays the application configured itself (defaults and indexers), as
-    /// opposed to relays discovered from NIP-65 lists or hints. Only these
-    /// count toward relay-evidence quorums.
+    /// General-purpose relays the application configured itself, as opposed to
+    /// relays discovered from NIP-65 lists or hints. Only these count toward
+    /// relay-evidence quorums. Indexers are excluded: they only store profile,
+    /// follow and relay-list kinds, so they can never hold the evidence and
+    /// would otherwise decide quorums by refusing or answering empty.
     pub async fn trusted_relays(&self) -> HashSet<String> {
         self.relay_info
             .read()
             .await
             .iter()
-            .filter(|info| !matches!(info.source, RelaySource::Discovered))
+            .filter(|info| matches!(info.source, RelaySource::Default))
             .map(|info| info.url.clone())
             .collect()
     }
@@ -136,7 +138,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_relays_exclude_runtime_discoveries() {
+    async fn trusted_relays_exclude_runtime_discoveries_and_indexers() {
         let pool = RelayPool::new("test".into());
         pool.add_relay("wss://default.example".into(), RelaySource::Default)
             .await;
@@ -146,7 +148,7 @@ mod tests {
             .await;
         let trusted = pool.trusted_relays().await;
         assert!(trusted.contains("wss://default.example"));
-        assert!(trusted.contains("wss://indexer.example"));
+        assert!(!trusted.contains("wss://indexer.example"));
         assert!(!trusted.contains("wss://outbox.example"));
     }
 

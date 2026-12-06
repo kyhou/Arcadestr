@@ -69,6 +69,69 @@ impl RelayCoverage {
     pub fn configured(&self) -> usize {
         self.completed.len() + self.incomplete.len()
     }
+
+    /// Every distinct event seen, under the same majority rule as checkout.
+    ///
+    /// Events from relays that did not complete are still returned, so positive
+    /// evidence (such as a withdrawal) held by any relay is never dropped. A
+    /// relay that returned `limit` events or more may have truncated its reply,
+    /// so absence cannot be claimed and the evidence is refused.
+    pub fn majority_evidence(
+        self,
+        limit: Option<usize>,
+    ) -> Result<Vec<Event>, InsufficientRelayEvidence> {
+        let configured = self.configured();
+        let required =
+            CheckoutFreshnessPolicy::for_configured_relays(configured).minimum_completed_relays;
+        let completed = self.completed.len();
+        if completed < required {
+            return Err(InsufficientRelayEvidence::TooFewRelays {
+                completed,
+                configured,
+                required,
+            });
+        }
+        if limit.is_some_and(|limit| self.completed.values().any(|events| events.len() >= limit)) {
+            return Err(InsufficientRelayEvidence::Truncated);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        Ok(self
+            .completed
+            .into_values()
+            .flatten()
+            .chain(self.partial_events)
+            .filter(|event| seen.insert(event.id))
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsufficientRelayEvidence {
+    TooFewRelays {
+        completed: usize,
+        configured: usize,
+        required: usize,
+    },
+    Truncated,
+}
+
+impl std::fmt::Display for InsufficientRelayEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooFewRelays {
+                completed,
+                configured,
+                required,
+            } => write!(
+                f,
+                "only {completed} of {configured} relays answered, and {required} are needed"
+            ),
+            Self::Truncated => write!(
+                f,
+                "a relay returned too many events to be sure none are missing"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,6 +424,57 @@ mod trusted_coverage_tests {
             .custom_created_at(Timestamp::from_secs(at))
             .sign_with_keys(keys)
             .expect("listing")
+    }
+
+    #[test]
+    fn majority_evidence_tolerates_refusing_minority_but_keeps_their_events() {
+        let keys = Keys::generate();
+        let (a, b) = (listing(&keys, 10), listing(&keys, 20));
+        let coverage = RelayCoverage {
+            completed: BTreeMap::from([
+                ("wss://one".to_string(), vec![a.clone()]),
+                ("wss://two".to_string(), vec![a.clone()]),
+            ]),
+            incomplete: vec!["wss://refuses".into()],
+            partial_events: vec![b.clone()],
+        };
+        let events = coverage
+            .majority_evidence(Some(500))
+            .expect("majority answered");
+        assert_eq!(events.len(), 2, "deduplicated, and partial evidence kept");
+        assert!(events.contains(&b));
+    }
+
+    #[test]
+    fn majority_evidence_refuses_minority_empty_and_truncated_replies() {
+        let keys = Keys::generate();
+        let event = listing(&keys, 10);
+        let minority = RelayCoverage {
+            completed: BTreeMap::from([("wss://one".to_string(), vec![event.clone()])]),
+            incomplete: vec!["wss://two".into(), "wss://three".into()],
+            partial_events: Vec::new(),
+        };
+        assert_eq!(
+            minority.majority_evidence(None),
+            Err(InsufficientRelayEvidence::TooFewRelays {
+                completed: 1,
+                configured: 3,
+                required: 2
+            })
+        );
+        assert!(matches!(
+            RelayCoverage::default().majority_evidence(None),
+            Err(InsufficientRelayEvidence::TooFewRelays { required: 1, .. })
+        ));
+        let saturated = RelayCoverage {
+            completed: BTreeMap::from([("wss://one".to_string(), vec![event])]),
+            incomplete: Vec::new(),
+            partial_events: Vec::new(),
+        };
+        assert_eq!(
+            saturated.majority_evidence(Some(1)),
+            Err(InsufficientRelayEvidence::Truncated)
+        );
     }
 
     fn trusted() -> HashSet<String> {

@@ -152,6 +152,19 @@ pub enum RelayManagerError {
     InvalidRelayUrl(String, String),
 }
 
+/// Relay URLs in the same form as the client's relay keys (coverage keys).
+fn normalized_relay_urls(
+    urls: impl IntoIterator<Item = String>,
+) -> std::collections::HashSet<String> {
+    urls.into_iter()
+        .map(|url| {
+            nostr_sdk::RelayUrl::parse(&url)
+                .map(|parsed| parsed.to_string())
+                .unwrap_or(url)
+        })
+        .collect()
+}
+
 /// Normalizes relay URLs while preserving first-seen order.
 ///
 /// # Errors
@@ -670,8 +683,14 @@ impl RelayManager {
     ) -> crate::checkout_freshness::RelayCoverage {
         let mut coverage = crate::checkout_freshness::RelayCoverage::default();
         let mut queries = FuturesUnordered::new();
+        let trusted = self.trusted_relay_urls().await;
+        let indexers = normalized_relay_urls(INDEXER_RELAYS.iter().map(|url| url.to_string()));
         for (url, relay) in self.client.relays().await {
             let url = url.to_string();
+            // Indexers can't hold this evidence; querying them only adds waiting.
+            if indexers.contains(&url) && !trusted.contains(&url) {
+                continue;
+            }
             if !relay.is_connected() {
                 coverage.incomplete.push(url);
                 continue;
@@ -711,25 +730,23 @@ impl RelayManager {
             }
         }
         // Discovered relays never decide whether evidence is sufficient.
-        coverage.restricted_to(&self.trusted_relay_urls().await)
+        coverage.restricted_to(&trusted)
     }
 
-    /// URLs of relays the application chose (defaults, indexers, the built-in
-    /// discovery relays, and debug relays), normalized the same way as the
-    /// client's relay keys. Relays learned at runtime from NIP-65 lists or hints
-    /// are excluded.
+    /// URLs of the general-purpose relays the application chose (defaults, the
+    /// built-in discovery relays, and debug relays), normalized the same way as
+    /// the client's relay keys. Relays learned at runtime from NIP-65 lists or
+    /// hints, and indexers (which only store profile and relay-list kinds), are
+    /// excluded.
     pub async fn trusted_relay_urls(&self) -> std::collections::HashSet<String> {
-        self.pool
-            .trusted_relays()
-            .await
-            .into_iter()
-            .chain(DISCOVERY_RELAYS.iter().map(|url| url.to_string()))
-            .map(|url| {
-                nostr_sdk::RelayUrl::parse(&url)
-                    .map(|parsed| parsed.to_string())
-                    .unwrap_or(url)
-            })
-            .collect()
+        normalized_relay_urls(
+            self.pool.trusted_relays().await.into_iter().chain(
+                DISCOVERY_RELAYS
+                    .iter()
+                    .filter(|url| !INDEXER_RELAYS.contains(url))
+                    .map(|url| url.to_string()),
+            ),
+        )
     }
 
     /// Fetch events from a specific subset of relays.
@@ -1069,6 +1086,26 @@ mod tests {
 
         let relays = manager.get_relay_pool().await.get_relays().await;
         assert!(!relays.is_empty(), "Should have default relays");
+    }
+
+    #[tokio::test]
+    async fn evidence_relays_are_general_purpose_relays_only() {
+        let manager = RelayManager::new("test".to_string(), RelayManagerConfig::default(), None)
+            .await
+            .unwrap();
+        manager
+            .add_discovered_relay("wss://outbox.example.com".to_string())
+            .await
+            .unwrap();
+        let trusted = manager.trusted_relay_urls().await;
+        let normalized = |url: &str| normalized_relay_urls([url.to_string()]);
+        for url in DEFAULT_RELAYS {
+            assert!(trusted.is_superset(&normalized(url)), "{url} is a default");
+        }
+        for url in INDEXER_RELAYS {
+            assert!(trusted.is_disjoint(&normalized(url)), "{url} is an indexer");
+        }
+        assert!(trusted.is_disjoint(&normalized("wss://outbox.example.com")));
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use arcadestr_core::archive_inspection_contract::*;
 use arcadestr_core::nip46::AppSignerState;
 use arcadestr_core::signers::NostrSigner;
 use nostr::nips::nip19::ToBech32;
-use tauri::State;
+use tauri::{Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
 
@@ -110,7 +110,7 @@ pub async fn select_archive_build<R: tauri::Runtime>(
     let selection = match selected {
         Some(path) => Some(
             service
-                .stage_source(
+                .select_source(
                     path.into_path()
                         .map_err(|_| ArchiveSelectionError::PickerFailed)?,
                     &after,
@@ -151,16 +151,28 @@ pub async fn inspect_archive(
         .await
 }
 
+/// Prepares a picked build for publishing: copies it into staging while
+/// hashing it, then checks the copy, emitting byte progress as it goes.
 #[tauri::command]
-pub async fn hash_selected_archive(
+pub async fn hash_selected_archive<R: tauri::Runtime>(
     request: HashSelectedArchiveRequest,
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     signer_state: State<'_, Arc<tokio::sync::Mutex<AppSignerState>>>,
     service: State<'_, ArchiveSelectionService>,
 ) -> Result<HashSelectedArchiveResponse, ArchiveSelectionError> {
     let active = active_publisher(&state, &signer_state).await?;
+    let progress: crate::archive_selection::PrepareProgress =
+        Arc::new(move |progress: ArchivePrepareProgress| {
+            let _ = app.emit(ARCHIVE_PREPARE_PROGRESS_EVENT, progress);
+        });
     service
-        .hash(request, &active, account_check(&state, &signer_state))
+        .hash_with_progress(
+            request,
+            &active,
+            account_check(&state, &signer_state),
+            progress,
+        )
         .await
 }
 archive_command!(

@@ -348,6 +348,22 @@ fn durable_payload_never_restores_credentials_or_native_capabilities() {
 }
 
 #[test]
+fn drafts_may_name_picked_build_files_but_nothing_more() {
+    let picked = json!({"selections":[[1,{"selection_id":"2f9a1c34-5b6d-4e7f-8a9b-0c1d2e3f4a5b","safe_filename":"game.zip"}]]});
+    assert!(validate_draft_payload(&picked).is_ok());
+    // An operation intent still never carries one.
+    assert!(validate_durable_payload(&picked).is_err());
+    for payload in [
+        json!({"selected_build":{"selection_id":"x","sha256":"ab"}}),
+        json!({"file_path":"/private/game.zip"}),
+        json!({"private_key":"never"}),
+        json!({"server":"https://publisher:secret@operator.test"}),
+    ] {
+        assert!(validate_draft_payload(&payload).is_err());
+    }
+}
+
+#[test]
 fn reselected_archive_must_match_exact_canonical_pinned_digest() {
     let hash = "ab".repeat(32);
     assert!(verify_reselected_artifact(&hash, &hash).is_ok());

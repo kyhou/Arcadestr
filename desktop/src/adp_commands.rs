@@ -1095,13 +1095,23 @@ pub struct HashBuildFileRequest {
     pub file_path: String,
 }
 
+/// A service's public metadata plus how its fee arrangement reads to a publisher.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CheckedAdpServer {
+    #[serde(flatten)]
+    pub info: AdpServerInfo,
+    pub fee: arcadestr_core::adp_settlement::ServiceFeeOffer,
+}
+
 #[tauri::command]
 pub async fn check_adp_server(
     server_url: String,
     state: State<'_, AppState>,
-) -> Result<AdpServerInfo, String> {
+) -> Result<CheckedAdpServer, String> {
     let client = AdpClient::new(server_url, Arc::clone(&state.http_client));
-    client.well_known().await.map_err(|err| err.to_string())
+    let info = client.well_known().await.map_err(|err| err.to_string())?;
+    let fee = info.fee_offer();
+    Ok(CheckedAdpServer { info, fee })
 }
 
 #[tauri::command]
@@ -2383,23 +2393,33 @@ async fn load_publisher_terms_review(
         let author = nostr::PublicKey::from_hex(&reference.operator_pubkey)
             .map_err(|_| "Invalid terms operator")?;
         events.extend(
-            fetch_publisher_commercial_events(&manager, nostr::Filter::new().id(id)).await?,
+            // Kind and author too: some relays refuse id-only filters.
+            fetch_publisher_commercial_events(
+                &manager,
+                nostr::Filter::new()
+                    .id(id)
+                    .kind(nostr::Kind::Custom(TERMS_KIND))
+                    .author(author),
+                None,
+            )
+            .await?,
         );
         // Withdrawals use JSON content, not an indexed root tag. Query the existing
         // kind/author history; refuse saturated results rather than claiming absence.
-        let history = fetch_publisher_commercial_events(
-            &manager,
-            nostr::Filter::new()
-                .kind(nostr::Kind::Custom(TERMS_KIND))
-                .author(author)
-                .until(now)
-                .limit(513),
-        )
-        .await?;
-        if history.len() >= 512 {
-            return Err("Terms history query is incomplete; publication is blocked".into());
-        }
-        events.extend(history);
+        // 500 is the largest limit common relays accept.
+        const HISTORY_LIMIT: usize = 500;
+        events.extend(
+            fetch_publisher_commercial_events(
+                &manager,
+                nostr::Filter::new()
+                    .kind(nostr::Kind::Custom(TERMS_KIND))
+                    .author(author)
+                    .until(now)
+                    .limit(HISTORY_LIMIT),
+                Some(HISTORY_LIMIT),
+            )
+            .await?,
+        );
     }
     arcadestr_core::adp_settlement::review_publisher_terms(
         context,
@@ -2417,8 +2437,20 @@ fn publisher_terms_server(
     info: AdpServerInfo,
 ) -> Result<arcadestr_core::adp_settlement::PublisherTermsServer, String> {
     use arcadestr_core::adp_settlement::{
-        PublisherTermsServer, QUOTE_KIND, RECOVERY_KIND, SETTLEMENT_VERSION, TERMS_KIND,
+        PublisherTermsServer, ServiceFeeOffer, QUOTE_KIND, RECOVERY_KIND, SETTLEMENT_VERSION,
+        TERMS_KIND,
     };
+    match info.fee_offer() {
+        ServiceFeeOffer::NoFee { .. } => {
+            return Err(format!(
+                "{url} doesn't charge a fee, so it has no fee terms to accept"
+            ))
+        }
+        ServiceFeeOffer::Unsupported { reason } => {
+            return Err(format!("{url} can't be used for fee terms: {reason}"))
+        }
+        ServiceFeeOffer::Terms { .. } => {}
+    }
     let settlement = info
         .settlement
         .ok_or("Operator does not advertise settlement support")?;
@@ -2449,28 +2481,22 @@ fn publisher_terms_server(
     })
 }
 
+/// Terms evidence under the checkout relay policy: a majority of trusted relays
+/// must complete (EOSE). Relays that refuse the query (auth, limits, kinds) are
+/// tolerated as a minority, and events they did deliver still count, so a
+/// withdrawal seen anywhere keeps blocking publication.
 async fn fetch_publisher_commercial_events(
     manager: &arcadestr_core::relay_manager::RelayManager,
     filter: nostr::Filter,
+    limit: Option<usize>,
 ) -> Result<Vec<nostr::Event>, String> {
-    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Arc::clone(&events);
-    // Reuse the existing EOSE-aware transport. Unlike SDK aggregate fetches,
-    // incomplete selected-relay replies must not establish withdrawal absence.
     manager
-        .fetch_events_streaming(filter, 10, 10, move |_, batch| {
-            if let Ok(mut sink) = sink.lock() {
-                sink.extend(batch);
-            }
-        })
+        .fetch_relay_coverage(filter, std::time::Duration::from_secs(10))
         .await
-        .map_err(|_| {
-            "Commercial evidence query is incomplete or unavailable; retry without changing consent"
-        })?;
-    let mut events = events
-        .lock()
-        .map_err(|_| "Commercial evidence collection failed")?;
-    Ok(std::mem::take(&mut *events))
+        .majority_evidence(limit)
+        .map_err(|error| {
+            format!("Couldn't confirm the service's fee terms on your relays: {error}. Try again.")
+        })
 }
 
 async fn validate_publisher_commercial_intent(
@@ -2536,9 +2562,11 @@ async fn fetch_terms_events(
         if !operators.insert(operator.clone()) {
             return Err("listing accepts conflicting terms for one operator".into());
         }
-        ids.push(
+        ids.push((
             nostr::EventId::from_hex(event_id).map_err(|_| "invalid terms event id".to_string())?,
-        );
+            nostr::PublicKey::from_hex(operator)
+                .map_err(|_| "invalid terms operator".to_string())?,
+        ));
     }
     if ids.is_empty() {
         return Err("listing does not opt into split settlement".into());
@@ -2550,21 +2578,39 @@ async fn fetch_terms_events(
     };
     let timeout = std::time::Duration::from_secs(10);
     let mut events = Vec::new();
-    for id in ids {
-        let fetched = tokio::time::timeout(
-            timeout,
-            relay_client.fetch_events(nostr::Filter::new().id(id), timeout),
-        )
-        .await
-        .map_err(|_| "terms lookup timed out".to_string())?
-        .map_err(|error| error.to_string())?;
-        let event = fetched
-            .into_iter()
-            .find(|event| event.id == id)
-            .ok_or_else(|| format!("accepted terms event {id} is unavailable"))?;
+    for (id, operator) in ids {
+        // The id commits to the content, so one relay holding the signed event
+        // is enough; no quorum is needed. Kind and author keep strict relays
+        // from refusing an id-only filter.
+        let filter = nostr::Filter::new()
+            .id(id)
+            .kind(nostr::Kind::Custom(
+                arcadestr_core::adp_settlement::TERMS_KIND,
+            ))
+            .author(operator);
+        let fetched = tokio::time::timeout(timeout, relay_client.fetch_events(filter, timeout))
+            .await
+            .map_err(|_| "Couldn't find this game's fee terms on your relays in time. Try again.")?
+            .map_err(|error| format!("Couldn't look up this game's fee terms: {error}"))?;
+        let event = select_terms_event(fetched, id, operator)
+            .ok_or("This game's fee terms aren't available on your relays. Try again later.")?;
         events.push(event);
     }
     Ok(events)
+}
+
+/// The exact, correctly signed terms event, regardless of what a relay sent.
+fn select_terms_event(
+    candidates: impl IntoIterator<Item = nostr::Event>,
+    id: nostr::EventId,
+    operator: nostr::PublicKey,
+) -> Option<nostr::Event> {
+    candidates.into_iter().find(|event| {
+        event.id == id
+            && event.pubkey == operator
+            && event.kind == nostr::Kind::Custom(arcadestr_core::adp_settlement::TERMS_KIND)
+            && event.verify().is_ok()
+    })
 }
 
 #[tauri::command]
@@ -5092,7 +5138,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 return Err("version is required for fulfillment".to_string().into());
             }
 
-            verify_leased_digests(leases).await?;
+            verify_leased_unchanged(leases).await?;
         }
         FulfillmentMode::Delegate => {
             if request.servers.is_empty() {
@@ -5110,7 +5156,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 return Err("version is required for fulfillment".to_string().into());
             }
 
-            verify_leased_digests(leases).await?;
+            verify_leased_unchanged(leases).await?;
 
             if should_provision {
                 for plan in &operator_plans {
@@ -5385,6 +5431,8 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
     })
     .map_err(PublishAdpListingError::from)?;
     ensure_publish_account_current(&state, signer_state.inner(), developer_pubkey, session).await?;
+    // The one full re-hash of each staged build in a publication: the
+    // listing signed next commits to these digests.
     verify_leased_digests(leases).await?;
     let predecessor = authoritative_edit.as_ref().map(|(event, _)| event);
     ensure_listing_revision_current(&state, &game.to_coordinate_string(), predecessor).await?;
@@ -5750,6 +5798,18 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
         uploads,
         store_page: store_page_result,
     })
+}
+
+/// Fails fast if a staged build was removed or rewritten, without reading it.
+async fn verify_leased_unchanged(leases: &[LeasedArtifact]) -> Result<(), PublishAdpListingError> {
+    for leased in leases {
+        leased
+            .lease
+            .verify_unchanged()
+            .await
+            .map_err(|error| PublishAdpListingError::Archive { error })?;
+    }
+    Ok(())
 }
 
 async fn verify_leased_digests(leases: &[LeasedArtifact]) -> Result<(), PublishAdpListingError> {
@@ -6233,6 +6293,49 @@ fn now_unix_i64() -> Result<i64, String> {
 mod tests {
     include!("publisher_lifecycle_tests.rs");
     use super::*;
+
+    #[test]
+    fn buyer_terms_lookup_keeps_only_the_exact_signed_operator_event() {
+        use arcadestr_core::adp_settlement::TERMS_KIND;
+        let operator = nostr::Keys::generate();
+        let other = nostr::Keys::generate();
+        let terms = |keys: &nostr::Keys, kind: u16| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(kind), "{\"terms\":true}")
+                .sign_with_keys(keys)
+                .expect("terms")
+        };
+        let genuine = terms(&operator, TERMS_KIND);
+        let mut tampered = serde_json::to_value(&genuine).expect("json");
+        tampered["content"] = serde_json::json!("{\"terms\":false}");
+        let tampered: nostr::Event = serde_json::from_value(tampered).expect("event");
+        let wrong_author = terms(&other, TERMS_KIND);
+        let wrong_kind = terms(&operator, 1);
+        let id = genuine.id;
+        let key = operator.public_key();
+
+        assert_eq!(
+            select_terms_event(
+                [
+                    tampered.clone(),
+                    wrong_author.clone(),
+                    wrong_kind.clone(),
+                    genuine.clone()
+                ],
+                id,
+                key
+            ),
+            Some(genuine)
+        );
+        assert_eq!(select_terms_event([tampered], id, key), None);
+        assert_eq!(
+            select_terms_event([wrong_author.clone()], wrong_author.id, key),
+            None
+        );
+        assert_eq!(
+            select_terms_event([wrong_kind.clone()], wrong_kind.id, key),
+            None
+        );
+    }
 
     #[test]
     fn publisher_commercial_capabilities_reject_missing_incompatible_and_wrong_identity_metadata() {
@@ -9070,7 +9173,7 @@ mod tests {
                 http_client,
             })
             .manage(Arc::new(AsyncMutex::new(AppSignerState::new())))
-            .manage(ArchiveSelectionService::new().expect("archive selection service"))
+            .manage(ArchiveSelectionService::new(None).expect("archive selection service"))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock Tauri app should build")
     }
@@ -10016,7 +10119,7 @@ mod tests {
         let signer_state = app.state::<Arc<AsyncMutex<AppSignerState>>>();
         let archive_service = app.state::<ArchiveSelectionService>();
         let selection = archive_service
-            .stage_source(
+            .select_source(
                 file_path,
                 &expected_publisher_npub,
                 crate::archive_commands::account_check(&app_state, &signer_state),

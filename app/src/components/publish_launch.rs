@@ -821,8 +821,14 @@ pub(super) fn build_label(build: &BuildState) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReviewArtifact {
-    Selected { filename: String, digest: String },
-    Existing { digest: String },
+    /// A newly picked file; its digest exists once publishing has staged it.
+    Selected {
+        filename: String,
+        digest: Option<String>,
+    },
+    Existing {
+        digest: String,
+    },
     None,
 }
 
@@ -845,11 +851,14 @@ fn review_artifact(build: &BuildState) -> ReviewArtifact {
     archive
         .selection
         .as_ref()
-        .zip(archive.selected_build.as_ref())
-        .filter(|(selection, selected)| selection.selection_id == selected.selection_id)
-        .map(|(selection, selected)| ReviewArtifact::Selected {
+        .filter(|_| archive.file_ready())
+        .map(|selection| ReviewArtifact::Selected {
             filename: selection.safe_filename.as_str().to_string(),
-            digest: selected.sha256.as_str().to_string(),
+            digest: archive
+                .selected_build
+                .as_ref()
+                .filter(|selected| selected.selection_id == selection.selection_id)
+                .map(|selected| selected.sha256.as_str().to_string()),
         })
         .or_else(|| {
             build
@@ -1976,7 +1985,8 @@ pub(super) fn PublishLaunchReview(
                         view! { <ul>{review.builds.into_iter().map(|build| {
                             let format = build.format.as_ref().map(package_format_label).unwrap_or("unknown format");
                             let file = match build.artifact {
-                                ReviewArtifact::Selected { filename, digest } => format!("new file {filename} (SHA-256 {digest})"),
+                                ReviewArtifact::Selected { filename, digest: Some(digest) } => format!("new file {filename} (SHA-256 {digest})"),
+                                ReviewArtifact::Selected { filename, digest: None } => format!("new file {filename} (checked and hashed when you publish)"),
                                 ReviewArtifact::Existing { digest } => format!("current file kept (SHA-256 {digest})"),
                                 ReviewArtifact::None => "no file selected".to_string(),
                             };
