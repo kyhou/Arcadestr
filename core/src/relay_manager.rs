@@ -17,6 +17,19 @@ use tokio::sync::RwLock;
 use tokio::time::{sleep, timeout, Duration};
 use tracing::{debug, error, info, warn};
 
+/// Extra time an SDK fetch gets past its own deadline before it counts as hung.
+const FETCH_HANG_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a best-effort fetch waits with no relay finishing before it stops.
+const BEST_EFFORT_INACTIVITY: Duration = Duration::from_secs(3);
+
+/// Outer deadline for a relay fetch whose own deadline is `sdk_deadline`. It
+/// must outlast the inner deadline so the fetch's partial results win the
+/// race; an outer timer of the same length discards them as a timeout.
+pub fn fetch_hang_guard(sdk_deadline: Duration) -> Duration {
+    sdk_deadline.saturating_add(FETCH_HANG_GRACE)
+}
+
 /// Fetch completion requires an explicit EOSE for this subscription. Even the
 /// SDK's per-relay fetch helper can end with Ok(empty) when its activity channel
 /// closes on timeout/disconnect, so consume relay notifications directly.
@@ -382,8 +395,16 @@ impl RelayManager {
 
     /// Poll until connections are ready (non-blocking with timeout)
     pub async fn wait_for_connections(&self) -> Result<(), RelayManagerError> {
+        self.wait_for_connections_for(Duration::from_millis(
+            self.config.connection_poll_timeout_ms,
+        ))
+        .await
+    }
+
+    /// `wait_for_connections`, but giving up after `max_wait` and proceeding
+    /// with whatever relays are connected by then.
+    async fn wait_for_connections_for(&self, max_wait: Duration) -> Result<(), RelayManagerError> {
         let poll_duration = Duration::from_millis(self.config.connection_poll_interval_ms);
-        let max_wait = Duration::from_millis(self.config.connection_poll_timeout_ms);
         let start = std::time::Instant::now();
         let mut connected_count_aux = 0;
 
@@ -405,7 +426,8 @@ impl RelayManager {
                 }
             }
 
-            if start.elapsed() > max_wait {
+            let elapsed = start.elapsed();
+            if elapsed >= max_wait {
                 // Timeout - proceed with what we have
                 warn!(
                     "Connection timeout, proceeding with {} connected relays",
@@ -414,39 +436,14 @@ impl RelayManager {
                 return Ok(());
             }
 
-            sleep(poll_duration).await;
+            sleep(poll_duration.min(max_wait - elapsed)).await;
         }
     }
 
     /// Fetch events from all connected relays
     pub async fn fetch_events(&self, filter: Filter) -> Result<Vec<Event>, RelayManagerError> {
-        // Ensure we have connections
-        self.wait_for_connections().await?;
-
-        let timeout_duration = Duration::from_secs(self.config.query_timeout_secs);
-
-        match timeout(
-            timeout_duration,
-            self.client.fetch_events(filter, timeout_duration),
-        )
-        .await
-        {
-            Ok(Ok(events)) => {
-                debug!("Fetched {} events", events.len());
-                Ok(events.into_iter().collect())
-            }
-            Ok(Err(e)) => {
-                error!("Failed to fetch events: {}", e);
-                Err(RelayManagerError::Connection(format!(
-                    "Fetch failed: {}",
-                    e
-                )))
-            }
-            Err(_) => {
-                warn!("Query timeout after {}s", self.config.query_timeout_secs);
-                Err(RelayManagerError::QueryTimeout)
-            }
-        }
+        self.fetch_events_with_timeout(filter, self.config.query_timeout_secs)
+            .await
     }
 
     /// Fetch events using best-effort relay streaming.
@@ -472,6 +469,41 @@ impl RelayManager {
         &self,
         filter: Filter,
     ) -> Result<Vec<Event>, RelayManagerError> {
+        self.collect_best_effort(
+            filter,
+            Duration::from_secs(self.config.query_timeout_secs),
+            BEST_EFFORT_INACTIVITY,
+        )
+        .await
+    }
+
+    /// Best-effort fetch that finishes within `budget`, connection wait
+    /// included, and returns the events relays delivered by then. Relays still
+    /// silent when the budget runs out are dropped from this query; their
+    /// absence never discards what faster relays sent.
+    ///
+    /// Use this instead of wrapping a fetch in an outer timer: cancelling the
+    /// fetch from outside throws away everything it had collected.
+    pub async fn fetch_events_best_effort_within(
+        &self,
+        filter: Filter,
+        budget: Duration,
+    ) -> Result<Vec<Event>, RelayManagerError> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let connection_wait =
+            Duration::from_millis(self.config.connection_poll_timeout_ms).min(budget);
+        self.wait_for_connections_for(connection_wait).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        self.collect_best_effort(filter, remaining, BEST_EFFORT_INACTIVITY.min(remaining))
+            .await
+    }
+
+    async fn collect_best_effort(
+        &self,
+        filter: Filter,
+        relay_deadline: Duration,
+        inactivity: Duration,
+    ) -> Result<Vec<Event>, RelayManagerError> {
         let collected: Arc<std::sync::Mutex<Vec<Event>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&collected);
@@ -479,22 +511,20 @@ impl RelayManager {
         let response_seen = Arc::clone(&relay_responded);
 
         let result = self
-            .fetch_events_streaming(
+            .stream_relay_queries(
                 filter,
-                self.config.query_timeout_secs,
-                3,
+                relay_deadline,
+                inactivity,
                 move |_relay_url, events| {
                     response_seen.store(true, Ordering::Relaxed);
-                    let mut guard = sink.lock().expect("best_effort_events mutex poisoned");
-                    guard.extend(events);
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.extend(events);
+                    }
                 },
             )
             .await;
 
-        let events = collected
-            .lock()
-            .expect("best_effort_events mutex poisoned")
-            .clone();
+        let events = std::mem::take(&mut *collected.lock().map_err(|_| RelayManagerError::Lock)?);
 
         if relay_responded.load(Ordering::Relaxed) {
             Ok(events)
@@ -525,8 +555,12 @@ impl RelayManager {
 
         let timeout_duration = Duration::from_secs(timeout_secs);
 
+        // The SDK owns the deadline: when it expires it returns every event
+        // relays delivered so far, even if a slow relay never sent EOSE. An
+        // outer timer of the same length raced it and discarded those events
+        // as `QueryTimeout`, so the guard only catches a hung SDK call.
         match timeout(
-            timeout_duration,
+            fetch_hang_guard(timeout_duration),
             self.client.fetch_events(filter, timeout_duration),
         )
         .await
@@ -569,6 +603,25 @@ impl RelayManager {
         filter: Filter,
         timeout_secs: u64,
         inactivity_timeout_secs: u64,
+        on_events: F,
+    ) -> Result<usize, RelayManagerError>
+    where
+        F: FnMut(String, Vec<Event>) + Send + 'static,
+    {
+        self.stream_relay_queries(
+            filter,
+            Duration::from_secs(timeout_secs),
+            Duration::from_secs(inactivity_timeout_secs),
+            on_events,
+        )
+        .await
+    }
+
+    async fn stream_relay_queries<F>(
+        &self,
+        filter: Filter,
+        timeout_duration: Duration,
+        inactivity_duration: Duration,
         mut on_events: F,
     ) -> Result<usize, RelayManagerError>
     where
@@ -589,8 +642,6 @@ impl RelayManager {
         }
 
         let filter = Arc::new(filter);
-        let timeout_duration = Duration::from_secs(timeout_secs);
-        let inactivity_duration = Duration::from_secs(inactivity_timeout_secs);
 
         // Own the futures directly: dropping the collection on inactivity cancels
         // all outstanding work, rather than detaching spawned JoinHandles.
@@ -785,8 +836,9 @@ impl RelayManager {
             ));
         }
 
+        // Same single-deadline rule as `fetch_events_with_timeout`.
         match timeout(
-            timeout_duration,
+            fetch_hang_guard(timeout_duration),
             self.client
                 .fetch_events_from(urls, filter, timeout_duration),
         )
@@ -1077,6 +1129,15 @@ fn _assert_send_sync() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_hang_guard_outlasts_the_sdk_deadline() {
+        for secs in [0, 1, 10, 30] {
+            let sdk_deadline = Duration::from_secs(secs);
+            assert!(fetch_hang_guard(sdk_deadline) > sdk_deadline);
+        }
+        assert_eq!(fetch_hang_guard(Duration::MAX), Duration::MAX);
+    }
 
     #[tokio::test]
     async fn test_relay_manager_initializes_with_defaults() {

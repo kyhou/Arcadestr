@@ -2588,10 +2588,15 @@ async fn fetch_terms_events(
                 arcadestr_core::adp_settlement::TERMS_KIND,
             ))
             .author(operator);
-        let fetched = tokio::time::timeout(timeout, relay_client.fetch_events(filter, timeout))
-            .await
-            .map_err(|_| "Couldn't find this game's fee terms on your relays in time. Try again.")?
-            .map_err(|error| format!("Couldn't look up this game's fee terms: {error}"))?;
+        // The SDK's own deadline returns what relays delivered; the outer
+        // timer must outlast it or a slow relay discards the found terms.
+        let fetched = tokio::time::timeout(
+            arcadestr_core::relay_manager::fetch_hang_guard(timeout),
+            relay_client.fetch_events(filter, timeout),
+        )
+        .await
+        .map_err(|_| "Couldn't find this game's fee terms on your relays in time. Try again.")?
+        .map_err(|error| format!("Couldn't look up this game's fee terms: {error}"))?;
         let event = select_terms_event(fetched, id, operator)
             .ok_or("This game's fee terms aren't available on your relays. Try again later.")?;
         events.push(event);
@@ -3876,9 +3881,12 @@ async fn prefer_publisher_relays(state: &State<'_, AppState>, publisher: nostr::
         return;
     };
     let client = { state.nostr.lock().await.clone() };
+    // The fetch owns the 3 s budget and returns what relays delivered by then;
+    // the outer timer only catches a hung call.
+    let budget = std::time::Duration::from_secs(3);
     let lookup = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        client.fetch_relay_list(&npub),
+        arcadestr_core::relay_manager::fetch_hang_guard(budget),
+        client.fetch_relay_list_within(&npub, budget),
     )
     .await;
     let Ok(Ok(relay_list)) = lookup else {

@@ -4,6 +4,7 @@
 
 use crate::nostr::{parse_relay_list_from_event, NostrClient, KIND_FOLLOW_LIST, KIND_RELAY_LIST};
 use crate::relay_cache::RelayCache;
+use crate::relay_manager::fetch_hang_guard;
 use crate::social_graph::SocialGraphDb;
 use futures::stream::{FuturesUnordered, StreamExt};
 use nostr_sdk::{Event, Filter, Kind};
@@ -290,7 +291,7 @@ impl ExtendedNetworkRepository {
         let mut connected_relays = 0;
 
         match timeout(
-            timeout_duration,
+            fetch_hang_guard(timeout_duration),
             nostr_client.fetch_from_connected_best_effort(relay_list_filter),
         )
         .await
@@ -666,7 +667,7 @@ impl ExtendedNetworkRepository {
         (
             batch_idx,
             timeout(
-                timeout_duration,
+                fetch_hang_guard(timeout_duration),
                 nostr_client.fetch_from_connected_best_effort(follow_list_filter),
             )
             .await,
@@ -726,7 +727,7 @@ impl ExtendedNetworkRepository {
             let timeout_duration = Duration::from_secs(RELAY_LIST_TIMEOUT_SECS);
 
             match timeout(
-                timeout_duration,
+                fetch_hang_guard(timeout_duration),
                 nostr_client.fetch_from_connected_best_effort(filter),
             )
             .await

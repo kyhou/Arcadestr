@@ -188,6 +188,61 @@ async fn inactivity_timeout_retains_completed_relay_results() {
     assert_eq!(*received.lock().expect("received"), vec![event]);
 }
 
+// A budgeted fetch must end on its own when the budget runs out and return
+// what the fast relays sent, rather than be cancelled from outside and lose it.
+#[tokio::test]
+async fn budgeted_fetch_keeps_fast_relay_events_when_a_relay_never_finishes() {
+    let event = EventBuilder::new(Kind::TextNote, "fast relay")
+        .sign_with_keys(&Keys::generate())
+        .expect("signed event");
+    let good = LocalRelay::start(Reply::Events(vec![event.clone()])).await;
+    let silent = LocalRelay::start(Reply::Silent).await;
+    let manager = manager(&[&good, &silent]).await;
+    let budget = std::time::Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let events = tokio::time::timeout(
+        arcadestr_core::relay_manager::fetch_hang_guard(budget),
+        manager.fetch_events_best_effort_within(Filter::new(), budget),
+    )
+    .await
+    .expect("fetch ends within its budget, before the hang guard")
+    .expect("partial coverage is a result");
+    assert_eq!(events, vec![event]);
+    assert!(started.elapsed() < budget + std::time::Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn budgeted_fetch_keeps_events_from_a_relay_that_then_went_silent() {
+    let event = EventBuilder::new(Kind::TextNote, "then silent")
+        .sign_with_keys(&Keys::generate())
+        .expect("signed event");
+    let slow = LocalRelay::start(Reply::EventsThenSilent(vec![event.clone()])).await;
+    let manager = manager(&[&slow]).await;
+    let events = manager
+        .fetch_events_best_effort_within(Filter::new(), std::time::Duration::from_secs(1))
+        .await
+        .expect("delivered events are a result");
+    assert_eq!(events, vec![event]);
+}
+
+#[tokio::test]
+async fn budgeted_fetch_with_no_relay_answering_is_failure_not_empty() {
+    let silent = LocalRelay::start(Reply::Silent).await;
+    let manager = manager(&[&silent]).await;
+    let result = manager
+        .fetch_events_best_effort_within(Filter::new(), std::time::Duration::from_secs(1))
+        .await;
+    assert!(matches!(
+        result,
+        Err(RelayManagerError::FetchIncomplete {
+            succeeded: 0,
+            timed_out: 1,
+            failed: 0,
+            events: 0
+        })
+    ));
+}
+
 fn listing_event(d: &str) -> nostr_sdk::Event {
     EventBuilder::new(Kind::Custom(30402), "A game")
         .tags([

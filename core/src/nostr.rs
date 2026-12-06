@@ -1338,6 +1338,24 @@ impl NostrClient {
     /// Fetch Kind 10002 (relay list metadata) for a pubkey
     /// Uses unified relay pool through RelayManager
     pub async fn fetch_relay_list(&self, npub: &str) -> Result<CachedRelayList, NostrError> {
+        self.fetch_relay_list_bounded(npub, None).await
+    }
+
+    /// `fetch_relay_list` that finishes within `budget`, keeping whatever
+    /// relays delivered by then instead of failing on the slowest one.
+    pub async fn fetch_relay_list_within(
+        &self,
+        npub: &str,
+        budget: std::time::Duration,
+    ) -> Result<CachedRelayList, NostrError> {
+        self.fetch_relay_list_bounded(npub, Some(budget)).await
+    }
+
+    async fn fetch_relay_list_bounded(
+        &self,
+        npub: &str,
+        budget: Option<std::time::Duration>,
+    ) -> Result<CachedRelayList, NostrError> {
         if self.blocked_discovery_relays().await.is_some() {
             return Err(NostrError::RelayError(
                 "relay discovery is blocked by debug relay configuration".to_string(),
@@ -1355,9 +1373,15 @@ impl NostrClient {
         // Query through relay manager using best-effort streaming.
         let events = {
             let manager = { self.relay_manager.lock().await.clone() };
-            manager
-                .fetch_events_best_effort(filter)
-                .await
+            let fetched = match budget {
+                Some(budget) => {
+                    manager
+                        .fetch_events_best_effort_within(filter, budget)
+                        .await
+                }
+                None => manager.fetch_events_best_effort(filter).await,
+            };
+            fetched
                 .map_err(|e| NostrError::RelayError(format!("Failed to fetch relay list: {}", e)))?
         };
 
@@ -1390,9 +1414,11 @@ impl NostrClient {
 
     /// Fetch the newest verified Kind 10063 (BUD-03 Blossom server list) for a pubkey.
     /// Returns `Ok(None)` when the relays returned no list for that author.
+    /// Finishes within `budget`, keeping whatever relays delivered by then.
     pub async fn fetch_blossom_server_list(
         &self,
         pubkey: PublicKey,
+        budget: std::time::Duration,
     ) -> Result<Option<Event>, NostrError> {
         if self.blocked_discovery_relays().await.is_some() {
             return Err(NostrError::RelayError(
@@ -1405,7 +1431,7 @@ impl NostrClient {
         let events = {
             let manager = { self.relay_manager.lock().await.clone() };
             manager
-                .fetch_events_best_effort(filter)
+                .fetch_events_best_effort_within(filter, budget)
                 .await
                 .map_err(|e| {
                     NostrError::RelayError(format!("Failed to fetch Blossom server list: {}", e))

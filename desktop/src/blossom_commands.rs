@@ -1473,9 +1473,11 @@ pub async fn import_blossom_server_list(
     }
 
     let client = { app_state.nostr.lock().await.clone() };
+    // The fetch owns the budget and returns what relays delivered by then; the
+    // outer timer only catches a hung call.
     let lookup = tokio::time::timeout(
-        SERVER_LIST_FETCH_TIMEOUT,
-        client.fetch_blossom_server_list(publisher),
+        arcadestr_core::relay_manager::fetch_hang_guard(SERVER_LIST_FETCH_TIMEOUT),
+        client.fetch_blossom_server_list(publisher, SERVER_LIST_FETCH_TIMEOUT),
     )
     .await;
     let event = match lookup {
