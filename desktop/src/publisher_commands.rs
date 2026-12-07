@@ -581,7 +581,11 @@ async fn resume_publisher_operation_inner<R: tauri::Runtime>(
             .map(|s| serde_json::from_value::<Event>(s.intent.clone()))
             .transpose()
             .map_err(|_| message("Invalid retained listing"))?;
-        let current = crate::adp_commands::recovery_current_listing(&state, &coordinate).await?;
+        // A listing found is there even when some relays were silent. Not
+        // finding one only matters for edits; a first publish's identity is
+        // re-checked against relays and this device's records by the pipeline.
+        let (current, complete) =
+            crate::adp_commands::recovery_current_listing(&state, &coordinate).await?;
         if let Some(current) = current {
             if signed_listing
                 .as_ref()
@@ -595,9 +599,11 @@ async fn resume_publisher_operation_inner<R: tauri::Runtime>(
                 return Err(message("Listing changed after the retained operation; review the new revision instead of replaying old metadata"));
             }
         } else if intent.existing_event_id.is_some() {
-            return Err(message(
-                "Original listing revision is unavailable; recovery remains pending",
-            ));
+            return Err(message(if complete {
+                "Original listing revision is unavailable; recovery remains pending"
+            } else {
+                "The game page being edited wasn't found on the relays that answered; nothing was sent. Try again when more relays are reachable"
+            }));
         }
         session.ensure_current()?;
         return crate::adp_commands::publish_adp_listing_pipeline(

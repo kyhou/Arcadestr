@@ -1000,8 +1000,13 @@ pub(crate) async fn retry_store_page_pointer_sync_recoverable(
                 serde_json::from_value(step.intent).map_err(|_| "Invalid retained pointer")?;
             let coordinate =
                 listing_coordinate(&event).map_err(|_| "Invalid pointer coordinate")?;
-            let current =
+            let (current, complete) =
                 crate::adp_commands::recovery_current_listing(&state, &coordinate).await?;
+            if !complete {
+                return Err(
+                    "Recovery lookup is incomplete; no external action was retried".to_string(),
+                );
+            }
             if current
                 .as_ref()
                 .is_some_and(|current| current.id == event.id)

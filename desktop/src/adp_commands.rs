@@ -340,31 +340,117 @@ enum CoordinateOccupancy {
 /// resolving to that game's fulfillment key, which looks healthy while the
 /// published listing is overwritten.
 ///
-/// Only confirmed absence permits a resume. Before anything external has
-/// happened, minting a fresh identity is safe, so incomplete relay coverage
-/// falls back to it rather than guessing. Once the operation has `committed`
-/// steps under this identity (a provisioned key, a published authorization),
-/// a fresh identity would orphan them and publish a second game, so the
-/// resume waits for relays that can answer instead.
+/// Refusal shown when a game is published again while an earlier publish
+/// of it is unfinished.
+const UNFINISHED_PUBLISH_EXISTS: &str =
+    "An earlier publish of this game didn't finish. Nothing new was sent. Finish or discard it under \
+     Your games first; your changes stay in the draft.";
+
+/// Whether an unfinished game publish of `publisher` targets game `d_tag`,
+/// judged by the game its steps set up rather than a provisional record.
+async fn has_unfinished_publish(
+    repo: &arcadestr_core::publisher_recovery::repository::PublisherRepository,
+    publisher: &str,
+    d_tag: &str,
+) -> Result<bool, String> {
+    for operation in repo.operations(publisher).await? {
+        if operation.kind != "listing" || operation.state != "incomplete" {
+            continue;
+        }
+        let steps = repo.steps(publisher, &operation.operation_id).await?;
+        let coordinate =
+            crate::publisher_commands::effective_listing_coordinate(publisher, &operation, &steps)
+                .unwrap_or_else(|_| operation.coordinate.clone());
+        if arcadestr_core::publisher_recovery::listing_d_tag(publisher, &coordinate) == Some(d_tag)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What this device's own publish records say about a pending identifier.
+///
+/// The identifier is a UUID this app minted, so a game page can only exist
+/// under it if one of this device's publishes signed one. The records are
+/// therefore what settles an identity the relays only partly answered for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalClaim {
+    /// No publish set anything up under it.
+    Unclaimed,
+    /// Publishes set it up (a provisioned key, a published authorization),
+    /// and no publish other than the current one signed a game page for it.
+    Committed,
+    /// Another publish signed a game page for it, which may be live on a
+    /// relay that didn't answer.
+    PageSignedElsewhere,
+}
+
+/// Only confirmed absence of a listing lets a fresh publish take the
+/// identity without further evidence. Before anything external has happened
+/// minting a fresh identity is safe, so incomplete relay coverage falls back
+/// to it. Once publishes have set things up under this identity, a fresh one
+/// would orphan them and publish a second game; the local records then show
+/// whether a page could exist where relays were silent.
 fn pending_d_tag_to_resume(
     pending_d_tag: &str,
     occupancy: CoordinateOccupancy,
-    committed: bool,
+    claim: LocalClaim,
 ) -> Result<Option<String>, String> {
-    match occupancy {
-        CoordinateOccupancy::ConfirmedAbsent => Ok(Some(pending_d_tag.to_string())),
-        CoordinateOccupancy::Occupied => Err(RESUMED_COORDINATE_IS_LIVE.to_string()),
-        CoordinateOccupancy::Indeterminate if committed => {
+    match (occupancy, claim) {
+        (CoordinateOccupancy::ConfirmedAbsent, _) => Ok(Some(pending_d_tag.to_string())),
+        (CoordinateOccupancy::Occupied, _) => Err(RESUMED_COORDINATE_IS_LIVE.to_string()),
+        (CoordinateOccupancy::Indeterminate, LocalClaim::Unclaimed) => Ok(None),
+        (CoordinateOccupancy::Indeterminate, LocalClaim::Committed) => {
+            Ok(Some(pending_d_tag.to_string()))
+        }
+        (CoordinateOccupancy::Indeterminate, LocalClaim::PageSignedElsewhere) => {
             Err(RESUMED_COORDINATE_UNCONFIRMED.to_string())
         }
-        CoordinateOccupancy::Indeterminate => Ok(None),
     }
 }
 
-/// Refusal shown when a resume can't confirm its identity is still free.
+/// Refusal shown when a page another publish signed may be live where
+/// relays were silent.
 const RESUMED_COORDINATE_UNCONFIRMED: &str =
-    "not every relay answered, so it couldn't be confirmed that this game's identifier is still free; \
-     nothing new was sent. Try again when your relays are reachable";
+    "another publish of this game signed its game page, and not every relay answered, so it couldn't be \
+     confirmed whether that page is live; nothing new was sent. Try again when more relays are reachable";
+
+/// What the publish records of `publisher` say about game `d_tag`.
+/// `current` is the operation doing the asking; its own signed page is the
+/// one it will re-send, not a competing one.
+async fn local_claim(
+    repo: &arcadestr_core::publisher_recovery::repository::PublisherRepository,
+    publisher: &str,
+    current: Option<&str>,
+    d_tag: &str,
+) -> Result<LocalClaim, String> {
+    use arcadestr_core::publisher_recovery::{
+        listing_d_tag, retained_game_identity, signs_game_page,
+    };
+    let mut claim = LocalClaim::Unclaimed;
+    for operation in repo.operations(publisher).await? {
+        if operation.kind != "listing" {
+            continue;
+        }
+        let steps = repo.steps(publisher, &operation.operation_id).await?;
+        // Unreadable evidence falls back to the recorded coordinate, so a
+        // broken record still counts against the identity it names.
+        let named = match retained_game_identity(publisher, &steps) {
+            Ok(Some(named)) => Some(named),
+            Ok(None) => None,
+            Err(_) => listing_d_tag(publisher, &operation.coordinate).map(str::to_owned),
+        };
+        if named.as_deref() != Some(d_tag) {
+            continue;
+        }
+        if current != Some(operation.operation_id.as_str()) && steps.iter().any(signs_game_page) {
+            return Ok(LocalClaim::PageSignedElsewhere);
+        }
+        claim = LocalClaim::Committed;
+    }
+    Ok(claim)
+}
 
 /// One relay query for a coordinate, together with how completely it was
 /// answered.
@@ -433,7 +519,7 @@ async fn query_coordinate(
     let answered = Arc::new(Mutex::new(HashSet::new()));
     let events_sink = Arc::clone(&collected);
     let answered_sink = Arc::clone(&answered);
-    manager
+    match manager
         .fetch_events_streaming(
             nostr::Filter::new()
                 .kind(nostr::Kind::Custom(30402))
@@ -453,7 +539,12 @@ async fn query_coordinate(
             },
         )
         .await
-        .map_err(|error| format!("coordinate query failed: {error}"))?;
+    {
+        // Relays that failed or timed out never reached `answered`, so they
+        // are counted as silent below; what the others delivered still counts.
+        Ok(_) | Err(arcadestr_core::relay_manager::RelayManagerError::FetchIncomplete { .. }) => {}
+        Err(error) => return Err(format!("coordinate query failed: {error}")),
+    }
 
     let answered = answered
         .lock()
@@ -477,7 +568,6 @@ async fn resumable_pending_d_tag(
     state: &State<'_, AppState>,
     developer_pubkey: nostr::PublicKey,
     pending_d_tag: Option<&str>,
-    committed: bool,
 ) -> Result<Option<String>, String> {
     let Some(pending) = pending_d_tag.filter(|value| !value.is_empty()) else {
         return Ok(None);
@@ -490,7 +580,18 @@ async fn resumable_pending_d_tag(
         pending,
         query_coordinate(state, developer_pubkey, pending).await,
     );
-    pending_d_tag_to_resume(pending, occupancy, committed)
+    let repo = arcadestr_core::publisher_recovery::repository::PublisherRepository::new(
+        state.database.pool().clone(),
+    );
+    let current = crate::publisher_commands::journal().map(|journal| journal.operation_id);
+    let claim = local_claim(
+        &repo,
+        &developer_pubkey.to_hex(),
+        current.as_deref(),
+        pending,
+    )
+    .await?;
+    pending_d_tag_to_resume(pending, occupancy, claim)
 }
 
 /// Identity for a replacement edit. The authoritative value comes from the
@@ -3999,10 +4100,13 @@ fn select_replaceable_event(
     })
 }
 
+/// The newest listing relays hold at `coordinate`, and whether every
+/// connected relay answered. An incomplete answer is still evidence: a
+/// listing found is there, but absence only covers the relays that replied.
 pub(crate) async fn recovery_current_listing(
     state: &State<'_, AppState>,
     coordinate: &str,
-) -> Result<Option<nostr::Event>, String> {
+) -> Result<(Option<nostr::Event>, bool), String> {
     let mut parts = coordinate.splitn(3, ':');
     if parts.next() != Some("30402") {
         return Err("Invalid listing coordinate".into());
@@ -4011,17 +4115,14 @@ pub(crate) async fn recovery_current_listing(
         .map_err(|_| "Invalid publisher")?;
     let d = parts.next().ok_or("Missing identifier")?;
     let query = query_coordinate(state, publisher, d).await?;
-    if query.silent_relays != 0 {
-        return Err("Recovery lookup is incomplete; no external action was retried".into());
-    }
-    Ok(select_replaceable_event(query.events.into_iter().filter(
-        |event| {
-            event.verify().is_ok()
-                && event.pubkey == publisher
-                && event.kind.as_u16() == 30402
-                && listing_event_d_tag(event) == Some(d)
-        },
-    )))
+    let complete = query.silent_relays == 0;
+    let current = select_replaceable_event(query.events.into_iter().filter(|event| {
+        event.verify().is_ok()
+            && event.pubkey == publisher
+            && event.kind.as_u16() == 30402
+            && listing_event_d_tag(event) == Some(d)
+    }));
+    Ok((current, complete))
 }
 
 async fn persist_purchase_confirmation(
@@ -4513,6 +4614,19 @@ pub(crate) async fn publish_adp_listing_pipeline<R: tauri::Runtime>(
         allow_uncertain,
     };
     if !resume {
+        // One unfinished publish per game: a second would set the game up
+        // again, or under a fresh identity, instead of finishing the first.
+        let target = request
+            .existing_d_tag
+            .as_deref()
+            .or(request.pending_d_tag.as_deref());
+        if let Some(target) = target {
+            if has_unfinished_publish(&repo, &publisher, target).await? {
+                return Err(PublishAdpListingError::Other {
+                    message: UNFINISHED_PUBLISH_EXISTS.to_string(),
+                });
+            }
+        }
         let artifact_hash = (!pins.is_empty())
             .then(|| arcadestr_core::publisher_recovery::encode_artifact_pins(&pins))
             .transpose()?;
@@ -5002,26 +5116,12 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
             existing_tags,
         )
     } else {
-        // A carried-over identity is only resumable onto a coordinate the
-        // relays confirm is free; anything else falls back to a fresh one.
-        let committed = match crate::publisher_commands::journal() {
-            Some(journal) => arcadestr_core::publisher_recovery::retained_game_identity(
-                &journal.publisher,
-                &journal
-                    .repo
-                    .steps(&journal.publisher, &journal.operation_id)
-                    .await?,
-            )?
-            .is_some(),
-            None => false,
-        };
-        let resumable = resumable_pending_d_tag(
-            &state,
-            developer_pubkey,
-            request.pending_d_tag.as_deref(),
-            committed,
-        )
-        .await?;
+        // A carried-over identity is resumed when relays confirm it is free,
+        // or when this device's publishes already set it up and none of the
+        // others signed a page for it; otherwise a fresh one is minted.
+        let resumable =
+            resumable_pending_d_tag(&state, developer_pubkey, request.pending_d_tag.as_deref())
+                .await?;
         let identifier =
             resolve_new_game_identifier(request.existing_d_tag.as_deref(), resumable.as_deref())?;
         (
@@ -6952,11 +7052,11 @@ mod tests {
 
         assert_eq!(occupancy, CoordinateOccupancy::ConfirmedAbsent);
         assert_eq!(
-            pending_d_tag_to_resume(&pending, occupancy, false),
+            pending_d_tag_to_resume(&pending, occupancy, LocalClaim::Unclaimed),
             Ok(Some(pending.clone()))
         );
         assert_eq!(
-            pending_d_tag_to_resume(&pending, occupancy, true),
+            pending_d_tag_to_resume(&pending, occupancy, LocalClaim::Committed),
             Ok(Some(pending.clone()))
         );
     }
@@ -6978,10 +7078,10 @@ mod tests {
 
         assert_eq!(occupancy, CoordinateOccupancy::Occupied);
         assert_eq!(
-            pending_d_tag_to_resume(&pending, occupancy, true),
+            pending_d_tag_to_resume(&pending, occupancy, LocalClaim::Committed),
             Err(RESUMED_COORDINATE_IS_LIVE.to_string())
         );
-        let error = pending_d_tag_to_resume(&pending, occupancy, false)
+        let error = pending_d_tag_to_resume(&pending, occupancy, LocalClaim::Unclaimed)
             .expect_err("a live coordinate must not be published over");
         assert_eq!(error, RESUMED_COORDINATE_IS_LIVE);
         assert_ne!(
@@ -7022,22 +7122,157 @@ mod tests {
 
         // Falling back to a fresh identity is the safe direction, so this is
         // not an error: the publication proceeds under a new coordinate.
-        assert_eq!(pending_d_tag_to_resume(&pending, partial, false), Ok(None));
+        assert_eq!(
+            pending_d_tag_to_resume(&pending, partial, LocalClaim::Unclaimed),
+            Ok(None)
+        );
         let identifier = resolve_new_game_identifier(None, None)
             .expect("the fallback should mint a fresh identity");
         assert_ne!(identifier.d_tag(), pending);
     }
 
     #[test]
-    fn an_unanswered_query_never_mints_once_steps_were_committed() {
+    fn partial_coverage_resumes_an_identity_this_device_set_up() {
         let pending = resolve_new_game_identifier(None, None)
             .expect("an id should mint")
             .d_tag();
         // A key was provisioned and an authorization published under this
         // identity; a fresh one would orphan both and publish a second game.
+        // No other publish signed a page for it, so silent relays can't hold
+        // one: the identity is resumed.
         assert_eq!(
-            pending_d_tag_to_resume(&pending, CoordinateOccupancy::Indeterminate, true),
+            pending_d_tag_to_resume(
+                &pending,
+                CoordinateOccupancy::Indeterminate,
+                LocalClaim::Committed
+            ),
+            Ok(Some(pending.clone()))
+        );
+        // Another publish signed a page for it, which may be live where
+        // relays were silent: neither resume over it nor mint a duplicate.
+        assert_eq!(
+            pending_d_tag_to_resume(
+                &pending,
+                CoordinateOccupancy::Indeterminate,
+                LocalClaim::PageSignedElsewhere
+            ),
             Err(RESUMED_COORDINATE_UNCONFIRMED.to_string())
+        );
+        // A page any answering relay holds always wins.
+        assert_eq!(
+            pending_d_tag_to_resume(
+                &pending,
+                CoordinateOccupancy::Occupied,
+                LocalClaim::Committed
+            ),
+            Err(RESUMED_COORDINATE_IS_LIVE.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn local_records_tell_set_up_identities_from_signed_pages() {
+        use arcadestr_core::publisher_recovery::{
+            repository::PublisherRepository, PublisherCheckpoint, PublisherOperation,
+        };
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let database = Database::new(&temp.path().join("claims.db"))
+            .await
+            .expect("database");
+        let repo = PublisherRepository::new(database.pool().clone());
+        let publisher = "a".repeat(64);
+        let begin = |id: &'static str| PublisherOperation {
+            operation_id: id.into(),
+            kind: "listing".into(),
+            coordinate: format!("30402:{publisher}:{id}-provisional"),
+            intent: serde_json::json!({}),
+            artifact_hash: None,
+            state: "incomplete".into(),
+            result: None,
+        };
+        let step = |id: &str, kind: &str, intent: serde_json::Value| PublisherCheckpoint {
+            step_id: id.into(),
+            kind: kind.into(),
+            target: "https://operator.test".into(),
+            intent,
+            state: "prepared".into(),
+            outcome: None,
+            last_error: None,
+        };
+        assert_eq!(
+            local_claim(&repo, &publisher, None, "game").await,
+            Ok(LocalClaim::Unclaimed)
+        );
+
+        // A stalled publish provisioned a key for "game".
+        repo.begin(&publisher, &begin("stalled"))
+            .await
+            .expect("begin");
+        repo.checkpoint(
+            &publisher,
+            "stalled",
+            &step(
+                "provision:x:game",
+                "provision",
+                serde_json::json!({"scope":"game"}),
+            ),
+        )
+        .await
+        .expect("provision");
+        assert_eq!(
+            local_claim(&repo, &publisher, None, "game").await,
+            Ok(LocalClaim::Committed)
+        );
+        assert_eq!(
+            local_claim(&repo, &publisher, None, "other").await,
+            Ok(LocalClaim::Unclaimed)
+        );
+
+        // Once it signs its page, only the stalled publish itself may resume.
+        repo.checkpoint(
+            &publisher,
+            "stalled",
+            &step(
+                "signed:30402:game",
+                "signed_event",
+                serde_json::json!({"kind":30402,"tags":[["d","game"]]}),
+            ),
+        )
+        .await
+        .expect("signed page");
+        assert_eq!(
+            local_claim(&repo, &publisher, Some("stalled"), "game").await,
+            Ok(LocalClaim::Committed)
+        );
+        assert_eq!(
+            local_claim(&repo, &publisher, Some("later"), "game").await,
+            Ok(LocalClaim::PageSignedElsewhere)
+        );
+        // Another account's records never count.
+        assert_eq!(
+            local_claim(&repo, &"b".repeat(64), None, "game").await,
+            Ok(LocalClaim::Unclaimed)
+        );
+
+        // The stalled publish blocks a second one of the same game, found by
+        // the game it set up although its record names a provisional one.
+        assert_eq!(
+            has_unfinished_publish(&repo, &publisher, "game").await,
+            Ok(true)
+        );
+        assert_eq!(
+            has_unfinished_publish(&repo, &publisher, "other").await,
+            Ok(false)
+        );
+        // Once discarded or finished it no longer does.
+        let mut finished = begin("finished");
+        finished.coordinate = format!("30402:{publisher}:done");
+        repo.begin(&publisher, &finished).await.expect("begin");
+        repo.complete(&publisher, "finished", &serde_json::json!({}))
+            .await
+            .expect("complete");
+        assert_eq!(
+            has_unfinished_publish(&repo, &publisher, "done").await,
+            Ok(false)
         );
     }
 
