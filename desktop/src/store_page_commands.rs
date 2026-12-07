@@ -903,6 +903,43 @@ fn bundled_associations_unchanged(
     }
 }
 
+/// The Store Page this publish already signed, when it is being resumed.
+async fn retained_store_page_id(presentation_id: &str) -> Result<Option<String>, String> {
+    let Some(journal) = crate::publisher_commands::journal() else {
+        return Ok(None);
+    };
+    let Some(step) = journal
+        .step(&format!("signed:30407:{presentation_id}"))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let event: Event =
+        serde_json::from_value(step.intent).map_err(|_| "Invalid retained Store Page")?;
+    event
+        .verify()
+        .map_err(|_| "Retained Store Page signature is invalid")?;
+    Ok(Some(event.id.to_hex()))
+}
+
+/// The revision a bundled Store Page is published over. A page the editor
+/// loaded is that revision. A new page normally expects none, except when a
+/// resumed publish already published it: then the current revision is this
+/// publish's own page, exactly as the standalone publication's resume treats
+/// it. Any other current page still makes a new page a conflict.
+fn expected_bundled_revision(
+    loaded: Option<&str>,
+    retained: Option<&str>,
+    current: Option<&str>,
+) -> Option<String> {
+    match loaded {
+        Some(loaded) => Some(loaded.to_owned()),
+        None => retained
+            .filter(|retained| Some(*retained) == current)
+            .map(str::to_owned),
+    }
+}
+
 /// Publish a bundled Store Page before its listing and return the reciprocal
 /// pointer tag the listing must carry.
 pub(crate) async fn publish_bundled_store_page(
@@ -922,12 +959,16 @@ pub(crate) async fn publish_bundled_store_page(
         &draft.presentation_id,
     )
     .await?;
+    let current_id = current_page.as_ref().map(|page| page.event.id.to_hex());
+    let retained_id = retained_store_page_id(&draft.presentation_id).await?;
     validate_store_page_revision(
-        draft.loaded_event_id.as_deref(),
-        current_page
-            .as_ref()
-            .map(|page| page.event.id.to_hex())
-            .as_deref(),
+        expected_bundled_revision(
+            draft.loaded_event_id.as_deref(),
+            retained_id.as_deref(),
+            current_id.as_deref(),
+        )
+        .as_deref(),
+        current_id.as_deref(),
     )
     .map_err(|error| format!("Store Page: {error}"))?;
     bundled_associations_unchanged(
@@ -1992,6 +2033,38 @@ mod tests {
         assert_eq!(
             current_valid_replacement_id(&[older.clone(), newer.clone()], &older.id.to_hex()),
             Some(newer.id.to_hex())
+        );
+    }
+
+    #[test]
+    fn a_resumed_publish_recognises_its_own_store_page() {
+        use arcadestr_core::store_page::{validate_store_page_revision, StorePagePublishError};
+        let check = |loaded, retained, current| {
+            validate_store_page_revision(
+                expected_bundled_revision(loaded, retained, current).as_deref(),
+                current,
+            )
+        };
+        // A new page with nothing published yet.
+        assert_eq!(check(None, None, None), Ok(()));
+        // The page this publish already sent is the current one: resume.
+        assert_eq!(check(None, Some("ours"), Some("ours")), Ok(()));
+        // Signed but never reached relays: still a new page.
+        assert_eq!(check(None, Some("ours"), None), Ok(()));
+        // Someone else's page sits there: a new page still conflicts.
+        assert_eq!(
+            check(None, None, Some("theirs")),
+            Err(StorePagePublishError::StorePageAlreadyExists)
+        );
+        assert_eq!(
+            check(None, Some("ours"), Some("theirs")),
+            Err(StorePagePublishError::StorePageAlreadyExists)
+        );
+        // A loaded page keeps its own optimistic check.
+        assert_eq!(check(Some("loaded"), None, Some("loaded")), Ok(()));
+        assert_eq!(
+            check(Some("loaded"), Some("ours"), Some("ours")),
+            Err(StorePagePublishError::StaleStorePage)
         );
     }
 
