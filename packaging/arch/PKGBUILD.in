@@ -36,8 +36,10 @@ build() {
     unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
     cargo run --frozen -p arcadestr-xtask -- frontend-build --release
   )
-  # Direct Cargo builds need the feature that `tauri build` enables for us.
-  cargo build --frozen --release -p arcadestr-desktop --features custom-protocol
+  # Direct Cargo builds need the feature that `tauri build` enables for us,
+  # plus the payment capabilities every release ships with (as in
+  # .github/workflows/release.yml).
+  cargo build --frozen --release -p arcadestr-desktop --features custom-protocol,release-payments
 }
 
 package() {

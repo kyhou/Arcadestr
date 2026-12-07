@@ -73,4 +73,7 @@ regtest-refund-payments = ["arcadestr-core/regtest-refund-payments"]
 production-buyer-payments = ["arcadestr-core/production-buyer-payments"]
 production-refund-payments = ["arcadestr-core/production-refund-payments"]
 production-reported-fees = ["production-buyer-payments", "arcadestr-core/production-reported-fees"]
+# Every payment capability a release ships with. The single list used by all
+# release builds (Tauri installers and the Arch package), so they can't drift.
+release-payments = ["production-buyer-payments", "production-refund-payments", "production-reported-fees"]
 regtest-carol-only = ["regtest-buyer-payments"]

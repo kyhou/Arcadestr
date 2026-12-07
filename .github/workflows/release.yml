@@ -162,10 +162,10 @@ jobs:
       # beforeBuildCommand runs `arcadestr-xtask frontend-build --release`;
       # desktop/build.rs then refuses a release build whose frontend stamp is
       # stale. `-- --locked` reaches the desktop `cargo build`.
-      # Releases dispatch real mainnet payments: buyer purchases, recipient
-      # refunds, and standard NWC wallets whose fees are reported rather than
-      # wallet-capped (see core/src/payment_boundary.rs). Without these
-      # features every payment surface shows "DISABLED IN THIS BUILD".
+      # Releases dispatch real mainnet payments (desktop feature
+      # `release-payments`; see core/src/payment_boundary.rs). Without it every
+      # payment surface shows "DISABLED IN THIS BUILD". The Arch package's
+      # PKGBUILD enables the same feature.
       - name: Build installers
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
@@ -175,7 +175,7 @@ jobs:
         with:
           projectPath: desktop
           tauriScript: cargo tauri
-          args: --bundles ${{ matrix.bundles }} --features production-buyer-payments,production-refund-payments,production-reported-fees -- --locked
+          args: --bundles ${{ matrix.bundles }} --features release-payments -- --locked
 
       - name: Verify release binary
         run: |
