@@ -123,7 +123,7 @@ fn RefundCard(
             <p data-testid="refund-state" style=if verified{"font:700 12px ui-monospace,monospace;color:oklch(0.8 0.14 195)"}else if row.state=="overdue"{"font:700 12px ui-monospace,monospace;color:oklch(0.65 0.18 25)"}else{"font:700 12px ui-monospace,monospace;color:oklch(0.8 0.16 60)"}>{format!("{} · {}",row.state.to_uppercase(),row.payment_state.replace('_'," ").to_uppercase())}</p>
             <Show when=move||!verified>
                 <div style="display:flex;gap:12px;flex-wrap:wrap">
-                    <p data-testid="refund-payment-policy" style=TEXT>{move || payment_activation.refund_label()}</p>
+                    {move || payment_activation.refund_label().map(|label| view! { <p data-testid="refund-payment-policy" style=TEXT>{label}</p> })}
                     <Show when=move||!awaiting && !unresolved><button data-testid="prepare-refund" style=BUTTON disabled=move||busy.get() || !payment_activation.refund_enabled() on:click=move |_|action.run("prepare")>"PREPARE ORIGINAL INVOICE — NO PAYMENT"</button></Show>
                     <Show when=move||unresolved><button data-testid="recover-refund" style=BUTTON disabled=move||busy.get() on:click=move |_|action.run("recover")>"LOOK UP ORIGINAL REFUND — NO PAYMENT"</button></Show>
                 </div>

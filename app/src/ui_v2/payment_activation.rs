@@ -16,10 +16,13 @@ impl PaymentActivation {
     pub fn buyer_enabled(self) -> bool {
         self.with_status(buyer_enabled)
     }
-    pub fn buyer_label(self) -> &'static str {
+    /// Why buyer payments can't be made, or that this is a test build.
+    /// Nothing when they simply work.
+    pub fn buyer_label(self) -> Option<&'static str> {
         self.with_status(|s| activation_label(s.map(|s| s.buyer_purchase)))
     }
-    pub fn refund_label(self) -> &'static str {
+    /// As [`Self::buyer_label`], for refund payments.
+    pub fn refund_label(self) -> Option<&'static str> {
         self.with_status(|s| activation_label(s.map(|s| s.recipient_refund)))
     }
     pub fn reported_fees_allowed(self) -> bool {
@@ -39,12 +42,13 @@ impl PaymentActivation {
 pub fn buyer_enabled(status: Option<&PaymentActivationStatus>) -> bool {
     status.is_some_and(|s| s.buyer_purchase != DispatchActivation::Disabled)
 }
-fn activation_label(status: Option<DispatchActivation>) -> &'static str {
+fn activation_label(status: Option<DispatchActivation>) -> Option<&'static str> {
     match status {
-        Some(DispatchActivation::Enabled) => "BITCOIN MAINNET ENABLED",
-        Some(DispatchActivation::RegtestOnly) => "REGTEST ONLY — TEST BUILD",
-        Some(DispatchActivation::Disabled) => "DISABLED IN THIS BUILD",
-        None => "BUILD POLICY UNAVAILABLE — PAYMENT DISABLED",
+        // Payments just work; there is nothing to explain.
+        Some(DispatchActivation::Enabled) => None,
+        Some(DispatchActivation::RegtestOnly) => Some("REGTEST ONLY — TEST BUILD"),
+        Some(DispatchActivation::Disabled) => Some("DISABLED IN THIS BUILD"),
+        None => Some("BUILD POLICY UNAVAILABLE — PAYMENT DISABLED"),
     }
 }
 pub fn refund_enabled(status: Option<&PaymentActivationStatus>) -> bool {
@@ -111,10 +115,14 @@ mod tests {
             refund_lock_reason(Some(&buyer_only)).as_deref(),
             Some("locked")
         );
+        // Enabled payments need no label; every other state explains itself.
+        assert_eq!(activation_label(Some(DispatchActivation::Enabled)), None);
         assert_eq!(
-            activation_label(Some(DispatchActivation::Enabled)),
-            "BITCOIN MAINNET ENABLED"
+            activation_label(Some(DispatchActivation::Disabled)),
+            Some("DISABLED IN THIS BUILD")
         );
+        assert!(activation_label(Some(DispatchActivation::RegtestOnly)).is_some());
+        assert!(activation_label(None).is_some());
         let none = status(DispatchActivation::Disabled, DispatchActivation::Disabled);
         assert!(!buyer_enabled(Some(&none)));
     }

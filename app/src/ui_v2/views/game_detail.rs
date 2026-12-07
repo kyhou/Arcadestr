@@ -1439,7 +1439,12 @@ pub fn GameDetailView(
                 return;
             }
             if !payment_activation.buyer_enabled() {
-                buy_error.set(Some(payment_activation.buyer_label().into()));
+                buy_error.set(Some(
+                    payment_activation
+                        .buyer_label()
+                        .unwrap_or("DISABLED IN THIS BUILD")
+                        .into(),
+                ));
                 return;
             }
 
@@ -2501,7 +2506,7 @@ pub fn GameDetailView(
                         <button data-testid="detail-safe-recovery" style="padding:10px 14px;border:1px solid oklch(0.5 0.13 210);background:transparent;color:oklch(0.8 0.14 195);font:800 11px ui-monospace,monospace;border-radius:4px" disabled=move||operation_blocks_dispatch(operation.get()) on:click=move |_|on_safe_recovery.run(())>"CHECK EXISTING PAYMENT — NO PAYMENT"</button>
                     </Show>
                     <Show when=move|| split_enabled && !purchase_confirmed.get()>
-                        <p class="v2-social-meta">{move || payment_activation.buyer_label()}</p>
+                        {move || payment_activation.buyer_label().map(|label| view! { <p class="v2-social-meta">{label}</p> })}
                     </Show>
                     {move || if operation.get() != DetailOperation::Idle {
                         view! { <p class="v2-detail-status">{operation_status(operation.get())}</p> }.into_any()

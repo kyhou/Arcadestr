@@ -380,7 +380,7 @@ pub fn PurchasePlanPanel(
                             <option value="">"Select explicitly"</option><option value="Bitcoin">"Bitcoin"</option><option value="Testnet">"Testnet"</option><option value="Signet">"Signet"</option><option value="Regtest">"Regtest"</option>
                         </select></label>
                     </div>
-                    <p data-testid="buyer-payment-policy">{move || payment_activation.buyer_label()}</p>
+                    {move || payment_activation.buyer_label().map(|label| view! { <p data-testid="buyer-payment-policy">{label}</p> })}
                     <p data-testid="purchase-approved-state">{state_label}</p>
                     <p role="note" data-testid="purchase-fee-warning" style="padding:10px 12px;border:1px solid oklch(0.6 0.15 60);color:oklch(0.85 0.12 70)">{UNKNOWN_ROUTING_FEES_WARNING}</p>
                     <label style="display:flex;align-items:flex-start;gap:8px;margin:14px 0"><input data-testid="purchase-fee-risk" type="checkbox" disabled=move||immutable||busy.get()||!payment_activation.reported_fees_allowed() prop:checked=move||fee_risk.get() on:change:target=move|e|{fee_risk.set(e.target().checked());confirmed.set(false);}/>{UNKNOWN_ROUTING_FEES_ACKNOWLEDGEMENT}</label>
