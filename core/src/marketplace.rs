@@ -1227,11 +1227,35 @@ pub fn exact_listing_seen_on_min_relays(
     expected: &Event,
     min_relays: usize,
 ) -> bool {
+    relays_holding_exact_listing(relay_events, expected).len() >= min_relays.max(1)
+}
+
+/// Publication is confirmed when `min_relays` relays hold the exact current
+/// revision, or when Arcadestr's relay, which the store reads from, does.
+/// Signed events can't be forged by a relay, so its answer alone proves the
+/// page is where buyers look; other relays still confirm it when it's down.
+pub fn exact_listing_confirmed(
+    relay_events: &[(String, Vec<Event>)],
+    expected: &Event,
+    min_relays: usize,
+) -> bool {
+    let holding = relays_holding_exact_listing(relay_events, expected);
+    holding.len() >= min_relays.max(1)
+        || holding
+            .iter()
+            .any(|relay| crate::relay_defaults::is_arcadestr_relay(relay))
+}
+
+/// Relays whose current revision of `expected`'s listing is exactly it.
+fn relays_holding_exact_listing<'a>(
+    relay_events: &'a [(String, Vec<Event>)],
+    expected: &Event,
+) -> Vec<&'a str> {
     let Ok(listing) = parse_listing(expected.clone()) else {
-        return false;
+        return Vec::new();
     };
     if expected.verify().is_err() {
-        return false;
+        return Vec::new();
     }
     let mut by_relay = std::collections::HashMap::<&str, Vec<Event>>::new();
     for (relay, events) in relay_events {
@@ -1241,13 +1265,13 @@ pub fn exact_listing_seen_on_min_relays(
             .extend(events.iter().cloned());
     }
     by_relay
-        .values()
-        .filter(|events| {
+        .into_iter()
+        .filter(|(_, events)| {
             current_listing_revision(events, expected.pubkey, &listing.id)
                 .is_some_and(|current| current.id == expected.id)
         })
-        .count()
-        >= min_relays.max(1)
+        .map(|(relay, _)| relay)
+        .collect()
 }
 
 /// Confirms the exact current signed revision on selected relays, not global consensus.
@@ -1291,9 +1315,7 @@ pub async fn confirm_nip99_listing_propagated(
     let collected = relay_events
         .lock()
         .map_err(|_| "relay propagation collection mutex poisoned".to_string())?;
-    Ok(exact_listing_seen_on_min_relays(
-        &collected, expected, min_relays,
-    ))
+    Ok(exact_listing_confirmed(&collected, expected, min_relays))
 }
 
 pub(crate) async fn fetch_nip99_listings_impl(
@@ -2283,6 +2305,50 @@ mod tests {
         let relays = vec![("wss://relay-one.example".to_string(), vec![event])];
 
         assert!(!exact_listing_seen_on_min_relays(&relays, &target, 2));
+    }
+
+    #[test]
+    fn the_arcadestr_relay_alone_confirms_a_publication() {
+        let event = make_nip99_event(
+            30402,
+            "Title",
+            vec![vec!["d", "game"], vec!["title", "Title"], vec!["t", "game"]],
+        );
+        let arcadestr = |events: Vec<Event>| {
+            vec![
+                ("wss://relay.arcadestr.com/".to_string(), events),
+                ("wss://relay-one.example".to_string(), vec![]),
+            ]
+        };
+        assert!(exact_listing_confirmed(
+            &arcadestr(vec![event.clone()]),
+            &event,
+            2
+        ));
+        // Not holding it, or holding another listing, confirms nothing.
+        assert!(!exact_listing_confirmed(&arcadestr(vec![]), &event, 2));
+        let other = make_nip99_event(
+            30402,
+            "Title",
+            vec![
+                vec!["d", "other"],
+                vec!["title", "Title"],
+                vec!["t", "game"],
+            ],
+        );
+        assert!(!exact_listing_confirmed(&arcadestr(vec![other]), &event, 2));
+        // A look-alike relay is just another relay.
+        let impostor = vec![(
+            "wss://relay.arcadestr.com.evil.example".to_string(),
+            vec![event.clone()],
+        )];
+        assert!(!exact_listing_confirmed(&impostor, &event, 2));
+        // Without it, the minimum still applies.
+        let two = vec![
+            ("wss://relay-one.example".to_string(), vec![event.clone()]),
+            ("wss://relay-two.example".to_string(), vec![event.clone()]),
+        ];
+        assert!(exact_listing_confirmed(&two, &event, 2));
     }
 
     #[test]

@@ -1680,15 +1680,30 @@ async fn confirm_exact_event(
         Ok(_) | Err(arcadestr_core::relay_manager::RelayManagerError::FetchIncomplete { .. })
     );
     answered
-        && seen.lock().is_ok_and(|seen| {
-            seen.values()
-                .filter(|events| {
-                    current_valid_replacement_id(events, &expected).as_deref()
-                        == Some(expected.as_str())
-                })
-                .count()
-                >= STORE_PAGE_PROPAGATION_THRESHOLD
+        && seen
+            .lock()
+            .is_ok_and(|seen| exact_event_confirmed(&seen, &expected))
+}
+
+/// Confirmed when enough relays hold `expected` as their current revision,
+/// or when Arcadestr's relay, which the store reads from, does. A relay
+/// can't forge a signed event, so its answer alone proves the page is live
+/// where buyers look; other relays still confirm it when it's down.
+fn exact_event_confirmed(
+    seen: &std::collections::HashMap<String, Vec<Event>>,
+    expected: &str,
+) -> bool {
+    let holding = seen
+        .iter()
+        .filter(|(_, events)| {
+            current_valid_replacement_id(events, expected).as_deref() == Some(expected)
         })
+        .map(|(relay, _)| relay.as_str())
+        .collect::<Vec<_>>();
+    holding.len() >= STORE_PAGE_PROPAGATION_THRESHOLD
+        || holding
+            .iter()
+            .any(|relay| arcadestr_core::relay_defaults::is_arcadestr_relay(relay))
 }
 
 fn current_valid_replacement_id(events: &[Event], expected_event_id: &str) -> Option<String> {
@@ -1978,5 +1993,63 @@ mod tests {
             current_valid_replacement_id(&[older.clone(), newer.clone()], &older.id.to_hex()),
             Some(newer.id.to_hex())
         );
+    }
+
+    #[test]
+    fn the_arcadestr_relay_alone_confirms_an_exact_current_event() {
+        let keys = Keys::generate();
+        let event = |content: &str, at: u64| {
+            EventBuilder::new(Kind::Custom(30402), content)
+                .tags([
+                    Tag::parse(["d", "game"]).expect("d tag"),
+                    Tag::parse(["title", "Game"]).expect("title"),
+                ])
+                .custom_created_at(Timestamp::from(at))
+                .sign_with_keys(&keys)
+                .expect("event")
+        };
+        let current = event("current", 10);
+        let newer = event("newer", 20);
+        let expected = current.id.to_hex();
+        let seen = |entries: Vec<(&str, Vec<Event>)>| {
+            entries
+                .into_iter()
+                .map(|(relay, events)| (relay.to_string(), events))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        assert!(exact_event_confirmed(
+            &seen(vec![
+                ("wss://relay.arcadestr.com/", vec![current.clone()]),
+                ("wss://relay-one.example", vec![]),
+            ]),
+            &expected
+        ));
+        // Superseded there, missing there, or a look-alike: not confirmed.
+        assert!(!exact_event_confirmed(
+            &seen(vec![(
+                "wss://relay.arcadestr.com",
+                vec![current.clone(), newer.clone()]
+            )]),
+            &expected
+        ));
+        assert!(!exact_event_confirmed(
+            &seen(vec![("wss://relay.arcadestr.com", vec![])]),
+            &expected
+        ));
+        assert!(!exact_event_confirmed(
+            &seen(vec![(
+                "wss://relay.arcadestr.com.evil.example",
+                vec![current.clone()]
+            )]),
+            &expected
+        ));
+        // Without it, the usual threshold still confirms.
+        assert!(exact_event_confirmed(
+            &seen(vec![
+                ("wss://relay-one.example", vec![current.clone()]),
+                ("wss://relay-two.example", vec![current]),
+            ]),
+            &expected
+        ));
     }
 }

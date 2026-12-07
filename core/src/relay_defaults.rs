@@ -3,13 +3,31 @@
 //! QR login defaults: commonsUI/.../account/ui/login/LoginViewModel.kt.
 //! Keep signer rendezvous relays separate from feed/profile discovery.
 
+/// Arcadestr's own relay, which the store reads from.
+pub const ARCADESTR_RELAY: &str = "wss://relay.arcadestr.com";
+
 /// Amethyst's DefaultNIP65RelaySet plus Arcadestr's relay, used when an account has no known relay list.
 pub const DEFAULT_RELAYS: &[&str] = &[
     "wss://nostr.mom",
     "wss://nos.lol",
     "wss://nostr.bitcoiner.social",
-    "wss://relay.arcadestr.com",
+    ARCADESTR_RELAY,
 ];
+
+/// Whether `url` is [`ARCADESTR_RELAY`], however the relay client rendered
+/// it (a trailing slash, letter case of the host).
+pub fn is_arcadestr_relay(url: &str) -> bool {
+    let (Ok(url), Ok(arcadestr)) = (url::Url::parse(url), url::Url::parse(ARCADESTR_RELAY)) else {
+        return false;
+    };
+    url.scheme() == arcadestr.scheme()
+        && url.host_str() == arcadestr.host_str()
+        && url.port_or_known_default() == arcadestr.port_or_known_default()
+        && matches!(url.path(), "" | "/")
+        && url.query().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
 
 /// Amethyst's Constants.bootstrapInbox.
 pub const DISCOVERY_RELAYS: &[&str] = &[
@@ -47,6 +65,30 @@ mod tests {
     #[test]
     fn default_relays_include_arcadestr() {
         assert!(DEFAULT_RELAYS.contains(&"wss://relay.arcadestr.com"));
+    }
+
+    #[test]
+    fn the_arcadestr_relay_is_recognised_only_as_itself() {
+        for same in [
+            "wss://relay.arcadestr.com",
+            "wss://relay.arcadestr.com/",
+            "wss://RELAY.arcadestr.com",
+            "wss://relay.arcadestr.com:443",
+        ] {
+            assert!(is_arcadestr_relay(same), "{same}");
+        }
+        for other in [
+            "ws://relay.arcadestr.com",
+            "wss://relay.arcadestr.com.evil.example",
+            "wss://evil.example/relay.arcadestr.com",
+            "wss://relay.arcadestr.com/other",
+            "wss://relay.arcadestr.com:444",
+            "wss://user@relay.arcadestr.com",
+            "wss://relay.arcadestr.com/?x=1",
+            "not a url",
+        ] {
+            assert!(!is_arcadestr_relay(other), "{other}");
+        }
     }
 
     #[test]
