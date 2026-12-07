@@ -1271,14 +1271,21 @@ pub async fn confirm_nip99_listing_propagated(
     let relay_events_clone = StdArc::clone(&relay_events);
 
     let manager = relay_manager.lock().await.clone();
-    manager
+    match manager
         .fetch_events_streaming(filter, 5, 5, move |relay_url, events| {
             if let Ok(mut collected) = relay_events_clone.lock() {
                 collected.push((relay_url.to_string(), events));
             }
         })
         .await
-        .map_err(|err| err.to_string())?;
+    {
+        // Confirmation counts the relays that answered with the exact
+        // revision; relays that failed or timed out simply don't count
+        // toward `min_relays`, so they never fail an otherwise confirmed
+        // publication.
+        Ok(_) | Err(crate::relay_manager::RelayManagerError::FetchIncomplete { .. }) => {}
+        Err(err) => return Err(err.to_string()),
+    }
     drop(manager);
 
     let collected = relay_events

@@ -1673,7 +1673,13 @@ async fn confirm_exact_event(
             }
         })
         .await;
-    result.is_ok()
+    // Relays that failed or timed out simply don't count toward the
+    // threshold; they never discard what the answering relays confirmed.
+    let answered = matches!(
+        result,
+        Ok(_) | Err(arcadestr_core::relay_manager::RelayManagerError::FetchIncomplete { .. })
+    );
+    answered
         && seen.lock().is_ok_and(|seen| {
             seen.values()
                 .filter(|events| {

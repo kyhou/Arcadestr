@@ -697,6 +697,19 @@ async fn resume_publisher_operation_inner<R: tauri::Runtime>(
     ))
 }
 
+/// Whether this device started revoking the authorization rooted at
+/// `root_event_id`, finished or not.
+async fn locally_revoked(
+    repo: &PublisherRepository,
+    publisher: &str,
+    root_event_id: &str,
+) -> Result<bool, String> {
+    Ok(repo.operations(publisher).await?.iter().any(|operation| {
+        operation.kind == "credential_revocation"
+            && operation.intent["root_event_id"].as_str() == Some(root_event_id)
+    }))
+}
+
 /// Called by the original pipeline only after validating any reselected archive.
 pub(crate) async fn reconcile_authorizations(
     state: &State<'_, AppState>,
@@ -727,7 +740,7 @@ pub(crate) async fn reconcile_authorizations(
         let manager = { manager.lock().await.clone() };
         let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = collected.clone();
-        manager
+        match manager
             .fetch_events_streaming(
                 nostr::Filter::new()
                     .kind(nostr::Kind::Custom(30406))
@@ -741,7 +754,20 @@ pub(crate) async fn reconcile_authorizations(
                 },
             )
             .await
-            .map_err(|_| "Authorization recovery evidence is incomplete")?;
+        {
+            Ok(_) => {}
+            // Some relays were silent. Only this publisher can cancel the
+            // authorization, and a cancellation always outranks its root, so
+            // re-sending the root can't undo one held where relays were
+            // silent. A cancellation the answering relays hold is checked
+            // below; one started on this device is checked here.
+            Err(arcadestr_core::relay_manager::RelayManagerError::FetchIncomplete { .. }) => {
+                if locally_revoked(&journal.repo, &journal.publisher, &event.id.to_hex()).await? {
+                    return Err("This authorization was revoked on this device and not every relay answered; recovery never renews it".into());
+                }
+            }
+            Err(_) => return Err("Authorization recovery evidence is incomplete".into()),
+        }
         let mut events = collected
             .lock()
             .map_err(|_| "Authorization evidence unavailable")?
@@ -775,6 +801,50 @@ pub(crate) async fn reconcile_authorizations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_this_devices_revocations_of_the_same_root_block_recovery() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let db = Database::new(&temp.path().join("revocations.db"))
+            .await
+            .expect("database");
+        let repo = PublisherRepository::new(db.pool().clone());
+        let publisher = "a".repeat(64);
+        let root = "ab".repeat(32);
+        assert_eq!(locally_revoked(&repo, &publisher, &root).await, Ok(false));
+        let revocation = |id: &str, kind: &str, root: &str| PublisherOperation {
+            operation_id: id.into(),
+            kind: kind.into(),
+            coordinate: format!("30402:{publisher}:game"),
+            intent: json!({"root_event_id": root}),
+            artifact_hash: None,
+            state: "incomplete".into(),
+            result: None,
+        };
+        // Another root, and a non-revocation naming this root, don't count.
+        repo.begin(
+            &publisher,
+            &revocation("other", "credential_revocation", &"cd".repeat(32)),
+        )
+        .await
+        .expect("begin");
+        repo.begin(&publisher, &revocation("listing", "listing", &root))
+            .await
+            .expect("begin");
+        assert_eq!(locally_revoked(&repo, &publisher, &root).await, Ok(false));
+        repo.begin(
+            &publisher,
+            &revocation("revoke", "credential_revocation", &root),
+        )
+        .await
+        .expect("begin");
+        assert_eq!(locally_revoked(&repo, &publisher, &root).await, Ok(true));
+        // Another account's revocations never count.
+        assert_eq!(
+            locally_revoked(&repo, &"b".repeat(64), &root).await,
+            Ok(false)
+        );
+    }
 
     #[test]
     fn a_listing_finishes_under_the_game_its_steps_set_up() {

@@ -314,3 +314,43 @@ async fn marketplace_with_no_relay_answering_is_unreachable() {
     );
     assert_eq!(delivered, 0);
 }
+
+// Confirming a published page counts the relays that answered with it. A
+// relay that is down or slow is the normal case on Nostr and must not fail a
+// page that enough relays already hold.
+#[tokio::test]
+async fn propagation_is_confirmed_by_answering_relays_despite_silent_ones() {
+    use arcadestr_core::marketplace::confirm_nip99_listing_propagated;
+    let listing = listing_event("propagated-game");
+    let first = LocalRelay::start(Reply::Events(vec![listing.clone()])).await;
+    let second = LocalRelay::start(Reply::Events(vec![listing.clone()])).await;
+    let silent = LocalRelay::start(Reply::Silent).await;
+    let refusing = LocalRelay::start(Reply::Closed).await;
+    let relays = Arc::new(tokio::sync::Mutex::new(
+        manager(&[&first, &second, &silent, &refusing]).await,
+    ));
+    assert_eq!(
+        confirm_nip99_listing_propagated(&relays, &listing, 2).await,
+        Ok(true)
+    );
+    // Silent relays don't count toward the minimum either.
+    assert_eq!(
+        confirm_nip99_listing_propagated(&relays, &listing, 3).await,
+        Ok(false)
+    );
+
+    // One relay holding it is not two, whatever the others did.
+    let only = LocalRelay::start(Reply::Events(vec![listing.clone()])).await;
+    let silent = LocalRelay::start(Reply::Silent).await;
+    let relays = Arc::new(tokio::sync::Mutex::new(manager(&[&only, &silent]).await));
+    assert_eq!(
+        confirm_nip99_listing_propagated(&relays, &listing, 2).await,
+        Ok(false)
+    );
+
+    // With nothing connected there is no evidence at all: an error.
+    let relays = Arc::new(tokio::sync::Mutex::new(manager(&[]).await));
+    assert!(confirm_nip99_listing_propagated(&relays, &listing, 1)
+        .await
+        .is_err());
+}
