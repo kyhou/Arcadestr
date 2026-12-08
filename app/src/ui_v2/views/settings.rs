@@ -1034,6 +1034,10 @@ pub fn SettingsView(
                     <p class="v2-settings-muted">"Full app backup and restore are not available yet. If you sign in with a secret key, use the desktop app's encrypted key backup. If you use a signing app or extension, use its backup tools instead."</p>
                 </section>
 
+                <Show when=move || !standalone_web>
+                    <crate::ui_v2::update_notice::UpdateSettingsCard />
+                </Show>
+
                 <crate::ui_v2::components::AdvancedOptions title="TROUBLESHOOTING" description="Application details for investigating a problem. You do not need these tools to play games.">
                 <section class="v2-settings-card v2-settings-diagnostics">
                     <header class="v2-settings-card-header">

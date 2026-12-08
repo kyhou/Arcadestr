@@ -71,23 +71,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `updater` platforms also build signed in-app update artifacts
+        # (desktop/tauri.updater.conf.json). macOS needs the `app` bundle for
+        # its .app.tar.gz updater archive.
         include:
           - platform: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
             bundles: deb,rpm
+            updater: false
           - platform: windows-x86_64
             runner: windows-2025
             arch: x86_64
             bundles: msi,nsis
+            updater: true
           - platform: macos-x86_64
             runner: macos-15-intel
             arch: x86_64
-            bundles: dmg
+            bundles: app,dmg
+            updater: true
           - platform: macos-arm64
             runner: macos-15
             arch: arm64
-            bundles: dmg
+            bundles: app,dmg
+            updater: true
     defaults:
       run:
         shell: bash
@@ -166,16 +173,36 @@ jobs:
       # `release-payments`; see core/src/payment_boundary.rs). Without it every
       # payment surface shows "DISABLED IN THIS BUILD". The Arch package's
       # PKGBUILD enables the same feature.
+      # In-app updates are verified against the public key committed in
+      # tauri.conf.json; fail before the long build if it or the signing
+      # secrets are missing (see scripts/release/generate-updater-key.sh).
+      - name: Check updater signing configuration
+        if: matrix.updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if grep -q 'REPLACE_WITH_UPDATER_PUBLIC_KEY' desktop/tauri.conf.json; then
+            echo "::error::desktop/tauri.conf.json has no updater public key; run scripts/release/generate-updater-key.sh"
+            exit 1
+          fi
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::Set the TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD) repository secrets."
+            exit 1
+          fi
+
       - name: Build installers
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
           # Ad-hoc signature only (no identity, no credentials): Apple Silicon
           # refuses to run a bundle without any signature.
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
+          # Signs the in-app update artifacts; unrelated to OS code signing.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ matrix.updater && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ matrix.updater && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         with:
           projectPath: desktop
           tauriScript: cargo tauri
-          args: --bundles ${{ matrix.bundles }} --features release-payments -- --locked
+          args: --bundles ${{ matrix.bundles }} ${{ matrix.updater && format('--config {0}/desktop/tauri.updater.conf.json', github.workspace) || '' }} --features release-payments -- --locked
 
       - name: Verify release binary
         run: |

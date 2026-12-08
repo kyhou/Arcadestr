@@ -91,8 +91,25 @@ AppImage is no longer built: the published `v0.1.0` AppImage fails to render
 on a reported Manjaro Wayland setup while the native release binary works.
 Existing release assets and checksums are unchanged.
 
-There are no automatic updates. Install a newer release over the old one;
-your accounts and library data are kept.
+### Updates
+
+On first launch the app asks whether it may check GitHub for new versions
+(about twice a day; GitHub sees the user's IP address). The choice can be
+changed under **Settings → App updates**, which also has **Check now**. No
+request is made before the user answers, except a manual **Check now**.
+
+When a newer stable release exists, a notice offers it:
+
+- **Windows (both installers) and macOS:** **Update and restart** downloads
+  the release's signed updater artifact, verifies it against the public key
+  in `desktop/tauri.conf.json`, installs it and restarts. The update is still
+  not OS code-signed, so the warnings above can apply again.
+- **Linux (`.deb`, `.rpm`, Arch):** the notice links to the release page;
+  install the new package over the old one.
+
+Your accounts and library data are kept either way. Releases published before
+this feature have no `latest.json`, so the first notice appears for the
+release after the one a user has installed.
 
 ## Publishing a release
 
@@ -158,9 +175,15 @@ version.
    working tree, so uncommitted changes are never shipped. Arch's repository
    toolchain (`cargo`, `rust-wasm`, `trunk`) is used inside this job; it is
    independent of the fixed toolchain used by the other release jobs.
-3. **assemble** requires every platform, checks the exact set of seven
-   installers, writes `SHA256SUMS`, and generates notes from the commits
-   since the previous tag.
+   Windows and macOS jobs also pass `--config desktop/tauri.updater.conf.json`,
+   which turns on `createUpdaterArtifacts`: each installer gets a `.sig`, and
+   macOS also builds `Arcadestr.app.tar.gz` (hence `--bundles app,dmg`). The
+   job fails early if the updater public key or signing secrets are missing.
+3. **assemble** requires every platform, checks the exact set of thirteen
+   assets (seven installers, two macOS updater archives, four signatures),
+   generates notes from the commits since the previous tag, writes the
+   updater manifest `latest.json` (`scripts/release/updater-manifest.py`),
+   and writes `SHA256SUMS` over all of them.
 4. **publish** is the only job with write permission. It creates one draft
    release with every asset, then publishes it as the stable Latest release.
    Once GitHub reports that tag from `/releases/latest`, the job dispatches
@@ -180,6 +203,25 @@ If dispatch fails, the app release remains published. Fix the secret and
 re-run the failed publish job. A rerun only dispatches if its tag is still
 Latest. The site's Actions page tracks deployment separately.
 
+### Updater signing key
+
+In-app updates are signed with a minisign key, separate from OS code signing.
+Create it once:
+
+```bash
+bash scripts/release/generate-updater-key.sh   # default: ~/.tauri/arcadestr-updater.key
+```
+
+The script writes the public key into `desktop/tauri.conf.json` (commit it)
+and prints the commands to store the Actions secrets
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Back up
+the private key and password: without them, installed apps cannot accept
+further updates and users must reinstall manually. Never change the committed
+public key casually for the same reason.
+
+Before relying on a release's updater, install the previous release on
+Windows and macOS and confirm **Update and restart** reaches the new version.
+
 ### Retrying
 
 Re-run the failed jobs from the Actions page, or run the workflow manually
@@ -195,8 +237,7 @@ with the same tag. Publication is idempotent:
 
 Run the workflow manually with **dry run** enabled and any branch, tag or
 commit. It builds and assembles every installer and keeps the result as a
-workflow artifact named `release`, but never publishes. Use a dry run of
-`main` before tagging when release tooling or platform dependencies change.
+workflow artifact named `release`, but never publishes.
 
 ## Debug-only functionality
 

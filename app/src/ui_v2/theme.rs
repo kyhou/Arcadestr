@@ -11219,6 +11219,66 @@ dialog.v2-confirm-backdrop::backdrop {
   color: oklch(0.65 0.18 25);
 }
 
+/* Floating "new version" notice; bottom right, clear of the link notice. */
+.v2-update-notice {
+  position: fixed;
+  right: 28px;
+  bottom: 28px;
+  z-index: 60;
+  width: min(400px, calc(100vw - 56px));
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+  border-color: oklch(0.78 0.16 60 / .55);
+  background: #0d0d10;
+  font-size: 12.5px;
+  box-shadow: var(--noir-shadow-ambient);
+}
+
+.v2-update-notice .v2-store-kicker {
+  margin: 0;
+}
+
+.v2-update-notice-title {
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+
+.v2-update-notice-meta,
+.v2-update-notice-hint {
+  margin: 0;
+  color: oklch(0.68 0.01 60);
+  line-height: 1.6;
+}
+
+.v2-update-notice-notes summary {
+  cursor: pointer;
+  color: oklch(0.8 0.14 195);
+  font-weight: 700;
+}
+
+.v2-update-notice-notes pre {
+  margin: 8px 0 0;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: oklch(0.68 0.01 60);
+  font: 400 11.5px/1.6 ui-monospace, monospace;
+}
+
+.v2-update-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .v2-detail-topline {
   display: flex;
   flex-wrap: wrap;

@@ -86,6 +86,7 @@ mod store_page_commands;
 #[cfg(test)]
 mod test_scratch;
 mod tray;
+mod update_check;
 
 use arcadestr_app::models::GameListing as AppGameListing;
 use command_contracts::{
@@ -8612,6 +8613,12 @@ fn main() {
         tray::show_main(app);
     }));
     builder = builder.plugin(tauri_plugin_deep_link::init());
+    // Signed in-app updates exist only for the Windows installers and the
+    // macOS app; Linux packages are updated by installing the new package.
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
 
     builder
         // Staged draft media plays locally before it is uploaded.
@@ -8667,6 +8674,7 @@ fn main() {
             settlement_ui::spawn_startup_recovery(app.handle().clone());
             tray::install(app.handle());
             share_links::install(app.handle());
+            update_check::install(app.handle());
             // Recovery completes synchronously before the first window is shown,
             // so stale installing rows cannot be presented to the frontend.
             let recovery_app_data = app
@@ -9125,6 +9133,12 @@ fn main() {
             share_links::take_pending_listing_links,
             share_links::listing_share_link,
             share_links::resolve_listing_link,
+            update_check::get_update_status,
+            update_check::set_update_checks_enabled,
+            update_check::check_for_updates_now,
+            update_check::skip_update_version,
+            update_check::open_update_release_page,
+            update_check::install_update,
             fetch_marketplace,
             fetch_marketplace_stream,
             store_page_commands::enrich_store_pages,

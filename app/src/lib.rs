@@ -5132,6 +5132,9 @@ pub fn App() -> impl IntoView {
     provide_marketplace_store();
     let _marketplace_store = use_marketplace_store();
 
+    // App update preferences and notices (desktop only).
+    crate::ui_v2::update_notice::provide_update_context();
+
     // Setup event listeners for profile updates
     #[cfg(not(feature = "web"))]
     setup_profile_event_handlers(profile_store.clone());
@@ -5544,6 +5547,10 @@ pub fn App() -> impl IntoView {
             >
                 <UiV2Root relay_count=relay_count.clone() />
             </Show>
+
+            // Outside the sign-in gate: the first-run update question
+            // appears on the very first launch.
+            <crate::ui_v2::update_notice::UpdateNotice />
         </div>
     }
 }

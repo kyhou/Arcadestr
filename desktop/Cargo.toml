@@ -47,6 +47,11 @@ imagesize = { version = "0.15", default-features = false, features = ["jpeg", "p
 tokio-util = { version = "0.7", features = ["rt"] }
 sysinfo = { version = "=0.38.4", default-features = false, features = ["disk"] }
 
+# Signed in-app updates for the Windows installers and the macOS app. 2.13+
+# raises rust-version above the workspace MSRV.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tauri-plugin-updater = "~2.12.0"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

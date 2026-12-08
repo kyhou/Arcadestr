@@ -8,6 +8,7 @@ pub mod receipt_sync;
 pub mod refund_address;
 pub mod shell;
 pub mod theme;
+pub mod update_notice;
 pub mod views;
 
 pub use shell::UiV2Root;
