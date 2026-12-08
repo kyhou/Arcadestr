@@ -53,7 +53,7 @@
       }
     },
     "updater": {
-      "pubkey": "REPLACE_WITH_UPDATER_PUBLIC_KEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNGRjNBOUIzNEJBNTY2NDUKUldSRlpxVkxzNm56UDBLdm5PTHBSVFlRV1lUcWx1aGhIc1RyTEppVUVYQkFZRklBdzBKWkY0R1AK",
       "endpoints": [
         "https://github.com/kyhou/Arcadestr/releases/latest/download/latest.json"
       ],
