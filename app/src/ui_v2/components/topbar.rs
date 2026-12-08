@@ -77,7 +77,7 @@ pub fn TopBar(
                         class:arc-nav-active=move || discover_active.get()
                         style="min-height:44px"
                         aria-current=move || discover_active.get().then_some("page")
-                        on:click=move |_| on_open_store.run(())
+                        on:click=move |_| on_open_browse.run(())
                     >
                         "Store"
                     </button>
