@@ -45,6 +45,7 @@ pub mod marketplace_discovery;
 pub mod marketplace_fetch;
 pub mod profile_metadata;
 pub mod relay_defaults;
+pub mod share_link;
 
 mod hash_validation;
 pub use hash_validation::is_sha256_hex;

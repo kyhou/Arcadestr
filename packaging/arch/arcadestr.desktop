@@ -2,7 +2,8 @@
 Type=Application
 Name=Arcadestr
 Comment=Decentralized indie game marketplace on Nostr
-Exec=arcadestr
+Exec=arcadestr %u
 Icon=arcadestr
 Terminal=false
 Categories=Game;
+MimeType=x-scheme-handler/arcadestr;

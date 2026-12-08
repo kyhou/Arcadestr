@@ -1049,6 +1049,49 @@ pub async fn invoke_fetch_listing_by_id(
     Err("Tauri not available in web mode".to_string())
 }
 
+/// Builds the shareable link for a game listing (publisher relays as hints).
+#[cfg(not(feature = "web"))]
+pub async fn invoke_listing_share_link(
+    publisher_npub: String,
+    listing_id: String,
+) -> Result<arcadestr_core::share_link::ShareLink, String> {
+    crate::tauri_invoke::invoke(
+        "listing_share_link",
+        serde_json::json!({ "publisherNpub": publisher_npub, "listingId": listing_id }),
+    )
+    .await
+}
+
+#[cfg(feature = "web")]
+pub async fn invoke_listing_share_link(
+    _publisher_npub: String,
+    _listing_id: String,
+) -> Result<arcadestr_core::share_link::ShareLink, String> {
+    Err("Tauri not available in web mode".to_string())
+}
+
+/// Resolves a shared game link to its current listing.
+#[cfg(not(feature = "web"))]
+pub async fn invoke_resolve_listing_link(link: String) -> Result<GameListing, String> {
+    crate::tauri_invoke::invoke("resolve_listing_link", serde_json::json!({ "link": link })).await
+}
+
+#[cfg(feature = "web")]
+pub async fn invoke_resolve_listing_link(_link: String) -> Result<GameListing, String> {
+    Err("Opening game links needs the Arcadestr desktop app.".to_string())
+}
+
+/// Drains game links the OS handed to the desktop app.
+#[cfg(not(feature = "web"))]
+pub async fn invoke_take_pending_listing_links() -> Result<Vec<String>, String> {
+    crate::tauri_invoke::invoke("take_pending_listing_links", serde_json::json!({})).await
+}
+
+#[cfg(feature = "web")]
+pub async fn invoke_take_pending_listing_links() -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
 /// Arguments for fetch_profile command
 #[derive(Serialize)]
 #[allow(dead_code)]

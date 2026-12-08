@@ -79,6 +79,7 @@ mod publisher_commands;
 mod publisher_management;
 mod receipt_commands;
 mod settlement_ui;
+mod share_links;
 pub mod staged_media_protocol;
 mod startup_runtime;
 mod store_page_commands;
@@ -8605,10 +8606,12 @@ fn main() {
     }
 
     // Registered first: a second launch focuses the running client (which may
-    // be hidden in the tray) instead of starting another instance.
+    // be hidden in the tray) instead of starting another instance. Its
+    // `deep-link` feature forwards `arcadestr://` URLs to the deep-link plugin.
     builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
         tray::show_main(app);
     }));
+    builder = builder.plugin(tauri_plugin_deep_link::init());
 
     builder
         // Staged draft media plays locally before it is uploaded.
@@ -8663,6 +8666,7 @@ fn main() {
             app.add_capability(include_str!("../debug-capabilities/mcp-bridge.json"))?;
             settlement_ui::spawn_startup_recovery(app.handle().clone());
             tray::install(app.handle());
+            share_links::install(app.handle());
             // Recovery completes synchronously before the first window is shown,
             // so stale installing rows cannot be presented to the frontend.
             let recovery_app_data = app
@@ -9118,6 +9122,9 @@ fn main() {
             archive_commands::discard_archive_selection,
             fetch_listings,
             fetch_listing_by_id,
+            share_links::take_pending_listing_links,
+            share_links::listing_share_link,
+            share_links::resolve_listing_link,
             fetch_marketplace,
             fetch_marketplace_stream,
             store_page_commands::enrich_store_pages,

@@ -11197,6 +11197,93 @@ dialog.v2-confirm-backdrop::backdrop {
   line-height: 1.5;
 }
 
+/* Floating notice under the top bar, so it never shifts or covers page content. */
+.v2-link-status {
+  position: fixed;
+  top: 76px;
+  left: 50%;
+  z-index: 60;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  box-shadow: var(--noir-shadow-ambient);
+}
+
+.v2-link-status-error {
+  border-color: oklch(0.65 0.18 25);
+  color: oklch(0.65 0.18 25);
+}
+
+.v2-detail-topline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.v2-detail-share-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v2-detail-share-trigger .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.v2-detail-share-menu {
+  width: min(270px, calc(100vw - 32px));
+}
+
+.v2-detail-share-menu button {
+  display: grid;
+  gap: 2px;
+}
+
+.v2-detail-share-menu button strong {
+  color: var(--arc-text-primary);
+  font-weight: 700;
+}
+
+.v2-detail-share-menu button span {
+  color: var(--arc-text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.v2-detail-share-fallback {
+  display: grid;
+  gap: 6px;
+  margin: 4px 3px 2px;
+  color: var(--arc-text-secondary);
+  font-size: 10.5px;
+}
+
+.v2-detail-share-fallback input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--arc-border-control);
+  border-radius: var(--arc-radius-xs);
+  padding: 6px 8px;
+  background: #141417;
+  color: var(--arc-text-primary);
+  font-family: var(--arc-font-mono);
+  font-size: 10.5px;
+}
+
+.v2-detail-share-error {
+  margin: 4px 6px 2px;
+  color: oklch(0.65 0.18 25);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
 .v2-store-span-all {
   grid-column: 1 / -1;
 }

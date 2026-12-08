@@ -76,6 +76,18 @@ fn should_reset_publisher_route(account_changed: bool, view: &UiV2View) -> bool 
         )
 }
 
+/// Progress of opening a shared game link.
+#[derive(Clone, PartialEq)]
+enum LinkStatus {
+    Opening,
+    Failed(String),
+}
+
+/// User-facing copy for a link that cannot be opened.
+fn link_failure_message(error: impl std::fmt::Display) -> String {
+    format!("Could not open the game link: {error}")
+}
+
 #[derive(Clone, PartialEq)]
 enum UiV2View {
     Store,
@@ -724,11 +736,88 @@ pub fn UiV2Root(relay_count: RwSignal<usize>) -> impl IntoView {
         }
     });
 
+    // ── Shared game links ───────────────────────────────────────────────
+    // Links arrive from the OS (`arcadestr://game/…`) or pasted into search.
+    // Only the newest request may navigate; older resolutions are dropped.
+    let link_status = RwSignal::new(None::<LinkStatus>);
+    let link_generation = StoredValue::new(0_u64);
+    let marketplace_store = crate::store::try_use_marketplace_store();
+    let open_listing_link = Callback::new(move |link: String| {
+        let pointer = match arcadestr_core::share_link::parse_listing_link(&link) {
+            Ok(pointer) => pointer,
+            Err(error) => {
+                link_status.set(Some(LinkStatus::Failed(link_failure_message(error))));
+                return;
+            }
+        };
+        let generation = link_generation.get_value().wrapping_add(1);
+        link_generation.set_value(generation);
+        // Already loaded by the store: open it now. The detail view refreshes
+        // ownership and the store page itself, so nothing is lost.
+        if let Some(listing) = marketplace_store
+            .as_ref()
+            .and_then(|store| store.get_by_coordinate(&pointer.publisher_npub, &pointer.identifier))
+        {
+            link_status.set(None);
+            navigate_guarded.run(UiV2View::Detail(listing, DetailOrigin::Store));
+            return;
+        }
+        link_status.set(Some(LinkStatus::Opening));
+        spawn_local(async move {
+            let result = crate::invoke_resolve_listing_link(link).await;
+            if link_generation.get_value() != generation {
+                return;
+            }
+            match result {
+                Ok(listing) => {
+                    link_status.set(None);
+                    navigate_guarded.run(UiV2View::Detail(listing, DetailOrigin::Store));
+                }
+                Err(error) => {
+                    link_status.set(Some(LinkStatus::Failed(link_failure_message(error))))
+                }
+            }
+        });
+    });
+
+    #[cfg(not(feature = "web"))]
+    Effect::new(move |_| {
+        let drain = move || {
+            spawn_local(async move {
+                match crate::invoke_take_pending_listing_links().await {
+                    // Several clicks before the app was ready: open the newest.
+                    Ok(links) => {
+                        if let Some(link) = links.into_iter().last() {
+                            open_listing_link.run(link);
+                        }
+                    }
+                    Err(err) => web_sys::console::error_1(
+                        &format!("[UiV2Root] Failed to read game links: {err}").into(),
+                    ),
+                }
+            });
+        };
+        spawn_local(async move {
+            // Listen before draining so a link arriving in between is not lost.
+            match crate::tauri_invoke::listen("listing-link-opened", move |_| drain()).await {
+                Ok(cleanup) => std::mem::forget(cleanup),
+                Err(err) => web_sys::console::error_1(
+                    &format!("[UiV2Root] Failed to subscribe game link listener: {err}").into(),
+                ),
+            }
+            drain();
+        });
+    });
+
     let navigate_store = Callback::new(move |_| navigate_guarded.run(UiV2View::Store));
     let navigate_browse = Callback::new(move |_| {
         navigate_guarded.run(UiV2View::Browse(BrowseRequest::default()));
     });
     let search_browse = Callback::new(move |query: String| {
+        if arcadestr_core::share_link::looks_like_listing_link(&query) {
+            open_listing_link.run(query);
+            return;
+        }
         navigate_guarded.run(UiV2View::Browse(BrowseRequest::for_query(query)));
     });
     let navigate_store_category = Callback::new(move |request: BrowseRequest| {
@@ -818,6 +907,19 @@ pub fn UiV2Root(relay_count: RwSignal<usize>) -> impl IntoView {
 
             <main id=ROUTE_FOCUS_FALLBACK_ID tabindex="-1" aria-label=move || page_title.get()>
                 <PageContainer wide=true full_height=true>
+                    {move || link_status.get().map(|status| match status {
+                        LinkStatus::Opening => view! {
+                            <p class="v2-store-notice v2-link-status" role="status">"Opening shared game…"</p>
+                        }
+                        .into_any(),
+                        LinkStatus::Failed(message) => view! {
+                            <div class="v2-store-notice v2-link-status v2-link-status-error" role="alert">
+                                <span>{message}</span>
+                                <button type="button" class="v2-btn-ghost" on:click=move |_| link_status.set(None)>"Dismiss"</button>
+                            </div>
+                        }
+                        .into_any(),
+                    })}
                     {move || match current_view.get() {
                         UiV2View::Store => view! {
                             <StoreFrontView on_select=on_select_listing on_browse=navigate_store_category />

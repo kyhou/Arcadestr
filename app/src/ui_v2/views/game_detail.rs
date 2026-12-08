@@ -922,6 +922,232 @@ fn refund_notice(status: &crate::ui_v2::refund_address::RefundAddressStatus) -> 
     }
 }
 
+/// Outcome of the latest share action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShareState {
+    Idle,
+    Working,
+    /// Copied; the trigger briefly confirms it.
+    Copied,
+    /// The clipboard refused; the menu shows the text to copy by hand.
+    CopyFailed(String),
+    Failed(String),
+}
+
+/// Which form of the link to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareTarget {
+    /// `https://arcadestr.com/game/…`, opens Arcadestr.
+    Link,
+    /// `nostr:naddr…`, opens in whatever Nostr client the OS prefers.
+    Nostr,
+}
+
+const SHARE_WRAP_ID: &str = "detail-share-wrap";
+const SHARE_TRIGGER_ID: &str = "detail-share-trigger";
+const SHARE_CONFIRM_MS: u64 = 2000;
+
+fn share_trigger_label(state: &ShareState) -> (&'static str, &'static str) {
+    match state {
+        ShareState::Working => ("hourglass_empty", "Copying…"),
+        ShareState::Copied => ("check", "Copied"),
+        _ => ("share", "Share"),
+    }
+}
+
+/// Starts a clipboard write. Call synchronously from the click handler:
+/// WebKit refuses writes that start after the click has been handled.
+fn start_clipboard_write(text: &str) -> Option<wasm_bindgen_futures::JsFuture> {
+    let window = web_sys::window()?;
+    Some(wasm_bindgen_futures::JsFuture::from(
+        window.navigator().clipboard().write_text(text),
+    ))
+}
+
+async fn finish_clipboard_write(write: Option<wasm_bindgen_futures::JsFuture>) -> bool {
+    match write {
+        Some(write) => write.await.is_ok(),
+        None => false,
+    }
+}
+
+fn share_text(link: arcadestr_core::share_link::ShareLink, target: ShareTarget) -> String {
+    match target {
+        ShareTarget::Link => link.web_url,
+        ShareTarget::Nostr => link.nostr_uri,
+    }
+}
+
+/// One "Share" control: a small menu offering the Arcadestr link (default) or
+/// the `nostr:` address for other clients. Success is confirmed on the trigger
+/// itself; the raw text only appears when the clipboard refuses it.
+#[component]
+fn ShareListingControls(listing: GameListing) -> impl IntoView {
+    use crate::ui_v2::components::{
+        close_transient_on_outside_pointer, close_transient_when_modal_opens,
+        focus_transient_invoker,
+    };
+
+    let state = RwSignal::new(ShareState::Idle);
+    let menu_open = RwSignal::new(false);
+    let confirm_generation = StoredValue::new(0_u64);
+    close_transient_on_outside_pointer(menu_open, format!("#{SHARE_WRAP_ID}"));
+    close_transient_when_modal_opens(menu_open);
+
+    // Built ahead of time so the clipboard write can start inside the click;
+    // the publisher relay lookup behind it can take seconds.
+    let prepared = RwSignal::new(None::<arcadestr_core::share_link::ShareLink>);
+    let publisher = listing.publisher_npub;
+    let listing_id = listing.id;
+    {
+        let publisher = publisher.clone();
+        let listing_id = listing_id.clone();
+        spawn_local(async move {
+            if let Ok(link) = crate::invoke_listing_share_link(publisher, listing_id).await {
+                let _ = prepared.try_set(Some(link));
+            }
+        });
+    }
+    let share = Callback::new(move |target: ShareTarget| {
+        if state.get_untracked() == ShareState::Working {
+            return;
+        }
+        state.set(ShareState::Working);
+        // Ready link: start the write now, inside the click.
+        let started = prepared.get_untracked().map(|link| {
+            let text = share_text(link, target);
+            let write = start_clipboard_write(&text);
+            (text, write)
+        });
+        let publisher = publisher.clone();
+        let listing_id = listing_id.clone();
+        spawn_local(async move {
+            let next = match started {
+                Some((text, write)) => {
+                    if finish_clipboard_write(write).await {
+                        ShareState::Copied
+                    } else {
+                        ShareState::CopyFailed(text)
+                    }
+                }
+                // Not ready yet: a late write may be refused, in which case
+                // the menu offers the text to copy by hand.
+                None => match crate::invoke_listing_share_link(publisher, listing_id).await {
+                    Ok(link) => {
+                        let _ = prepared.try_set(Some(link.clone()));
+                        let text = share_text(link, target);
+                        if finish_clipboard_write(start_clipboard_write(&text)).await {
+                            ShareState::Copied
+                        } else {
+                            ShareState::CopyFailed(text)
+                        }
+                    }
+                    Err(error) => ShareState::Failed(error),
+                },
+            };
+            if next == ShareState::Copied {
+                menu_open.set(false);
+                focus_transient_invoker(SHARE_TRIGGER_ID);
+                let generation = confirm_generation.get_value().wrapping_add(1);
+                confirm_generation.set_value(generation);
+                set_timeout(
+                    move || {
+                        if confirm_generation.try_get_value() == Some(generation)
+                            && state.try_get_untracked() == Some(ShareState::Copied)
+                        {
+                            state.set(ShareState::Idle);
+                        }
+                    },
+                    std::time::Duration::from_millis(SHARE_CONFIRM_MS),
+                );
+            }
+            state.set(next);
+        });
+    });
+    let working = move || state.get() == ShareState::Working;
+    let close_menu = move || {
+        menu_open.set(false);
+        focus_transient_invoker(SHARE_TRIGGER_ID);
+    };
+
+    view! {
+        <div id=SHARE_WRAP_ID class="arc-topbar-menu-wrap v2-detail-share">
+            <button
+                id=SHARE_TRIGGER_ID
+                type="button"
+                class="v2-btn-ghost v2-detail-share-trigger"
+                aria-haspopup="true"
+                aria-expanded=move || if menu_open.get() { "true" } else { "false" }
+                aria-controls="detail-share-menu"
+                on:click=move |_| {
+                    if !menu_open.get_untracked() && matches!(state.get_untracked(), ShareState::Failed(_) | ShareState::CopyFailed(_)) {
+                        state.set(ShareState::Idle);
+                    }
+                    menu_open.update(|open| *open = !*open);
+                }
+                on:keydown=move |event| {
+                    if event.key() == "Escape" && menu_open.get_untracked() {
+                        event.prevent_default();
+                        menu_open.set(false);
+                    }
+                }
+            >
+                <span class="material-symbols-outlined" aria-hidden="true">{move || share_trigger_label(&state.get()).0}</span>
+                <span role="status" aria-live="polite">{move || share_trigger_label(&state.get()).1}</span>
+            </button>
+
+            <Show when=move || menu_open.get()>
+                <div
+                    id="detail-share-menu"
+                    class="arc-topbar-menu arc-account-menu v2-detail-share-menu"
+                    role="group"
+                    aria-label="Share this game"
+                    on:keydown=move |event| {
+                        if event.key() == "Escape" {
+                            event.prevent_default();
+                            close_menu();
+                        }
+                    }
+                >
+                    <button type="button" disabled=working on:click=move |_| share.run(ShareTarget::Link)>
+                        <strong>"Copy link"</strong>
+                        <span>"Opens this page in Arcadestr"</span>
+                    </button>
+                    <button type="button" disabled=working on:click=move |_| share.run(ShareTarget::Nostr)>
+                        <strong>"Copy for Nostr clients"</strong>
+                        <span>"nostr: address for other apps"</span>
+                    </button>
+                    {move || match state.get() {
+                        ShareState::CopyFailed(text) => Some(view! {
+                            <label class="v2-detail-share-fallback">
+                                <span>"Copy failed. Select and copy:"</span>
+                                <input
+                                    type="text"
+                                    readonly=true
+                                    prop:value=text
+                                    on:focus=move |event| {
+                                        use wasm_bindgen::JsCast;
+                                        if let Some(input) = event
+                                            .target()
+                                            .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                        {
+                                            input.select();
+                                        }
+                                    }
+                                />
+                            </label>
+                        }.into_any()),
+                        ShareState::Failed(error) => Some(view! {
+                            <p class="v2-detail-share-error" role="alert">{format!("Could not create a link: {error}")}</p>
+                        }.into_any()),
+                        _ => None,
+                    }}
+                </div>
+            </Show>
+        </div>
+    }
+}
+
 #[component]
 pub fn GameDetailView(
     listing: GameListing,
@@ -2211,12 +2437,18 @@ pub fn GameDetailView(
     let listing_hero_for_header = hero_image.clone();
     let artwork_title = title.clone();
 
+    let shareable_listing =
+        (listing.source == ListingSource::Nip99Listing).then(|| listing.clone());
+
     view! {
         <section class="v2-detail-wrap">
-            <button class="v2-btn-ghost v2-detail-back" on:click=move |_| on_back.run(())>
-                <span aria-hidden="true">"<"</span>
-                "Back to browse"
-            </button>
+            <div class="v2-detail-topline">
+                <button class="v2-btn-ghost v2-detail-back" on:click=move |_| on_back.run(())>
+                    <span aria-hidden="true">"<"</span>
+                    "Back to browse"
+                </button>
+                {shareable_listing.map(|listing| view! { <ShareListingControls listing=listing /> })}
+            </div>
 
             <div class="v2-detail-layout">
                 <main class="v2-detail-main-column">
