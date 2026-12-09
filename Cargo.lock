@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "arcadestr-app"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "arcadestr-core",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "arcadestr-core"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "arcadestr-desktop"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arcadestr-app",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "arcadestr-web"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "arcadestr-app",
  "console_error_panic_hook",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "arcadestr-xtask"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "sha2",
 ]

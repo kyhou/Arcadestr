@@ -1,10 +1,10 @@
 # Releases
 
-Arcadestr desktop releases are GitHub pre-releases with installers for Linux,
+Arcadestr desktop releases are stable GitHub releases with installers for Linux,
 Windows and macOS, built by `.github/workflows/release.yml` from a `vX.Y.Z`
 tag. Building never needs the adp-server repository. The release version is
 the workspace version in `Cargo.toml` (mirrored in `desktop/tauri.conf.json`).
-It is independent of the ADP protocol version (`0.3.0`).
+It is independent of the ADP protocol version.
 
 ## Installing a release
 
