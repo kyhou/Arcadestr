@@ -139,6 +139,7 @@ impl Server {
             allow_insecure_lnurl: true,
             download_token_ttl_secs: 900,
             file_reverify_interval_secs: 0,
+            quote_deadlines: Default::default(),
         };
         let relay = RelayClient::connect_with_timeout(
             operator.clone(),

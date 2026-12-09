@@ -1056,6 +1056,7 @@ async fn failure(root: &Path) -> Result<Value> {
         allow_insecure_lnurl: true,
         download_token_ttl_secs: 900,
         file_reverify_interval_secs: 3600,
+        quote_deadlines: Default::default(),
     };
     let relay_server =
         Arc::new(RelayClient::connect(carol.clone(), &cfg.relays, base.clone()).await?);
