@@ -30,6 +30,44 @@ pub fn fetch_hang_guard(sdk_deadline: Duration) -> Duration {
     sdk_deadline.saturating_add(FETCH_HANG_GRACE)
 }
 
+/// Why a relay query ended without EOSE.
+#[derive(Debug)]
+enum QueryFailure {
+    Closed(String),
+    Disconnected,
+    AuthenticationFailed,
+    Failed(String),
+    Timeout,
+}
+
+impl From<QueryFailure> for RelayManagerError {
+    fn from(failure: QueryFailure) -> Self {
+        match failure {
+            QueryFailure::Closed(message) => Self::Connection(message),
+            QueryFailure::Disconnected => Self::Connection("relay disconnected before EOSE".into()),
+            QueryFailure::AuthenticationFailed => {
+                Self::Connection("relay stopped before EOSE".into())
+            }
+            QueryFailure::Failed(message) => Self::Connection(message),
+            QueryFailure::Timeout => Self::QueryTimeout,
+        }
+    }
+}
+
+impl From<QueryFailure> for crate::relay_evidence::RelayOutcome {
+    fn from(failure: QueryFailure) -> Self {
+        match failure {
+            QueryFailure::Closed(message) => Self::from_closed(&message),
+            QueryFailure::Disconnected => Self::Disconnected,
+            QueryFailure::AuthenticationFailed => {
+                Self::AuthRequired("authentication failed".into())
+            }
+            QueryFailure::Failed(message) => Self::Failed(message),
+            QueryFailure::Timeout => Self::TimedOut,
+        }
+    }
+}
+
 /// Fetch completion requires an explicit EOSE for this subscription. Even the
 /// SDK's per-relay fetch helper can end with Ok(empty) when its activity channel
 /// closes on timeout/disconnect, so consume relay notifications directly.
@@ -40,6 +78,18 @@ async fn query_relay(
     deadline: Duration,
     events: Arc<std::sync::Mutex<Vec<Event>>>,
 ) -> Result<(), RelayManagerError> {
+    query_relay_classified(relay, id, filter, deadline, events)
+        .await
+        .map_err(RelayManagerError::from)
+}
+
+async fn query_relay_classified(
+    relay: nostr_sdk::Relay,
+    id: nostr_sdk::SubscriptionId,
+    filter: Filter,
+    deadline: Duration,
+    events: Arc<std::sync::Mutex<Vec<Event>>>,
+) -> Result<(), QueryFailure> {
     use nostr_sdk::pool::relay::RelayNotification;
     use nostr_sdk::{RelayMessage, SubscribeAutoCloseOptions, SubscribeOptions};
 
@@ -54,12 +104,12 @@ async fn query_relay(
                 )),
             )
             .await
-            .map_err(|error| RelayManagerError::Connection(error.to_string()))?;
+            .map_err(|error| QueryFailure::Failed(error.to_string()))?;
         loop {
             let notification = notifications
                 .recv()
                 .await
-                .map_err(|error| RelayManagerError::Connection(error.to_string()))?;
+                .map_err(|error| QueryFailure::Failed(error.to_string()))?;
             match notification {
                 RelayNotification::Message { message } => match message {
                     RelayMessage::Event {
@@ -71,7 +121,7 @@ async fn query_relay(
                         {
                             events
                                 .lock()
-                                .map_err(|_| RelayManagerError::Lock)?
+                                .map_err(|_| QueryFailure::Failed("lock poisoned".into()))?
                                 .push(event.into_owned());
                         }
                     }
@@ -84,21 +134,18 @@ async fn query_relay(
                         subscription_id,
                         message,
                     } if subscription_id.as_ref() == &id => {
-                        return Err(RelayManagerError::Connection(message.into_owned()));
+                        return Err(QueryFailure::Closed(message.into_owned()));
                     }
                     _ => {}
                 },
                 RelayNotification::RelayStatus { status }
                     if status != nostr_sdk::RelayStatus::Connected =>
                 {
-                    return Err(RelayManagerError::Connection(
-                        "relay disconnected before EOSE".into(),
-                    ));
+                    return Err(QueryFailure::Disconnected);
                 }
-                RelayNotification::Shutdown | RelayNotification::AuthenticationFailed => {
-                    return Err(RelayManagerError::Connection(
-                        "relay stopped before EOSE".into(),
-                    ));
+                RelayNotification::Shutdown => return Err(QueryFailure::Disconnected),
+                RelayNotification::AuthenticationFailed => {
+                    return Err(QueryFailure::AuthenticationFailed)
                 }
                 _ => {}
             }
@@ -108,8 +155,115 @@ async fn query_relay(
     if let Err(error) = relay.unsubscribe(&id).await {
         debug!("Relay subscription cleanup failed: {error}");
     }
-    result.map_err(|_| RelayManagerError::QueryTimeout)?
+    result.map_err(|_| QueryFailure::Timeout)?
 }
+
+/// Resolved addresses of one relay host and when they were resolved.
+type CachedAddresses = (std::time::Instant, Vec<std::net::IpAddr>);
+
+/// Cached DNS answers used to group relays by operator.
+static RELAY_ADDRESSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CachedAddresses>>,
+> = std::sync::LazyLock::new(Default::default);
+const RELAY_ADDRESS_TTL: Duration = Duration::from_secs(600);
+
+/// Resolved addresses of a relay URL's host, cached. Failures resolve to no
+/// addresses: grouping then falls back to the domain and known operators.
+async fn relay_addresses(url: &str) -> Vec<std::net::IpAddr> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str().map(str::to_owned) else {
+        return Vec::new();
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let key = format!("{host}:{port}");
+    if let Ok(cache) = RELAY_ADDRESSES.lock() {
+        if let Some((at, addresses)) = cache.get(&key) {
+            if at.elapsed() < RELAY_ADDRESS_TTL {
+                return addresses.clone();
+            }
+        }
+    }
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let addresses = match timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(found)) => {
+            let mut ips = found.map(|a| a.ip()).collect::<Vec<_>>();
+            ips.sort();
+            ips.dedup();
+            ips
+        }
+        _ => return Vec::new(),
+    };
+    if let Ok(mut cache) = RELAY_ADDRESSES.lock() {
+        cache.insert(key, (std::time::Instant::now(), addresses.clone()));
+    }
+    addresses
+}
+
+/// Comparison key for relay URLs: the client keeps URLs in whatever form they
+/// were added (with or without a trailing slash, host case), so role lookups
+/// compare canonical forms.
+fn relay_key(url: &str) -> String {
+    match url::Url::parse(url.trim()) {
+        Ok(parsed) => {
+            let mut key = format!(
+                "{}://{}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or_default().to_ascii_lowercase()
+            );
+            if let Some(port) = parsed.port() {
+                key.push_str(&format!(":{port}"));
+            }
+            let path = parsed.path().trim_end_matches('/');
+            key.push_str(path);
+            if let Some(query) = parsed.query() {
+                key.push('?');
+                key.push_str(query);
+            }
+            key
+        }
+        Err(_) => url.trim().to_owned(),
+    }
+}
+
+/// Publisher relays are untrusted input whose empty answers can count as
+/// coverage, so plain `ws://` (forgeable by anyone on the path) is accepted
+/// only for loopback hosts, which local development and tests use.
+fn publisher_relay_transport_allowed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "wss" => true,
+        "ws" => match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(host)) => host == "localhost",
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The only kind a filter selects, when it selects exactly one.
+fn single_kind(filter: &Filter) -> Option<u16> {
+    let kinds = filter.kinds.as_ref()?;
+    (kinds.len() == 1)
+        .then(|| kinds.iter().next().map(|kind| kind.as_u16()))
+        .flatten()
+}
+
+/// Maximum publisher write relays used as evidence sources per query.
+pub const MAX_PUBLISHER_EVIDENCE_RELAYS: usize = 5;
 
 /// Configuration for relay manager
 #[derive(Debug, Clone)]
@@ -244,6 +398,8 @@ pub struct RelayManager {
     event_sender: Option<broadcast::Sender<RelayConnectionEvent>>,
     /// Track last known connection states for change detection
     last_known_states: Arc<RwLock<std::collections::HashMap<String, bool>>>,
+    /// Observed per-kind relay compatibility (diagnostics only, expiring).
+    capabilities: Arc<std::sync::Mutex<crate::relay_evidence::RelayCapabilities>>,
 }
 
 impl RelayManager {
@@ -278,6 +434,7 @@ impl RelayManager {
             shutdown: Arc::new(RwLock::new(false)),
             event_sender,
             last_known_states: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            capabilities: Arc::default(),
         };
 
         if let Some(debug_relays) = manager.config.debug_relays.clone() {
@@ -723,65 +880,183 @@ impl RelayManager {
         }
     }
 
-    /// Query every configured relay once, under one deadline, and report which
-    /// relays completed (EOSE) with their events. Disconnected, failed or timed
-    /// out relays are reported as incomplete; any valid events they delivered
-    /// are kept separately and never count as coverage.
-    pub async fn fetch_relay_coverage(
+    /// Query the evidence set once, under one per-relay deadline, and record
+    /// one observation per relay (`crate::relay_evidence`).
+    ///
+    /// The query set is fixed before querying: trusted relays plus up to
+    /// [`MAX_PUBLISHER_EVIDENCE_RELAYS`] of the publisher's declared write
+    /// relays. Other relays the client holds are also asked (indexers
+    /// excluded); their events are candidates only. A relay that is not
+    /// connected gets the same deadline to connect before it is recorded as
+    /// unreachable; it is never silently dropped. In debug-relay mode with
+    /// discovery blocked, publisher relays are not used.
+    pub async fn fetch_relay_evidence(
         &self,
         filter: Filter,
         deadline: Duration,
-    ) -> crate::checkout_freshness::RelayCoverage {
-        let mut coverage = crate::checkout_freshness::RelayCoverage::default();
-        let mut queries = FuturesUnordered::new();
+        publisher_relays: Option<Vec<String>>,
+    ) -> crate::relay_evidence::RelayEvidence {
+        use crate::relay_evidence::{RelayEvidence, RelayObservation, RelayOutcome, RelayRoles};
         let trusted = self.trusted_relay_urls().await;
         let indexers = normalized_relay_urls(INDEXER_RELAYS.iter().map(|url| url.to_string()));
+        let publisher_relays = if self.blocks_discovery() {
+            None
+        } else {
+            publisher_relays.map(|relays| {
+                let mut seen = std::collections::HashSet::new();
+                relays
+                    .into_iter()
+                    .filter_map(|url| nostr_sdk::RelayUrl::parse(&url).ok())
+                    .map(|url| url.to_string())
+                    .filter(|url| publisher_relay_transport_allowed(url))
+                    .filter(|url| seen.insert(url.clone()))
+                    .take(MAX_PUBLISHER_EVIDENCE_RELAYS)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let publisher: std::collections::HashSet<String> =
+            publisher_relays.iter().flatten().cloned().collect();
+        for url in &publisher {
+            if let Err(error) = self.add_discovered_relay(url.clone()).await {
+                debug!("Publisher relay {url} not added: {error}");
+            }
+        }
+
+        let trusted_keys: std::collections::HashSet<String> =
+            trusted.iter().map(|url| relay_key(url)).collect();
+        let publisher_keys: std::collections::HashSet<String> =
+            publisher.iter().map(|url| relay_key(url)).collect();
+        let indexers: std::collections::HashSet<String> =
+            indexers.iter().map(|url| relay_key(url)).collect();
+        let roles_of = |url: &str| RelayRoles {
+            trusted: trusted_keys.contains(&relay_key(url)),
+            publisher_write: publisher_keys.contains(&relay_key(url)),
+        };
+        // Keyed canonically; the value keeps the client's own URL form.
+        let mut relays = std::collections::BTreeMap::new();
         for (url, relay) in self.client.relays().await {
             let url = url.to_string();
+            let roles = roles_of(&url);
             // Indexers can't hold this evidence; querying them only adds waiting.
-            if indexers.contains(&url) && !trusted.contains(&url) {
+            if indexers.contains(&relay_key(&url)) && !roles.is_evidence_source() {
                 continue;
             }
-            if !relay.is_connected() {
-                coverage.incomplete.push(url);
-                continue;
-            }
+            relays.insert(relay_key(&url), (url, Some(relay)));
+        }
+        for url in trusted.iter().chain(&publisher) {
+            relays
+                .entry(relay_key(url))
+                .or_insert_with(|| (url.clone(), None));
+        }
+
+        let mut queries = FuturesUnordered::new();
+        for (_, (url, relay)) in relays {
             let filter = filter.clone();
+            let roles = roles_of(&url);
             queries.push(async move {
-                let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let id = nostr_sdk::SubscriptionId::generate();
-                let result = query_relay(
-                    relay.clone(),
-                    id.clone(),
-                    filter,
-                    deadline,
-                    Arc::clone(&events),
-                )
-                .await;
-                if let Err(error) = relay.unsubscribe(&id).await {
-                    debug!("Coverage subscription cleanup failed: {error}");
+                let started = std::time::Instant::now();
+                let addresses = relay_addresses(&url);
+                let query = async {
+                    let Some(relay) = relay else {
+                        return (RelayOutcome::Unreachable, Vec::new());
+                    };
+                    if !relay.is_connected() {
+                        relay.connect();
+                        relay.wait_for_connection(deadline).await;
+                    }
+                    if !relay.is_connected() {
+                        return (RelayOutcome::Unreachable, Vec::new());
+                    }
+                    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let id = nostr_sdk::SubscriptionId::generate();
+                    let remaining = deadline.saturating_sub(started.elapsed());
+                    let result =
+                        query_relay_classified(relay, id, filter, remaining, Arc::clone(&events))
+                            .await;
+                    let events = events
+                        .lock()
+                        .map(|mut events| std::mem::take(&mut *events))
+                        .unwrap_or_default();
+                    match result {
+                        Ok(()) => (RelayOutcome::Completed, events),
+                        Err(failure) => (RelayOutcome::from(failure), events),
+                    }
+                };
+                let (addresses, (outcome, events)) = futures::join!(addresses, query);
+                if !outcome.is_completed() {
+                    warn!("Relay {url} did not complete the evidence query: {outcome:?}");
                 }
-                let events = events
-                    .lock()
-                    .map(|mut events| std::mem::take(&mut *events))
-                    .unwrap_or_default();
-                (url, result, events)
+                (
+                    addresses,
+                    RelayObservation {
+                        url,
+                        operator: String::new(),
+                        roles,
+                        outcome,
+                        events,
+                        elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    },
+                )
             });
         }
-        while let Some((url, result, events)) = queries.next().await {
-            match result {
-                Ok(()) => {
-                    coverage.completed.insert(url, events);
-                }
-                Err(error) => {
-                    warn!("Relay {url} did not complete the coverage query: {error}");
-                    coverage.incomplete.push(url);
-                    coverage.partial_events.extend(events);
-                }
+        let mut addresses = Vec::new();
+        let mut observations = Vec::new();
+        while let Some((resolved, observation)) = queries.next().await {
+            addresses.push((observation.url.clone(), resolved));
+            observations.push(observation);
+        }
+        let groups = crate::relay_evidence::group_operators(
+            &addresses,
+            crate::relay_evidence::KNOWN_SHARED_OPERATORS,
+        );
+        for observation in &mut observations {
+            if let Some(group) = groups.get(&observation.url) {
+                observation.operator = group.clone();
             }
         }
-        // Discovered relays never decide whether evidence is sufficient.
-        coverage.restricted_to(&trusted)
+        observations.sort_by(|a, b| a.url.cmp(&b.url));
+        let evidence = RelayEvidence {
+            observations,
+            publisher_relays,
+        };
+        if let Some(kind) = single_kind(&filter) {
+            if let Ok(mut capabilities) = self.capabilities.lock() {
+                let now = nostr_sdk::Timestamp::now().as_secs();
+                capabilities.prune(now);
+                capabilities.record_evidence(&evidence, kind, now);
+            }
+        }
+        evidence
+    }
+
+    /// Records a publication report's per-relay results for `kind`.
+    pub fn record_publication(
+        &self,
+        report: &crate::checkout_freshness::PublicationReport,
+        kind: u16,
+    ) {
+        let relays = report
+            .relays
+            .iter()
+            .map(|r| (r.url.clone(), r.accepted, r.error.clone(), r.holds_event))
+            .collect::<Vec<_>>();
+        if let Ok(mut capabilities) = self.capabilities.lock() {
+            capabilities.record_publication(&relays, kind, nostr_sdk::Timestamp::now().as_secs());
+        }
+    }
+
+    /// Current capability observation for a relay and kind, if fresh.
+    pub fn relay_capability(
+        &self,
+        url: &str,
+        kind: u16,
+    ) -> Option<crate::relay_evidence::CapabilityObservation> {
+        let now = nostr_sdk::Timestamp::now().as_secs();
+        self.capabilities
+            .lock()
+            .ok()
+            .and_then(|capabilities| capabilities.get(url, kind, now).cloned())
     }
 
     /// URLs of the general-purpose relays the application chose (defaults, the
@@ -789,14 +1064,22 @@ impl RelayManager {
     /// the client's relay keys. Relays learned at runtime from NIP-65 lists or
     /// hints, and indexers (which only store profile and relay-list kinds), are
     /// excluded.
+    ///
+    /// With debug relays configured, the debug relays are the whole trusted
+    /// set: the built-in discovery relays are never connected then, and a
+    /// trusted relay the client never asks would be recorded as unreachable.
     pub async fn trusted_relay_urls(&self) -> std::collections::HashSet<String> {
+        let discovery = DISCOVERY_RELAYS
+            .iter()
+            .filter(|url| !INDEXER_RELAYS.contains(url))
+            .filter(|_| self.config.debug_relays.is_none())
+            .map(|url| url.to_string());
         normalized_relay_urls(
-            self.pool.trusted_relays().await.into_iter().chain(
-                DISCOVERY_RELAYS
-                    .iter()
-                    .filter(|url| !INDEXER_RELAYS.contains(url))
-                    .map(|url| url.to_string()),
-            ),
+            self.pool
+                .trusted_relays()
+                .await
+                .into_iter()
+                .chain(discovery),
         )
     }
 
@@ -1167,6 +1450,41 @@ mod tests {
             assert!(trusted.is_disjoint(&normalized(url)), "{url} is an indexer");
         }
         assert!(trusted.is_disjoint(&normalized("wss://outbox.example.com")));
+    }
+
+    #[tokio::test]
+    async fn debug_relays_are_the_whole_trusted_set() {
+        let config = RelayManagerConfig {
+            debug_relays: Some(vec!["ws://127.0.0.1:1".to_string()]),
+            block_discovery: true,
+            ..RelayManagerConfig::default()
+        };
+        let manager = RelayManager::new("debug-trusted".to_string(), config, None)
+            .await
+            .unwrap();
+        let trusted = manager.trusted_relay_urls().await;
+        assert_eq!(trusted.len(), 1, "{trusted:?}");
+        assert!(trusted
+            .iter()
+            .all(|url| relay_key(url) == "ws://127.0.0.1:1"));
+    }
+
+    #[test]
+    fn relay_keys_ignore_trailing_slash_and_host_case() {
+        assert_eq!(
+            relay_key("wss://Relay.Example.com/"),
+            relay_key("wss://relay.example.com")
+        );
+        assert_ne!(
+            relay_key("wss://relay.example.com/a"),
+            relay_key("wss://relay.example.com")
+        );
+        assert!(publisher_relay_transport_allowed("wss://relay.example.com"));
+        assert!(publisher_relay_transport_allowed("ws://127.0.0.1:7777"));
+        assert!(!publisher_relay_transport_allowed("ws://relay.example.com"));
+        assert!(!publisher_relay_transport_allowed(
+            "https://relay.example.com"
+        ));
     }
 
     #[tokio::test]

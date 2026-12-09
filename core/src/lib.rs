@@ -162,6 +162,7 @@ pub mod checkout_freshness;
 pub mod durable_payments;
 #[cfg(feature = "native")]
 pub mod purchase_execution;
+pub mod relay_evidence;
 #[cfg(feature = "native")]
 pub mod settlement_recovery;
 

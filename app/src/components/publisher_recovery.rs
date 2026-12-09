@@ -665,7 +665,9 @@ fn publish_progress(
     {
         progress.done.push("distribution server set up");
     }
-    if relayed(30406) {
+    if relayed(u64::from(
+        arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND,
+    )) {
         progress.done.push("access permission published");
     }
     if operation.artifact_hash.is_some() {
@@ -842,12 +844,12 @@ mod checkpoint_label_tests {
             step(
                 "signed_event",
                 "acknowledged",
-                serde_json::json!({"kind":30406}),
+                serde_json::json!({"kind":arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND}),
             ),
             step(
                 "relay",
                 "acknowledged",
-                serde_json::json!({"event":{"kind":30406}}),
+                serde_json::json!({"event":{"kind":arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND}}),
             ),
         ];
         assert_eq!(

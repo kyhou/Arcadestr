@@ -319,8 +319,8 @@ async fn gate7_campaignless_grant_discovery_and_revocation_across_clients() {
 
 /// ADP-01 §Relay selection (gap C5): a listing held only by the publisher's
 /// NIP-65 write relay is found, because that relay is preferred for reads.
-/// The outbox relay is a discovered relay, so it never counts toward the
-/// checkout quorum. Loopback relays only.
+/// The outbox relay is a publisher-role evidence source: it can be a replica,
+/// but never the trusted one the checkout policy requires. Loopback relays only.
 #[tokio::test]
 async fn publisher_nip65_write_relay_is_preferred_without_counting_as_evidence() {
     let temp = tempfile::tempdir().expect("isolated root");
@@ -363,18 +363,35 @@ async fn publisher_nip65_write_relay_is_preferred_without_counting_as_evidence()
         let manager = shared.lock().await.clone();
         manager
     };
-    let coverage = manager
-        .fetch_relay_coverage(
+    let evidence = manager
+        .fetch_relay_evidence(
             nostr::Filter::new()
                 .kind(nostr::Kind::Custom(30402))
                 .author(publisher.public_key())
                 .identifier("outbox-game"),
             Duration::from_secs(5),
+            Some(vec![outbox_url.clone()]),
         )
         .await;
-    assert_eq!(coverage.configured(), 1, "only the configured relay counts");
-    assert!(
-        coverage.partial_events.iter().any(|e| e.id == listing.id),
-        "the outbox relay still contributes positive evidence"
+    let outbox = evidence
+        .observations
+        .iter()
+        .find(|o| o.url.trim_end_matches('/') == outbox_url.trim_end_matches('/'))
+        .expect("the outbox relay was asked");
+    assert!(outbox.roles.publisher_write && !outbox.roles.trusted);
+    assert!(outbox.events.iter().any(|e| e.id == listing.id), "{outbox:?}");
+    let checked = arcadestr_core::checkout_freshness::evaluate_checkout_listing(
+        &coordinate,
+        None,
+        &evidence,
+        &[],
+        arcadestr_core::checkout_freshness::FreshnessPolicy::standard(),
+    );
+    assert_eq!(
+        checked,
+        arcadestr_core::checkout_freshness::ListingFreshness::Unavailable(
+            arcadestr_core::checkout_freshness::EvidenceShortfall::NoTrustedReplica
+        ),
+        "the publisher's relay alone never satisfies checkout"
     );
 }

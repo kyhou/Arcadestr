@@ -91,7 +91,7 @@ pub(crate) fn signing_key(event: &UnsignedEvent) -> Option<String> {
     let kind = event.kind.as_u16();
     let field = match kind {
         30402 | 30407 | 1031 | 1030 => "d",
-        30406 => "a",
+        arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND => "a",
         _ => return None,
     };
     let identity = event.tags.iter().find_map(|tag| {
@@ -100,7 +100,7 @@ pub(crate) fn signing_key(event: &UnsignedEvent) -> Option<String> {
             .then(|| values.get(1).cloned())
             .flatten()
     })?;
-    if kind == 30406 {
+    if kind == arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND {
         let tag_value = |name: &str| {
             event.tags.iter().find_map(|tag| match tag.as_slice() {
                 [key, value] if key == name => Some(value.clone()),
@@ -123,7 +123,9 @@ pub(crate) async fn retained_signature(unsigned: &UnsignedEvent) -> Result<Optio
     // Phase 4 retained a single authority per coordinate. Keep that exact event
     // recoverable; its operator/status still must match the requested signature.
     let mut step = journal.step(&key).await?;
-    if step.is_none() && unsigned.kind.as_u16() == 30406 {
+    if step.is_none()
+        && unsigned.kind.as_u16() == arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND
+    {
         let old_key = key
             .rsplitn(3, ':')
             .last()
@@ -727,10 +729,13 @@ pub(crate) async fn reconcile_authorizations(
     // Retained authority must name the game this operation will finish
     // under, which may differ from a provisional recorded coordinate.
     let coordinate = effective_listing_coordinate(&journal.publisher, &operation, &steps)?;
-    for step in steps
-        .into_iter()
-        .filter(|step| step.kind == "signed_event" && step.step_id.starts_with("signed:30406:"))
-    {
+    for step in steps.into_iter().filter(|step| {
+        step.kind == "signed_event"
+            && step.step_id.starts_with(&format!(
+                "signed:{}:",
+                arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND
+            ))
+    }) {
         let event: Event =
             serde_json::from_value(step.intent).map_err(|_| "Invalid retained authorization")?;
         event
@@ -743,7 +748,9 @@ pub(crate) async fn reconcile_authorizations(
         match manager
             .fetch_events_streaming(
                 nostr::Filter::new()
-                    .kind(nostr::Kind::Custom(30406))
+                    .kind(nostr::Kind::Custom(
+                        arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND,
+                    ))
                     .author(event.pubkey),
                 10,
                 10,
@@ -788,7 +795,16 @@ pub(crate) async fn reconcile_authorizations(
         }
         if !already_seen {
             session.ensure_current()?;
-            crate::adp_commands::publish_event(state, &event, session).await?;
+            let acks = crate::adp_commands::publish_event(state, &event, session).await?;
+            let report =
+                crate::adp_commands::confirm_event_replicated(state, &event, acks, session).await?;
+            if !report.replicated {
+                return Err(format!(
+                    "The access permission was republished but isn't confirmed on enough relays: {}. {}",
+                    report.shortfall.as_deref().unwrap_or("not replicated"),
+                    report.summary()
+                ));
+            }
         } else if let Some(journal) = before_publish(&event).await? {
             journal
                 .ack(&format!("relay:{}", event.id), json!({"accepted":true}))

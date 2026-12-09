@@ -248,10 +248,10 @@ arcadestr/
 │   │   ├── campaign_discovery.rs # Pointer plus authoritative campaign discovery
 │   │   ├── entitlements.rs   # Implementation-local provisional grant parsing and validation
 │   │   ├── entitlements_repository.rs # Validated grant persistence and history
-│   │   ├── authorization.rs  # Kind-30406 fulfillment authorization lifecycles
+│   │   ├── authorization.rs  # kind-1035 fulfillment authorization lifecycles
 │   │   ├── adp_client.rs     # ADP HTTP client: provision, upload, purchase, download
 │   │   ├── adp_discovery.rs  # Kind-30403 ADP server discovery and parsing
-│   │   ├── adp_publish.rs    # Validated kind-30402 listing and kind-30406 authorization builders
+│   │   ├── adp_publish.rs    # Validated kind-30402 listing and kind-1035 authorization builders
 │   │   ├── adp_publish_contract.rs # Typed publication/edit/partial-success contracts
 │   │   ├── archive_inspection_contract.rs # Opaque selection/query IPC contracts and typed failures
 │   │   ├── archive_inspection/ # Bounded native archive indexing
@@ -311,7 +311,7 @@ arcadestr/
 │   │   ├── 008_download_tokens.sql # Buyer/server-scoped credentials
 │   │   ├── 009_installations.sql # Installations, profiles, manifests, retained packages
 │   │   ├── 010_entitlements.sql # Validated grant events
-│   │   ├── 011_authorization_roots.sql # Kind-30406 audit roots
+│   │   ├── 011_authorization_roots.sql # kind-1035 audit roots
 │   │   ├── 012_library_games.sql # Account library
 │   │   ├── 013_store_pages.sql # Validated Store Pages
 │   │   ├── 014_store_page_listing_events.sql # Signed reciprocal listings
@@ -656,7 +656,7 @@ pub fn build_adp_listing_event_builder(
 - Edits load and signature/filter-verify the authoritative listing. Its identity, fulfillment metadata, package/launch tier, and profile removals are authoritative; unmanaged tags survive, while current form-owned pricing, policy, campaigns, platforms, package, launch, and defaults replace their prior values.
 - Artifact reuse is allowed only for one authoritative hash with no newly added server. Any launch tier requires a resolved file hash. A legacy `file_path` or unleased replacement archive is rejected.
 - For a new upload, `preflight_upload_capacity` checks **all** selected servers' `max_upload_bytes` before signer interaction, provisioning, authorization, relay publication, or upload. Legacy servers with no declared maximum remain usable.
-- Delegated fulfillment validates or repairs kind-30406 authority. The final `AdpListingPublishInput` is validated, signed once, broadcast, and confirmed on at least two relays before the leased archive uploads sequentially with NIP-98.
+- Delegated fulfillment validates or repairs kind-1035 authority. The final `AdpListingPublishInput` is validated, signed once, broadcast, and confirmed on at least two relays before the leased archive uploads sequentially with NIP-98.
 - Uploads remain non-transactional. `PublishAdpListingError::PartialPublication { cause, successful_servers }` records exact progress. Retry state merges those servers with the current form and authoritative partial listing: user changes win for managed fields, unknown tags survive, and the same generated coordinate/hash is reused without duplicating completed uploads.
 
 ### 4.3 Data Flow Diagram
@@ -1422,7 +1422,7 @@ Startup also runs interrupted-installation recovery before stale `Installing` ro
 | `core::campaign_discovery` | Pointer plus authoritative campaign lookup | `CampaignDiscoveryService` | Resolve hinted roots and publisher `#a` fallback |
 | `core::entitlements` | Implementation-local provisional grant chains | Grant event/chain types | Validate immutable buyer/game/source chains |
 | `core::entitlements_repository` | Validated grant persistence | `EntitlementsRepository`, `EntitlementHistoryRecord` | `ingest_event()`, `history_for_buyer()` |
-| `core::authorization` | Kind-30406 fulfillment authority | Authorization lifecycle types | Resolve active/revoked delegated authority |
+| `core::authorization` | kind-1035 fulfillment authority | Authorization lifecycle types | Resolve active/revoked delegated authority |
 | `core::adp_protocol` | Shared experimental protocol constants | Kinds 1030/1031 and tag names | Central vocabulary for campaigns and grants |
 | `core::adp_client` | ADP HTTP protocol | `AdpClient`, `DownloadAuth`, `AdpClientError` | `well_known()`, `provision()`, `upload()`, `purchase_confirm()`, `download()` |
 | `core::adp_discovery` | ADP server discovery | `AdpServerAnnouncement` | `discover_adp_servers()`, `parse_adp_server_announcements()` |
@@ -2090,6 +2090,25 @@ async fn fetch_marketplace_stream(
 - **EOSE is per relay**: A relay succeeds only after its own end-of-stored-events response, including a valid empty result. Closed, disconnected, or silent relays are failed/timed out rather than reclassified as empty.
 - **Safe partial retention**: Events received before EOSE or another relay's failure are retained only after signature and query-filter verification; malformed/tampered events never reach callbacks or persistence.
 - **Truthful completion**: Any failed or timed-out relay returns `RelayManagerError::FetchIncomplete { succeeded, failed, timed_out, events }`. The frontend keeps already emitted listings and an error, but `marketplace-complete-*` and cache-freshness state are emitted/advanced only when every queried relay succeeds.
+
+### 8.8a Relay evidence and checkout freshness
+
+ADR: `docs/adr/0001-relay-evidence.md`; operations guide: `docs/relay-evidence.md`.
+
+- `core::relay_evidence`: `RelayObservation`/`RelayEvidence` (one row per relay
+  asked: roles trusted/publisher, operator group, `RelayOutcome`, events,
+  latency), `group_operators`, `operator_majority_events` (terms evidence), and
+  the expiring `RelayCapabilities` cache (diagnostics only).
+- `RelayManager::fetch_relay_evidence(filter, deadline, publisher_relays)`:
+  fixed query set (trusted + ≤ 5 publisher write relays), waits for each relay to
+  connect within the deadline, classifies CLOSED/auth/timeouts, groups operators.
+- `core::checkout_freshness`: `evaluate_checkout_listing` (newest candidate,
+  same-timestamp conflict, ≥ 2 replica operators with ≥ 1 trusted, publisher
+  coverage), `event_replication_shortfall`, `PublicationReport`.
+- Desktop: `resolve_checkout_listing` → `CheckoutListing` (verdict + evidence +
+  user-facing description); publication uses `confirm_listing_publication` /
+  `confirm_event_publication` so "published" means "a buyer's checkout accepts it".
+- Shared fixtures: `core/tests/fixtures/relay-evidence/` (byte-identical to adp-server).
 
 ### 8.9 NIP-58 Badge System
 
@@ -2905,7 +2924,7 @@ Marketplace streams no longer use static event names. Inspect the `requestId` ar
 | **ADP commercial terms** | Experimental immutable operator-signed kind 1032 root, accepted by exact `adp_terms` reference in the developer's signed listing. |
 | **Split quote** | Private experimental kind 1033 settlement snapshot with fixed buyer/listing/terms/processor/legs and deadlines; payable only after all-leg invoice preflight. |
 | **Recovery evidence** | Experimental append-only kind 1034 evidence for incomplete settlement and per-recipient refund obligations; not ownership. |
-| **Fulfillment authorization** | Coordinate-scoped kind-30406 lifecycle by which a developer authorizes a delegated fulfillment key to issue delivery credentials |
+| **Fulfillment authorization** | Coordinate-scoped kind-1035 lifecycle by which a developer authorizes a delegated fulfillment key to issue delivery credentials |
 | **Fulfillment mode** | Publishing choice: `none` (buy-only), `direct` (developer signer), or `delegate` (provisioned operator signer) |
 | **Download token** | Expiring ADP credential scoped by buyer pubkey, game coordinate, and server after purchase confirmation or campaign claim |
 | **NWC** | Nostr Wallet Connect, used to connect a wallet and pay a Bolt11 invoice without exposing its connection secret to the UI response |
@@ -3075,14 +3094,14 @@ New debug-only UI component in `detail.rs` for inspecting NIP-99 events:
 
 ### NIP-103 Entitlements And ADP Campaigns
 - **Provisional kinds**: `core/src/adp_protocol.rs` centralizes Entitlement Grant kind `1030`, campaign kind `1031`, and shared tags. These are development allocations; kind `1021` is never used.
-- **Protocol validation**: `campaign.rs`, `authorization.rs`, and `entitlements.rs` verify signatures, transition-specific authority, valid-prefix chains, half-open windows, prospective cancellation, and fail-closed valid forks. Delegated grants reference the exact developer-signed kind `30406` root with `authorization`; historical verification does not depend on current listing membership or operator attestation state.
+- **Protocol validation**: `campaign.rs`, `authorization.rs`, and `entitlements.rs` verify signatures, transition-specific authority, valid-prefix chains, half-open windows, prospective cancellation, and fail-closed valid forks. Delegated grants reference the exact developer-signed kind `1035` root with `authorization`; historical verification does not depend on current listing membership or operator attestation state.
 - **Listing policy**: NIP-99 parsing supports explicit `acquisition: public`, `acquisition: timed-access <starts> <ends>`, and repeatable advisory `campaign` pointers. Missing or malformed policy is gated; zero price has no authorization meaning.
 - **Discovery**: `CampaignDiscoveryService` tries immutable pointer IDs and relay hints, always performs the `#a` fallback, fetches complete publisher `#d` chains, and reports invalid chains separately.
 - **Entitlement migration**: `core/migrations/010_entitlements.sql` adds append-only `entitlement_events` history indexed by buyer/game, grant ID, and predecessor.
 - **Ownership**: `OwnershipService` resolves `PurchaseReceipt | EntitlementGrant | None`. Public and timed access are current access modes, not stored ownership.
 - **ADP route**: `AdpClient::entitlement_claim` calls exact `POST /entitlement/claim` with NIP-98 and typed campaign, coordinate, grant, distribution, and protocol errors.
 - **Commands/bridges**: Discovery, summary, publish, pointer-repair, claim, ownership, and purchase-history commands cover buyer and publisher flows; campaign publication reports pointer-update partial success explicitly.
-- **Publisher authority**: Campaign create/update/cancel requires the active publisher identity signer. A fulfillment key may issue grants only when both the historical listing delegation and referenced kind `30406` authorization lifecycle were active at issuance; either source alone fails closed. (Needs re-verification: ADP-01 anchors historical validity only on kind `30406`; see `docs/protocol-implementation-gaps.md`.) Direct publisher grants require neither proof. Fulfillment keys cannot control campaigns or revoke grants.
+- **Publisher authority**: Campaign create/update/cancel requires the active publisher identity signer. A fulfillment key may issue grants only when both the historical listing delegation and referenced kind `1035` authorization lifecycle were active at issuance; either source alone fails closed. (Needs re-verification: ADP-01 anchors historical validity only on kind `1035`; see `docs/protocol-implementation-gaps.md`.) Direct publisher grants require neither proof. Fulfillment keys cannot control campaigns or revoke grants.
 - **Install trust boundary**: The current signed listing controls server, hash, version, and current access policy. Historical validated grants/receipts remain durable after price, policy, version, or campaign cancellation changes, and cached tokens are buyer-scoped.
 
 ### Experimental ADP Split-Settlement Groundwork

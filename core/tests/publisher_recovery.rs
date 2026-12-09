@@ -407,7 +407,7 @@ fn step(id: &str, kind: &str, intent: serde_json::Value) -> PublisherCheckpoint 
 }
 
 fn authorization(publisher: &str, d_tag: &str) -> serde_json::Value {
-    json!({"kind":30406,"tags":[["d","auth"],["a",format!("30402:{publisher}:{d_tag}")],["p","operator"],["status","active"]]})
+    json!({"kind":arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND,"tags":[["d","auth"],["a",format!("30402:{publisher}:{d_tag}")],["p","operator"],["status","active"]]})
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn retained_identity_is_the_game_the_external_steps_named() {
     let steps = vec![
         declared,
         step("provision:x:new", "provision", json!({"scope":"new"})),
-        step("signed:30406", "signed_event", authorization(&alice, "new")),
+        step("signed:1035", "signed_event", authorization(&alice, "new")),
         step(
             "signed:30402:new",
             "signed_event",
@@ -452,7 +452,7 @@ fn retained_identity_refuses_disagreeing_or_foreign_evidence() {
     let forked = vec![
         provisioned.clone(),
         step(
-            "signed:30406",
+            "signed:1035",
             "signed_event",
             authorization(&alice, "other"),
         ),
@@ -460,7 +460,7 @@ fn retained_identity_refuses_disagreeing_or_foreign_evidence() {
     assert!(retained_game_identity(&alice, &forked).is_err());
     // Authorization naming another publisher's listing.
     let foreign = vec![step(
-        "signed:30406",
+        "signed:1035",
         "signed_event",
         authorization(&bob, "new"),
     )];
@@ -471,9 +471,9 @@ fn retained_identity_refuses_disagreeing_or_foreign_evidence() {
         step("provision:x", "provision", json!({"scope":""})),
         step("signed:30402", "signing", json!({"kind":30402,"tags":[]})),
         step(
-            "signed:30406",
+            "signed:1035",
             "signing",
-            json!({"kind":30406,"tags":[["a","30402"]]}),
+            json!({"kind":arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND,"tags":[["a","30402"]]}),
         ),
         step("upload:x", "upload", json!({"coordinate":"malformed"})),
     ] {
@@ -582,7 +582,7 @@ async fn only_a_publish_that_never_signed_its_game_page_can_be_discarded() {
         &alice,
         "stalled",
         &step(
-            "signed:30406:x",
+            "signed:1035:x",
             "signed_event",
             authorization(&alice, "game"),
         ),

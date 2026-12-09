@@ -264,7 +264,7 @@ mod isolated_lifecycle {
             let root = events
                 .iter()
                 .find(|event| {
-                    event.kind.as_u16() == 30406
+                    event.kind.as_u16() == arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND
                         && arcadestr_core::authorization::parse_authorization_event(event)
                             .is_ok_and(|auth| {
                                 auth.terms.operator_pubkey == operator.operator.public_key()

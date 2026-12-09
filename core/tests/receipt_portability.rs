@@ -184,11 +184,14 @@ impl Fixture {
         if let Some(prev) = previous {
             tags.push(vec!["e".into(), prev.id.to_hex()]);
         }
-        let event = EventBuilder::new(Kind::Custom(30406), "")
-            .tags(tags.into_iter().map(|t| Tag::parse(t).expect("tag")))
-            .custom_created_at(Timestamp::from_secs(at))
-            .sign_with_keys(&self.developer)
-            .expect("auth");
+        let event = EventBuilder::new(
+            Kind::Custom(arcadestr_core::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND),
+            "",
+        )
+        .tags(tags.into_iter().map(|t| Tag::parse(t).expect("tag")))
+        .custom_created_at(Timestamp::from_secs(at))
+        .sign_with_keys(&self.developer)
+        .expect("auth");
         arcadestr_core::authorization::parse_authorization_event(&event)
             .expect("valid authorization fixture");
         event

@@ -315,12 +315,13 @@ async fn marketplace_with_no_relay_answering_is_unreachable() {
     assert_eq!(delivered, 0);
 }
 
-// Confirming a published page counts the relays that answered with it. A
-// relay that is down or slow is the normal case on Nostr and must not fail a
-// page that enough relays already hold.
+// Confirming a published listing applies the buyers' checkout policy to a
+// fresh read-back. A relay that is down or slow is the normal case on Nostr
+// and must not fail a listing that enough independent relays already hold.
 #[tokio::test]
-async fn propagation_is_confirmed_by_answering_relays_despite_silent_ones() {
-    use arcadestr_core::marketplace::confirm_nip99_listing_propagated;
+async fn publication_is_confirmed_by_replicas_despite_silent_ones() {
+    use arcadestr_core::checkout_freshness::FreshnessPolicy;
+    use arcadestr_core::marketplace::confirm_listing_publication;
     let listing = listing_event("propagated-game");
     let first = LocalRelay::start(Reply::Events(vec![listing.clone()])).await;
     let second = LocalRelay::start(Reply::Events(vec![listing.clone()])).await;
@@ -329,28 +330,53 @@ async fn propagation_is_confirmed_by_answering_relays_despite_silent_ones() {
     let relays = Arc::new(tokio::sync::Mutex::new(
         manager(&[&first, &second, &silent, &refusing]).await,
     ));
-    assert_eq!(
-        confirm_nip99_listing_propagated(&relays, &listing, 2).await,
-        Ok(true)
+    let acks = vec![
+        (first.url.clone(), true, None),
+        (second.url.clone(), true, None),
+        (
+            refusing.url.clone(),
+            false,
+            Some("blocked: kind not allowed".to_string()),
+        ),
+    ];
+    let report =
+        confirm_listing_publication(&relays, &listing, &acks, None, FreshnessPolicy::standard())
+            .await
+            .expect("report");
+    assert!(report.replicated, "{report:?}");
+    assert!(
+        report.summary().contains("rejected: "),
+        "{}",
+        report.summary()
     );
-    // Silent relays don't count toward the minimum either.
-    assert_eq!(
-        confirm_nip99_listing_propagated(&relays, &listing, 3).await,
-        Ok(false)
-    );
+    // A stricter policy is not met by the same two replicas.
+    let report = confirm_listing_publication(
+        &relays,
+        &listing,
+        &acks,
+        None,
+        FreshnessPolicy::standard().tightened(3),
+    )
+    .await
+    .expect("report");
+    assert!(!report.replicated);
 
     // One relay holding it is not two, whatever the others did.
     let only = LocalRelay::start(Reply::Events(vec![listing.clone()])).await;
     let silent = LocalRelay::start(Reply::Silent).await;
     let relays = Arc::new(tokio::sync::Mutex::new(manager(&[&only, &silent]).await));
-    assert_eq!(
-        confirm_nip99_listing_propagated(&relays, &listing, 2).await,
-        Ok(false)
-    );
+    let report =
+        confirm_listing_publication(&relays, &listing, &[], None, FreshnessPolicy::standard())
+            .await
+            .expect("report");
+    assert!(!report.replicated);
+    assert!(report.shortfall.is_some());
 
-    // With nothing connected there is no evidence at all: an error.
+    // With nothing connected there is no evidence at all.
     let relays = Arc::new(tokio::sync::Mutex::new(manager(&[]).await));
-    assert!(confirm_nip99_listing_propagated(&relays, &listing, 1)
-        .await
-        .is_err());
+    let report =
+        confirm_listing_publication(&relays, &listing, &[], None, FreshnessPolicy::standard())
+            .await
+            .expect("report");
+    assert!(!report.replicated);
 }

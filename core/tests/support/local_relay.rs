@@ -12,6 +12,9 @@ pub enum Reply {
     EventsThenSilent(Vec<Event>),
     Disconnect,
     Closed,
+    /// CLOSED with a caller-chosen NIP-01 message (e.g. `auth-required: ...`).
+    #[allow(dead_code)]
+    ClosedWith(String),
     Silent,
 }
 
@@ -56,6 +59,7 @@ impl LocalRelay {
                     Reply::Closed => {
                         vec![json!(["CLOSED", id, "error: test relay rejected query"])]
                     }
+                    Reply::ClosedWith(message) => vec![json!(["CLOSED", id, message])],
                     Reply::EventsThenSilent(events) => events
                         .iter()
                         .map(|event| json!(["EVENT", id, event]))

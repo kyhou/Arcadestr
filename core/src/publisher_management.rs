@@ -177,9 +177,12 @@ pub fn cancel_authority_builder(
             Tag::parse(["e", &root.event.id.to_hex()])
                 .map_err(|_| "Invalid cancellation predecessor")?,
         ]);
-    Ok(EventBuilder::new(Kind::Custom(30406), "")
-        .tags(tags)
-        .custom_created_at(Timestamp::from_secs(now)))
+    Ok(EventBuilder::new(
+        Kind::Custom(crate::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND),
+        "",
+    )
+    .tags(tags)
+    .custom_created_at(Timestamp::from_secs(now)))
 }
 
 pub fn revoke_grant_builder(

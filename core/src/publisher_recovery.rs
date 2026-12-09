@@ -206,7 +206,7 @@ pub fn retained_game_identity(
             ),
             "signing" | "signed_event" => match step.intent.get("kind").and_then(Value::as_u64) {
                 Some(30402) => Some(tag_value(&step.intent, "d").ok_or(mismatch())?),
-                Some(30406) => {
+                Some(k) if k == u64::from(crate::adp_protocol::FULFILLMENT_AUTHORIZATION_KIND) => {
                     let coordinate = tag_value(&step.intent, "a").ok_or(mismatch())?;
                     Some(
                         listing_d_tag(publisher, &coordinate)

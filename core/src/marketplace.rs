@@ -1168,8 +1168,6 @@ pub fn parse_listing(event: Event) -> Result<Nip99Listing, String> {
     })
 }
 
-type RelayEventsByUrl = Vec<(String, Vec<Event>)>;
-
 /// Exact current revision among the supplied evidence, using NIP-01 ordering.
 pub fn current_listing_revision(
     events: &[Event],
@@ -1230,22 +1228,6 @@ pub fn exact_listing_seen_on_min_relays(
     relays_holding_exact_listing(relay_events, expected).len() >= min_relays.max(1)
 }
 
-/// Publication is confirmed when `min_relays` relays hold the exact current
-/// revision, or when Arcadestr's relay, which the store reads from, does.
-/// Signed events can't be forged by a relay, so its answer alone proves the
-/// page is where buyers look; other relays still confirm it when it's down.
-pub fn exact_listing_confirmed(
-    relay_events: &[(String, Vec<Event>)],
-    expected: &Event,
-    min_relays: usize,
-) -> bool {
-    let holding = relays_holding_exact_listing(relay_events, expected);
-    holding.len() >= min_relays.max(1)
-        || holding
-            .iter()
-            .any(|relay| crate::relay_defaults::is_arcadestr_relay(relay))
-}
-
 /// Relays whose current revision of `expected`'s listing is exactly it.
 fn relays_holding_exact_listing<'a>(
     relay_events: &'a [(String, Vec<Event>)],
@@ -1274,14 +1256,21 @@ fn relays_holding_exact_listing<'a>(
         .collect()
 }
 
-/// Confirms the exact current signed revision on selected relays, not global consensus.
-pub async fn confirm_nip99_listing_propagated(
+/// Confirms a just-published listing the way buyers will check it at
+/// checkout (`crate::checkout_freshness`): a fresh read-back of the
+/// coordinate must find exactly `expected` as the current revision, held by
+/// enough independent operators. No relay is privileged. `acks` are the
+/// per-relay publication results (url, accepted, error).
+pub async fn confirm_listing_publication(
     relay_manager: &Arc<Mutex<RelayManager>>,
     expected: &Event,
-    min_relays: usize,
-) -> Result<bool, String> {
-    use std::sync::{Arc as StdArc, Mutex as StdMutex};
-
+    acks: &[(String, bool, Option<String>)],
+    publisher_relays: Option<Vec<String>>,
+    policy: crate::checkout_freshness::FreshnessPolicy,
+) -> Result<crate::checkout_freshness::PublicationReport, String> {
+    use crate::checkout_freshness::{
+        evaluate_checkout_listing, ListingFreshness, PublicationReport,
+    };
     expected.verify().map_err(|_| "invalid signed listing")?;
     if expected.kind.as_u16() != 30402 {
         return Err("expected a signed kind:30402 listing".into());
@@ -1291,31 +1280,51 @@ pub async fn confirm_nip99_listing_propagated(
         .kind(Kind::Custom(30402))
         .author(expected.pubkey)
         .identifier(&listing.id);
-    let relay_events: StdArc<StdMutex<RelayEventsByUrl>> = StdArc::new(StdMutex::new(Vec::new()));
-    let relay_events_clone = StdArc::clone(&relay_events);
-
     let manager = relay_manager.lock().await.clone();
-    match manager
-        .fetch_events_streaming(filter, 5, 5, move |relay_url, events| {
-            if let Ok(mut collected) = relay_events_clone.lock() {
-                collected.push((relay_url.to_string(), events));
-            }
-        })
-        .await
-    {
-        // Confirmation counts the relays that answered with the exact
-        // revision; relays that failed or timed out simply don't count
-        // toward `min_relays`, so they never fail an otherwise confirmed
-        // publication.
-        Ok(_) | Err(crate::relay_manager::RelayManagerError::FetchIncomplete { .. }) => {}
-        Err(err) => return Err(err.to_string()),
-    }
-    drop(manager);
+    let evidence = manager
+        .fetch_relay_evidence(filter, std::time::Duration::from_secs(10), publisher_relays)
+        .await;
+    let coordinate = format!("30402:{}:{}", expected.pubkey.to_hex(), listing.id);
+    let shortfall =
+        match evaluate_checkout_listing(&coordinate, Some(expected.id), &evidence, &[], policy) {
+            ListingFreshness::Current { .. } => None,
+            ListingFreshness::Superseded { newer, .. } => Some(format!(
+                "a newer revision of this listing ({newer}) is already on relays"
+            )),
+            other => Some(other.describe()),
+        };
+    let report = PublicationReport::new(expected.id, acks, &evidence, shortfall);
+    manager.record_publication(&report, 30402);
+    Ok(report)
+}
 
-    let collected = relay_events
-        .lock()
-        .map_err(|_| "relay propagation collection mutex poisoned".to_string())?;
-    Ok(exact_listing_confirmed(&collected, expected, min_relays))
+/// Confirms an exact immutable event (authorization, campaign) by id under
+/// the same replica rule.
+pub async fn confirm_event_publication(
+    relay_manager: &Arc<Mutex<RelayManager>>,
+    event: &Event,
+    acks: &[(String, bool, Option<String>)],
+    publisher_relays: Option<Vec<String>>,
+    policy: crate::checkout_freshness::FreshnessPolicy,
+) -> Result<crate::checkout_freshness::PublicationReport, String> {
+    use crate::checkout_freshness::{event_replication_shortfall, PublicationReport};
+    event.verify().map_err(|_| "invalid signed event")?;
+    let manager = relay_manager.lock().await.clone();
+    let evidence = manager
+        .fetch_relay_evidence(
+            Filter::new().id(event.id),
+            std::time::Duration::from_secs(10),
+            publisher_relays,
+        )
+        .await;
+    let shortfall = event_replication_shortfall(&evidence, event.id, policy).map(|shortfall| {
+        crate::checkout_freshness::ListingFreshness::Unavailable(shortfall)
+            .describe()
+            .replace("the listing", "the event")
+    });
+    let report = PublicationReport::new(event.id, acks, &evidence, shortfall);
+    manager.record_publication(&report, event.kind.as_u16());
+    Ok(report)
 }
 
 pub(crate) async fn fetch_nip99_listings_impl(
@@ -2305,50 +2314,6 @@ mod tests {
         let relays = vec![("wss://relay-one.example".to_string(), vec![event])];
 
         assert!(!exact_listing_seen_on_min_relays(&relays, &target, 2));
-    }
-
-    #[test]
-    fn the_arcadestr_relay_alone_confirms_a_publication() {
-        let event = make_nip99_event(
-            30402,
-            "Title",
-            vec![vec!["d", "game"], vec!["title", "Title"], vec!["t", "game"]],
-        );
-        let arcadestr = |events: Vec<Event>| {
-            vec![
-                ("wss://relay.arcadestr.com/".to_string(), events),
-                ("wss://relay-one.example".to_string(), vec![]),
-            ]
-        };
-        assert!(exact_listing_confirmed(
-            &arcadestr(vec![event.clone()]),
-            &event,
-            2
-        ));
-        // Not holding it, or holding another listing, confirms nothing.
-        assert!(!exact_listing_confirmed(&arcadestr(vec![]), &event, 2));
-        let other = make_nip99_event(
-            30402,
-            "Title",
-            vec![
-                vec!["d", "other"],
-                vec!["title", "Title"],
-                vec!["t", "game"],
-            ],
-        );
-        assert!(!exact_listing_confirmed(&arcadestr(vec![other]), &event, 2));
-        // A look-alike relay is just another relay.
-        let impostor = vec![(
-            "wss://relay.arcadestr.com.evil.example".to_string(),
-            vec![event.clone()],
-        )];
-        assert!(!exact_listing_confirmed(&impostor, &event, 2));
-        // Without it, the minimum still applies.
-        let two = vec![
-            ("wss://relay-one.example".to_string(), vec![event.clone()]),
-            ("wss://relay-two.example".to_string(), vec![event.clone()]),
-        ];
-        assert!(exact_listing_confirmed(&two, &event, 2));
     }
 
     #[test]

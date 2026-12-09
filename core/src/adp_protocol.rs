@@ -9,7 +9,9 @@ pub const EXPERIMENTAL_ADP_CAMPAIGN_KIND: u16 = 1031;
 pub const EXPERIMENTAL_STORE_PAGE_KIND: u16 = 30407;
 pub const ENTITLEMENT_GRANT_KIND: u16 = EXPERIMENTAL_ENTITLEMENT_GRANT_KIND;
 pub const ADP_CAMPAIGN_KIND: u16 = EXPERIMENTAL_ADP_CAMPAIGN_KIND;
-pub const FULFILLMENT_AUTHORIZATION_KIND: u16 = 30406;
+/// Regular kind (1000-9999) so relays keep every lifecycle event; see ADP-01
+/// §Event kinds. `30406` was addressable and lost its root on cancellation.
+pub const FULFILLMENT_AUTHORIZATION_KIND: u16 = 1035;
 pub const NIP99_LISTING_KIND: u16 = 30402;
 
 pub const TAG_IDENTIFIER: &str = "d";

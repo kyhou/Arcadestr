@@ -87,6 +87,14 @@ pub enum AdpClientError {
     NoHeldAuthorizedSigner(String),
     #[error("purchase protocol failure: {0}")]
     PurchaseProtocol(String),
+    /// The server considers a different listing revision current
+    /// (`code: listing_revision_mismatch`). Nothing was created.
+    #[error("the distribution server sees a different current listing revision ({server_listing_event_id}); refresh the listing and try again")]
+    ListingRevisionMismatch { server_listing_event_id: String },
+    /// The server couldn't confirm the listing on its relays
+    /// (`code: listing_evidence_insufficient` or `listing_revisions_conflict`).
+    #[error("the distribution server couldn't confirm the listing on its relays: {0}; try again shortly")]
+    ServerListingEvidenceUnavailable(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -1271,6 +1279,31 @@ fn map_purchase_error(error: HttpClientError) -> AdpClientError {
         HttpClientError::StatusWithBody { status, body } => (status, body),
         other => return AdpClientError::Http(other),
     };
+    // Structured listing errors (adp-server `ApiError::Structured`).
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+        let code = value.get("code").and_then(serde_json::Value::as_str);
+        let current = value
+            .get("current_listing_event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        match (status, code, current) {
+            (409, Some("listing_revision_mismatch"), Some(current)) => {
+                return AdpClientError::ListingRevisionMismatch {
+                    server_listing_event_id: current.to_ascii_lowercase(),
+                }
+            }
+            (503, Some("listing_evidence_insufficient" | "listing_revisions_conflict"), _) => {
+                let message = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("listing lookup unavailable")
+                    .trim_start_matches("listing lookup unavailable: ")
+                    .to_owned();
+                return AdpClientError::ServerListingEvidenceUnavailable(message);
+            }
+            _ => {}
+        }
+    }
     let normalized = body.to_ascii_lowercase();
     match status {
         451 => AdpClientError::DownloadDistribution(body),
@@ -2781,6 +2814,50 @@ mod tests {
                 body: r#"{"error":"listing lookup unavailable"}"#.into(),
             }),
             AdpClientError::AuthorizationUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn structured_listing_errors_are_typed() {
+        let id = "ab".repeat(32);
+        assert_eq!(
+            map_purchase_error(HttpClientError::StatusWithBody {
+                status: 409,
+                body: serde_json::json!({
+                    "error": "quote requires the exact current listing snapshot",
+                    "code": "listing_revision_mismatch",
+                    "current_listing_event_id": id,
+                    "submitted_listing_event_id": "cd".repeat(32),
+                })
+                .to_string(),
+            })
+            .to_string(),
+            AdpClientError::ListingRevisionMismatch {
+                server_listing_event_id: id.clone()
+            }
+            .to_string()
+        );
+        let error = map_purchase_error(HttpClientError::StatusWithBody {
+            status: 503,
+            body: serde_json::json!({
+                "error": "listing lookup unavailable: no configured relay holds the selected listing revision",
+                "code": "listing_evidence_insufficient",
+                "reason": {"kind": "no_trusted_replica"},
+            })
+            .to_string(),
+        });
+        assert!(
+            matches!(&error, AdpClientError::ServerListingEvidenceUnavailable(m) if m.starts_with("no configured relay")),
+            "{error:?}"
+        );
+        // A malformed id is not trusted as a revision.
+        assert!(matches!(
+            map_purchase_error(HttpClientError::StatusWithBody {
+                status: 409,
+                body: r#"{"code":"listing_revision_mismatch","current_listing_event_id":"x"}"#
+                    .into(),
+            }),
+            AdpClientError::PurchaseProtocol(_)
         ));
     }
 }

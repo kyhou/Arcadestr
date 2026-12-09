@@ -42,7 +42,7 @@ use arcadestr_core::is_replaceable_event_newer;
 #[cfg(test)]
 use arcadestr_core::lnurlp::request_invoice;
 use arcadestr_core::lnurlp::resolve_lud16_with_policy;
-use arcadestr_core::marketplace::confirm_nip99_listing_propagated;
+use arcadestr_core::marketplace::confirm_listing_publication;
 use arcadestr_core::nip46::AppSignerState;
 use arcadestr_core::nwc_client::{
     get_nwc_connection, load_nwc_connection, remove_nwc_connection, save_nwc_connection, NwcClient,
@@ -1531,8 +1531,20 @@ async fn publish_campaign_inner(
     arcadestr_core::campaign::resolve_campaign(&prospective, publisher, &coordinate)
         .map_err(|error| error.to_string())?;
     session.ensure_current()?;
-    if !already_seen {
-        publish_event(&state, &event, &session).await?;
+    let campaign_acks = if already_seen {
+        Vec::new()
+    } else {
+        publish_event(&state, &event, &session).await?
+    };
+    // Servers verify claims against this exact event: confirm it is readable
+    // from independent relays (republished once if not), on retries too.
+    let report = confirm_event_replicated(&state, &event, campaign_acks, &session).await?;
+    if !report.replicated {
+        return Err(format!(
+            "The campaign was sent but isn't confirmed on enough relays: {}. {}. Retry to confirm it.",
+            report.shortfall.as_deref().unwrap_or("not replicated"),
+            report.summary()
+        ));
     }
 
     let (listing_event_id, pointer_update_error) = if request.update_listing_pointer {
@@ -1574,7 +1586,8 @@ async fn publish_campaign_inner(
             .map_err(|error| error.to_string())?;
             ensure_listing_revision_current(&state, &coordinate, Some(&listing)).await?;
             session.ensure_current()?;
-            publish_event(&state, &listing_update, &session).await?;
+            let acks = publish_event(&state, &listing_update, &session).await?;
+            confirm_listing_update(&state, &listing_update, &acks).await?;
             Ok(listing_update.id.to_hex())
         }
         .await;
@@ -1697,9 +1710,33 @@ async fn update_campaign_pointer_inner(
     .map_err(|error| error.to_string())?;
     ensure_listing_revision_current(&state, &coordinate, Some(&listing)).await?;
     session.ensure_current()?;
-    publish_event(&state, &updated, &session).await?;
+    let acks = publish_event(&state, &updated, &session).await?;
+    confirm_listing_update(&state, &updated, &acks).await?;
     session.ensure_current()?;
     Ok(updated.id.to_hex())
+}
+
+/// A listing revision is published only when buyers can confirm it: the same
+/// read-back and policy as checkout. Errors carry the per-relay summary.
+async fn confirm_listing_update(
+    state: &State<'_, AppState>,
+    listing: &nostr::Event,
+    acks: &[RelayAck],
+) -> Result<(), String> {
+    let relay_manager = { state.nostr.lock().await.get_relay_manager().clone() };
+    let policy = evidence_policy(&relay_manager.lock().await.clone());
+    let own_relays = publisher_write_relays(state, listing.pubkey).await;
+    let report =
+        confirm_listing_publication(&relay_manager, listing, acks, own_relays, policy).await?;
+    if report.replicated {
+        Ok(())
+    } else {
+        Err(format!(
+            "The listing update was sent but buyers can't confirm it yet: {}. {}.",
+            report.shortfall.as_deref().unwrap_or("not replicated"),
+            report.summary()
+        ))
+    }
 }
 
 #[tauri::command]
@@ -2596,19 +2633,19 @@ fn publisher_terms_server(
     })
 }
 
-/// Terms evidence under the checkout relay policy: a majority of trusted relays
-/// must complete (EOSE). Relays that refuse the query (auth, limits, kinds) are
-/// tolerated as a minority, and events they did deliver still count, so a
-/// withdrawal seen anywhere keeps blocking publication.
+/// Terms evidence: a majority of trusted relay *operators* must complete
+/// (EOSE); URLs of one operator count once. Relays that refuse the query (auth,
+/// limits, kinds) are tolerated as a minority, and events they did deliver
+/// still count, so a withdrawal seen anywhere keeps blocking publication.
 async fn fetch_publisher_commercial_events(
     manager: &arcadestr_core::relay_manager::RelayManager,
     filter: nostr::Filter,
     limit: Option<usize>,
 ) -> Result<Vec<nostr::Event>, String> {
     manager
-        .fetch_relay_coverage(filter, std::time::Duration::from_secs(10))
+        .fetch_relay_evidence(filter, std::time::Duration::from_secs(10), None)
         .await
-        .majority_evidence(limit)
+        .operator_majority_events(limit)
         .map_err(|error| {
             format!("Couldn't confirm the service's fee terms on your relays: {error}. Try again.")
         })
@@ -2750,7 +2787,10 @@ pub async fn start_split_purchase(
     let coordinate = listing_coordinate_from_npub(&request.publisher_npub, &request.listing_id)?;
     let listing = match resolve_checkout_listing(&state, &buyer.to_hex(), &coordinate, None).await?
     {
-        arcadestr_core::checkout_freshness::ListingFreshness::Current(event) => *event,
+        CheckoutListing {
+            freshness: arcadestr_core::checkout_freshness::ListingFreshness::Current { event, .. },
+            ..
+        } => *event,
         other => return Err(format!("No purchase was created: {}", other.describe())),
     };
     let terms_events = fetch_terms_events(&state, &listing).await?;
@@ -3876,6 +3916,56 @@ pub(crate) async fn fetch_listing_event_by_coordinate(
         .ok_or_else(|| "listing event not found on relays".to_string())
 }
 
+/// Result of a checkout freshness check, with the evidence it was based on.
+pub(crate) struct CheckoutListing {
+    pub freshness: arcadestr_core::checkout_freshness::ListingFreshness,
+    pub evidence: arcadestr_core::relay_evidence::RelayEvidence,
+    pub coordinate: String,
+    /// Relays recently observed to refuse or drop listings (diagnostics only).
+    pub incompatible_relays: Vec<String>,
+}
+
+impl CheckoutListing {
+    /// User-facing explanation: the policy outcome, plus which relays did not
+    /// answer when evidence was insufficient.
+    pub fn describe(&self) -> String {
+        use arcadestr_core::checkout_freshness::{unanswered_summary, ListingFreshness};
+        let base = self.freshness.describe();
+        let incompatible = (!self.incompatible_relays.is_empty()).then(|| {
+            format!(
+                "; recently seen not to keep game listings: {}",
+                self.incompatible_relays.join(", ")
+            )
+        });
+        match (&self.freshness, unanswered_summary(&self.evidence)) {
+            (ListingFreshness::Unavailable(_), Some(unanswered)) => format!(
+                "{base} (relays {unanswered}{}). Try again in a moment",
+                incompatible.unwrap_or_default()
+            ),
+            (ListingFreshness::Unavailable(_), None) if incompatible.is_some() => format!(
+                "{base} ({}). Try again in a moment",
+                incompatible.unwrap_or_default().trim_start_matches("; ")
+            ),
+            _ => base,
+        }
+    }
+
+    fn log(&self) {
+        let selected = self.freshness.current().map(|event| event.id);
+        let rows = arcadestr_core::checkout_freshness::listing_diagnostics(
+            &self.coordinate,
+            &self.evidence,
+            selected,
+        );
+        tracing::info!(
+            coordinate = %self.coordinate,
+            outcome = %self.freshness.describe(),
+            relays = %serde_json::to_string(&rows).unwrap_or_default(),
+            "Checkout listing evidence"
+        );
+    }
+}
+
 /// Checkout listing evidence for irreversible payments (Arcadestr policy in
 /// `arcadestr_core::checkout_freshness`). `pinned` is the approved revision.
 pub(crate) async fn resolve_checkout_listing(
@@ -3883,8 +3973,8 @@ pub(crate) async fn resolve_checkout_listing(
     account: &str,
     coordinate: &str,
     pinned: Option<&str>,
-) -> Result<arcadestr_core::checkout_freshness::ListingFreshness, String> {
-    use arcadestr_core::checkout_freshness::{evaluate_checkout_listing, CheckoutFreshnessPolicy};
+) -> Result<CheckoutListing, String> {
+    use arcadestr_core::checkout_freshness::{evaluate_checkout_listing, FreshnessPolicy};
     let mut parts = coordinate.splitn(3, ':');
     let (Some("30402"), Some(developer), Some(d_tag)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -3892,7 +3982,7 @@ pub(crate) async fn resolve_checkout_listing(
     };
     let developer =
         nostr::PublicKey::from_hex(developer).map_err(|_| "invalid coordinate developer")?;
-    prefer_publisher_relays(state, developer).await;
+    let publisher_relays = publisher_write_relays(state, developer).await;
     let pinned = pinned
         .map(nostr::EventId::from_hex)
         .transpose()
@@ -3902,13 +3992,21 @@ pub(crate) async fn resolve_checkout_listing(
         let manager = shared.lock().await.clone();
         manager
     };
-    let coverage = manager
-        .fetch_relay_coverage(
+    // An explicitly configured debug relay set usually has one local relay;
+    // the development policy is chosen only then, never as a fallback.
+    let policy = if manager.debug_relays().is_some() {
+        FreshnessPolicy::development_single_operator()
+    } else {
+        FreshnessPolicy::standard()
+    };
+    let evidence = manager
+        .fetch_relay_evidence(
             nostr::Filter::new()
                 .kind(nostr::Kind::Custom(30402))
                 .author(developer)
                 .identifier(d_tag),
             std::time::Duration::from_secs(10),
+            publisher_relays,
         )
         .await;
     // Revisions this device already verified for this account's purchases.
@@ -3923,13 +4021,31 @@ pub(crate) async fn resolve_checkout_listing(
         .iter()
         .filter_map(|json| serde_json::from_str::<nostr::Event>(json).ok())
         .collect::<Vec<_>>();
-    Ok(evaluate_checkout_listing(
-        coordinate,
-        pinned,
-        &coverage,
-        &retained,
-        CheckoutFreshnessPolicy::for_configured_relays(coverage.configured()),
-    ))
+    let incompatible_relays = evidence
+        .observations
+        .iter()
+        .filter(|o| o.roles.is_evidence_source())
+        .filter(|o| {
+            matches!(
+                manager
+                    .relay_capability(&o.url, 30402)
+                    .map(|c| c.capability),
+                Some(
+                    arcadestr_core::relay_evidence::KindCapability::Rejected(_)
+                        | arcadestr_core::relay_evidence::KindCapability::AcceptedNotServed
+                )
+            )
+        })
+        .filter_map(|o| arcadestr_core::relay_evidence::relay_host(&o.url))
+        .collect();
+    let checked = CheckoutListing {
+        freshness: evaluate_checkout_listing(coordinate, pinned, &evidence, &retained, policy),
+        evidence,
+        coordinate: coordinate.to_owned(),
+        incompatible_relays,
+    };
+    checked.log();
+    Ok(checked)
 }
 
 /// Revalidate the approved revision. A newer or conflicting revision supersedes
@@ -3944,9 +4060,10 @@ pub(crate) async fn require_current_checkout_listing(
 ) -> Result<arcadestr_core::payment_boundary::ListingCheck, String> {
     use arcadestr_core::checkout_freshness::ListingFreshness;
     use arcadestr_core::payment_boundary::ListingCheck;
-    let freshness = resolve_checkout_listing(state, account, coordinate, Some(pinned)).await?;
-    Ok(match freshness {
-        ListingFreshness::Current(event) => ListingCheck::Current {
+    let checked = resolve_checkout_listing(state, account, coordinate, Some(pinned)).await?;
+    let description = checked.describe();
+    Ok(match checked.freshness {
+        ListingFreshness::Current { event, .. } => ListingCheck::Current {
             listing_event_id: event.id.to_hex(),
         },
         changed @ (ListingFreshness::Superseded { .. } | ListingFreshness::Conflicting { .. }) => {
@@ -3966,35 +4083,43 @@ pub(crate) async fn require_current_checkout_listing(
                 }
             ))
         }
-        other => ListingCheck::NotCurrent(other.describe()),
+        _ => ListingCheck::NotCurrent(description),
     })
 }
 
-/// Publishers whose NIP-65 relay list was already looked up this session.
-static PREFERRED_RELAY_LOOKUPS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<nostr::PublicKey>>,
+/// Publisher NIP-65 write relays looked up recently: (when, declared relays).
+static PUBLISHER_RELAY_LISTS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<nostr::PublicKey, (std::time::Instant, Option<Vec<String>>)>,
+    >,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Maximum publisher write relays added per publisher.
-const MAX_PREFERRED_PUBLISHER_RELAYS: usize = 5;
+/// How long a publisher's relay list lookup is reused. Lists change rarely,
+/// and a stale list only changes where we look, never what counts as trusted.
+const PUBLISHER_RELAY_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// ADP-01 §Relay selection: prefer the publisher's NIP-65 write relays when
-/// reading their listing. This is an optimization only. It runs once per
-/// publisher per session, is bounded in time, never fails the caller, and adds
-/// relays as *discovered* relays, which never count toward evidence quorums
-/// (see `RelayCoverage::restricted_to`). Relay discovery policy (including the
-/// debug block) is enforced by the existing discovery path.
-async fn prefer_publisher_relays(state: &State<'_, AppState>, publisher: nostr::PublicKey) {
-    let first_lookup = PREFERRED_RELAY_LOOKUPS
-        .lock()
-        .map(|mut seen| seen.insert(publisher))
-        .unwrap_or(false);
-    if !first_lookup {
-        return;
+/// Maximum publisher write relays added per publisher.
+const MAX_PREFERRED_PUBLISHER_RELAYS: usize =
+    arcadestr_core::relay_manager::MAX_PUBLISHER_EVIDENCE_RELAYS;
+
+/// ADP-01 §Relay selection: the publisher's NIP-65 write relays, newest signed
+/// list, cached for [`PUBLISHER_RELAY_LIST_TTL`]. `None` means no list was
+/// found (or discovery is blocked). The lookup is bounded in time and never
+/// fails the caller. The relays are added as discovered relays so ordinary
+/// reads can use them; for checkout evidence they are publisher-role sources
+/// under `arcadestr_core::checkout_freshness`, never trusted ones.
+async fn publisher_write_relays(
+    state: &State<'_, AppState>,
+    publisher: nostr::PublicKey,
+) -> Option<Vec<String>> {
+    if let Ok(cache) = PUBLISHER_RELAY_LISTS.lock() {
+        if let Some((at, relays)) = cache.get(&publisher) {
+            if at.elapsed() < PUBLISHER_RELAY_LIST_TTL {
+                return relays.clone();
+            }
+        }
     }
-    let Ok(npub) = publisher.to_bech32() else {
-        return;
-    };
+    let npub = publisher.to_bech32().ok()?;
     let client = { state.nostr.lock().await.clone() };
     // The fetch owns the 3 s budget and returns what relays delivered by then;
     // the outer timer only catches a hung call.
@@ -4004,24 +4129,35 @@ async fn prefer_publisher_relays(state: &State<'_, AppState>, publisher: nostr::
         client.fetch_relay_list_within(&npub, budget),
     )
     .await;
-    let Ok(Ok(relay_list)) = lookup else {
-        tracing::debug!("No NIP-65 relay list for publisher {npub}; using configured relays");
-        return;
+    let relays = match lookup {
+        Ok(Ok(relay_list)) => Some(
+            relay_list
+                .write_relays
+                .into_iter()
+                .take(MAX_PREFERRED_PUBLISHER_RELAYS)
+                .collect::<Vec<_>>(),
+        ),
+        _ => {
+            tracing::debug!("No NIP-65 relay list for publisher {npub}; using configured relays");
+            None
+        }
     };
-    let manager = {
-        let shared = { state.nostr.lock().await.get_relay_manager().clone() };
-        let manager = shared.lock().await.clone();
-        manager
-    };
-    for url in relay_list
-        .write_relays
-        .into_iter()
-        .take(MAX_PREFERRED_PUBLISHER_RELAYS)
-    {
-        if let Err(error) = manager.add_discovered_relay(url.clone()).await {
-            tracing::debug!("Publisher relay {url} not added: {error}");
+    if let Some(relays) = &relays {
+        let manager = {
+            let shared = { state.nostr.lock().await.get_relay_manager().clone() };
+            let manager = shared.lock().await.clone();
+            manager
+        };
+        for url in relays {
+            if let Err(error) = manager.add_discovered_relay(url.clone()).await {
+                tracing::debug!("Publisher relay {url} not added: {error}");
+            }
         }
     }
+    if let Ok(mut cache) = PUBLISHER_RELAY_LISTS.lock() {
+        cache.insert(publisher, (std::time::Instant::now(), relays.clone()));
+    }
+    relays
 }
 
 async fn fetch_replaceable_listing_event_by_coordinate(
@@ -4044,7 +4180,7 @@ async fn fetch_replaceable_listing_event_by_coordinate(
 
     let developer_pubkey = nostr::PublicKey::from_hex(developer)
         .map_err(|err| format!("invalid coordinate developer pubkey: {err}"))?;
-    prefer_publisher_relays(state, developer_pubkey).await;
+    publisher_write_relays(state, developer_pubkey).await;
     let relay_client = {
         let relay_manager = { state.nostr.lock().await.get_relay_manager().clone() };
         let manager = relay_manager.lock().await;
@@ -5636,6 +5772,7 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
         .await
         .map_err(|message| PublishAdpListingError::Authority { message })?;
     session.ensure_current()?;
+    let listing_acks: Vec<RelayAck>;
     if predecessor.is_some_and(|event| event.id == listing_event.id) {
         if let Some(journal) = crate::publisher_commands::before_publish(&listing_event).await? {
             journal
@@ -5645,8 +5782,9 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
                 )
                 .await?;
         }
+        listing_acks = Vec::new();
     } else {
-        publish_event(&state, &listing_event, session)
+        listing_acks = publish_event(&state, &listing_event, session)
             .await
             .map_err(|error| PublishAdpListingError::Relay {
                 message: progress_error(&app, "publish-listing", error),
@@ -5666,26 +5804,42 @@ async fn publish_adp_listing_pipeline_inner<R: tauri::Runtime>(
 
     emit_progress(&app, "confirm-propagation", "pending", None)?;
     let relay_manager = { state.nostr.lock().await.get_relay_manager().clone() };
-    let propagated = confirm_nip99_listing_propagated(&relay_manager, &listing_event, 2)
-        .await
-        .map_err(|err| PublishAdpListingError::PartialPublication {
-            cause: Box::new(PublishAdpListingError::Relay {
-                message: progress_error(&app, "confirm-propagation", err),
-            }),
+    let policy = evidence_policy(&relay_manager.lock().await.clone());
+    let own_relays = publisher_write_relays(&state, developer_pubkey).await;
+    // Publication is confirmed with the same evidence and policy buyers apply
+    // at checkout, so "published" means "buyable", not "one relay said OK".
+    let report = confirm_listing_publication(
+        &relay_manager,
+        &listing_event,
+        &listing_acks,
+        own_relays,
+        policy,
+    )
+    .await
+    .map_err(|err| PublishAdpListingError::PartialPublication {
+        cause: Box::new(PublishAdpListingError::Relay {
+            message: progress_error(&app, "confirm-propagation", err),
+        }),
+        successful_servers: Vec::new(),
+    })?;
+    tracing::info!(
+        listing = %listing_event.id,
+        relays = %serde_json::to_string(&report.relays).unwrap_or_default(),
+        "Listing publication report"
+    );
+    if !report.replicated {
+        let message = format!(
+            "The listing was sent but buyers can't confirm it yet: {}. {}. Refresh before retrying.",
+            report.shortfall.as_deref().unwrap_or("not replicated"),
+            report.summary()
+        );
+        emit_progress(&app, "confirm-propagation", "error", Some(message.clone()))?;
+        return Err(PublishAdpListingError::PartialPublication {
+            cause: Box::new(PublishAdpListingError::Relay { message }),
             successful_servers: Vec::new(),
-        })?;
-    if !propagated {
-        emit_progress(
-            &app,
-            "confirm-propagation",
-            "error",
-            Some("exact current listing revision not confirmed on two selected relays; visibility may be incomplete".into()),
-        )?;
-        return Err(PublishAdpListingError::PartialPublication { cause: Box::new(PublishAdpListingError::Relay {
-            message: "Exact current listing revision not confirmed on two selected relays; refresh before retrying (this is not global consensus).".to_string(),
-        }), successful_servers: Vec::new() });
+        });
     }
-    emit_progress(&app, "confirm-propagation", "ok", Some(coordinate.clone()))?;
+    emit_progress(&app, "confirm-propagation", "ok", Some(report.summary()))?;
 
     let mut uploads: Vec<PublishServerUploadResult> = Vec::new();
     if !matches!(request.fulfillment_mode, FulfillmentMode::None) && !leases.is_empty() {
@@ -6314,6 +6468,8 @@ async fn publish_authorization_once(
     event: &nostr::Event,
     session: &arcadestr_core::settlement_recovery::SessionFence,
 ) -> Result<(), String> {
+    let mut acks = Vec::new();
+    let mut already = false;
     if let Some(journal) = crate::publisher_commands::journal() {
         if journal
             .step(&format!("relay:{}", event.id))
@@ -6321,17 +6477,48 @@ async fn publish_authorization_once(
             .is_some_and(|step| step.state == "acknowledged")
         {
             session.ensure_current()?;
-            return Ok(());
+            already = true;
         }
     }
-    publish_event(state, event, session).await
+    if !already {
+        acks = publish_event(state, event, session).await?;
+    }
+    // Servers verify delegated credentials against this exact event, so it
+    // must be readable from independent relays, not merely accepted once.
+    let report = confirm_event_replicated(state, event, acks, session).await?;
+    if !report.replicated {
+        return Err(format!(
+            "The access permission was sent but isn't confirmed on enough relays: {}. {}. Retry publishing to continue.",
+            report.shortfall.as_deref().unwrap_or("not replicated"),
+            report.summary()
+        ));
+    }
+    Ok(())
 }
 
+/// Per-relay publication acknowledgement: (relay URL, accepted, error).
+pub(crate) type RelayAck = (String, bool, Option<String>);
+
+/// Freshness policy for this relay configuration: the development policy only
+/// for an explicitly configured debug relay set, never as a fallback.
+pub(crate) fn evidence_policy(
+    manager: &arcadestr_core::relay_manager::RelayManager,
+) -> arcadestr_core::checkout_freshness::FreshnessPolicy {
+    if manager.debug_relays().is_some() {
+        arcadestr_core::checkout_freshness::FreshnessPolicy::development_single_operator()
+    } else {
+        arcadestr_core::checkout_freshness::FreshnessPolicy::standard()
+    }
+}
+
+/// Sends `event` to the client's relays and returns each relay's OK result.
+/// At least one relay must accept; replication is confirmed separately by a
+/// read-back (`confirm_listing_publication` / `confirm_event_publication`).
 pub(crate) async fn publish_event(
     state: &State<'_, AppState>,
     event: &nostr::Event,
     session: &arcadestr_core::settlement_recovery::SessionFence,
-) -> Result<(), String> {
+) -> Result<Vec<RelayAck>, String> {
     let relay_manager = { state.nostr.lock().await.get_relay_manager().clone() };
     let manager = relay_manager.lock().await.clone();
     let journal = crate::publisher_commands::before_publish(event).await?;
@@ -6356,6 +6543,13 @@ pub(crate) async fn publish_event(
         }
         return Err("event publish failed on all relays".to_string());
     }
+    let acks = result
+        .relay_results
+        .iter()
+        .map(|r| (r.relay_url.clone(), r.success, r.error.clone()))
+        .collect::<Vec<RelayAck>>();
+    // The journal value must be identical on replay, so per-relay results
+    // (which differ between attempts) are reported, not checkpointed.
     if let Some(journal) = journal {
         journal
             .ack(
@@ -6364,7 +6558,47 @@ pub(crate) async fn publish_event(
             )
             .await?;
     }
-    Ok(())
+    tracing::info!(
+        event = %event.id,
+        relays = %serde_json::to_string(&acks).unwrap_or_default(),
+        "Relay publication acknowledgements"
+    );
+    Ok(acks)
+}
+
+/// Confirms an exact event (authorization, campaign) is replicated under the
+/// buyers' policy; republishes once when it is not, then reports.
+pub(crate) async fn confirm_event_replicated(
+    state: &State<'_, AppState>,
+    event: &nostr::Event,
+    acks: Vec<RelayAck>,
+    session: &arcadestr_core::settlement_recovery::SessionFence,
+) -> Result<arcadestr_core::checkout_freshness::PublicationReport, String> {
+    let shared = { state.nostr.lock().await.get_relay_manager().clone() };
+    let policy = evidence_policy(&shared.lock().await.clone());
+    let publisher_relays = publisher_write_relays(state, event.pubkey).await;
+    let report = arcadestr_core::marketplace::confirm_event_publication(
+        &shared,
+        event,
+        &acks,
+        publisher_relays.clone(),
+        policy,
+    )
+    .await?;
+    if report.replicated {
+        return Ok(report);
+    }
+    tracing::warn!(event = %event.id, summary = %report.summary(), "Event not replicated; republishing once");
+    session.ensure_current()?;
+    let acks = publish_event(state, event, session).await?;
+    arcadestr_core::marketplace::confirm_event_publication(
+        &shared,
+        event,
+        &acks,
+        publisher_relays,
+        policy,
+    )
+    .await
 }
 
 struct PublicationProgress<R: tauri::Runtime> {

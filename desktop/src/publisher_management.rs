@@ -398,7 +398,22 @@ pub(crate) async fn revoke_recoverable(
                 &session,
             )
             .await?;
-            crate::adp_commands::publish_event(&state, &event, &session).await?;
+            let acks = crate::adp_commands::publish_event(&state, &event, &session).await?;
+            // A revocation must never be undone locally once sent, so a
+            // shortfall here republishes once and is reported, not fatal.
+            match crate::adp_commands::confirm_event_replicated(&state, &event, acks, &session)
+                .await
+            {
+                Ok(report) if !report.replicated => tracing::warn!(
+                    event = %event.id,
+                    summary = %report.summary(),
+                    "Revocation sent but not yet confirmed on enough independent relays"
+                ),
+                Err(error) => {
+                    tracing::warn!(event = %event.id, %error, "Revocation read-back failed")
+                }
+                Ok(_) => {}
+            }
             if let Some(evidence) = grant_evidence {
                 session.ensure_current()?;
                 persist_grant(&state, &root, &event, &evidence).await?;

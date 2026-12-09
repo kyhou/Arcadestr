@@ -25,8 +25,6 @@ use crate::adp_commands::{
 };
 use crate::AppState;
 
-const STORE_PAGE_PROPAGATION_THRESHOLD: usize = 2;
-
 #[derive(Debug, Deserialize)]
 pub struct StorePageEnrichmentRequest {
     pub generation: u64,
@@ -1697,54 +1695,39 @@ async fn ensure_store_page_current(
     .map_err(|error| error.to_string())
 }
 
+/// Confirms `event_id` is the current revision on enough independent relay
+/// operators, under the same policy buyers apply at checkout. No relay is
+/// privileged; relays that fail or time out simply don't hold it.
 async fn confirm_exact_event(
     relay_manager: &arcadestr_core::relay_manager::RelayManager,
     filter: Filter,
     event_id: &str,
 ) -> bool {
-    let expected = event_id.to_string();
-    let seen = Arc::new(Mutex::new(
-        std::collections::HashMap::<String, Vec<Event>>::new(),
-    ));
-    let callback_seen = Arc::clone(&seen);
-    let result = relay_manager
-        .fetch_events_streaming(filter, 10, 5, move |relay, events| {
-            if let Ok(mut seen) = callback_seen.lock() {
-                seen.entry(relay.to_string()).or_default().extend(events);
-            }
-        })
+    let policy = crate::adp_commands::evidence_policy(relay_manager);
+    let evidence = relay_manager
+        .fetch_relay_evidence(filter, std::time::Duration::from_secs(10), None)
         .await;
-    // Relays that failed or timed out simply don't count toward the
-    // threshold; they never discard what the answering relays confirmed.
-    let answered = matches!(
-        result,
-        Ok(_) | Err(arcadestr_core::relay_manager::RelayManagerError::FetchIncomplete { .. })
-    );
-    answered
-        && seen
-            .lock()
-            .is_ok_and(|seen| exact_event_confirmed(&seen, &expected))
+    exact_event_confirmed(&evidence, event_id, policy)
 }
 
-/// Confirmed when enough relays hold `expected` as their current revision,
-/// or when Arcadestr's relay, which the store reads from, does. A relay
-/// can't forge a signed event, so its answer alone proves the page is live
-/// where buyers look; other relays still confirm it when it's down.
+/// Confirmed when at least `policy.min_replica_operators()` operator groups
+/// completed with `expected` as their current revision, one of them trusted.
 fn exact_event_confirmed(
-    seen: &std::collections::HashMap<String, Vec<Event>>,
+    evidence: &arcadestr_core::relay_evidence::RelayEvidence,
     expected: &str,
+    policy: arcadestr_core::checkout_freshness::FreshnessPolicy,
 ) -> bool {
-    let holding = seen
+    let holders = evidence
+        .observations
         .iter()
-        .filter(|(_, events)| {
-            current_valid_replacement_id(events, expected).as_deref() == Some(expected)
-        })
-        .map(|(relay, _)| relay.as_str())
+        .filter(|o| o.roles.is_evidence_source() && o.outcome.is_completed())
+        .filter(|o| current_valid_replacement_id(&o.events, expected).as_deref() == Some(expected))
         .collect::<Vec<_>>();
-    holding.len() >= STORE_PAGE_PROPAGATION_THRESHOLD
-        || holding
-            .iter()
-            .any(|relay| arcadestr_core::relay_defaults::is_arcadestr_relay(relay))
+    let operators = holders
+        .iter()
+        .map(|o| o.operator.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    operators.len() >= policy.min_replica_operators() && holders.iter().any(|o| o.roles.trusted)
 }
 
 fn current_valid_replacement_id(events: &[Event], expected_event_id: &str) -> Option<String> {
@@ -2069,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn the_arcadestr_relay_alone_confirms_an_exact_current_event() {
+    fn exact_current_event_needs_independent_operators() {
         let keys = Keys::generate();
         let event = |content: &str, at: u64| {
             EventBuilder::new(Kind::Custom(30402), content)
@@ -2084,45 +2067,103 @@ mod tests {
         let current = event("current", 10);
         let newer = event("newer", 20);
         let expected = current.id.to_hex();
-        let seen = |entries: Vec<(&str, Vec<Event>)>| {
-            entries
-                .into_iter()
-                .map(|(relay, events)| (relay.to_string(), events))
-                .collect::<std::collections::HashMap<_, _>>()
+        use arcadestr_core::checkout_freshness::FreshnessPolicy;
+        use arcadestr_core::relay_evidence::{
+            RelayEvidence, RelayObservation, RelayOutcome, RelayRoles,
         };
+        let seen = |entries: Vec<(&str, &str, RelayRoles, Vec<Event>)>| RelayEvidence {
+            observations: entries
+                .into_iter()
+                .map(|(url, operator, roles, events)| RelayObservation {
+                    url: url.into(),
+                    operator: operator.into(),
+                    roles,
+                    outcome: RelayOutcome::Completed,
+                    events,
+                    elapsed_ms: 0,
+                })
+                .collect(),
+            publisher_relays: None,
+        };
+        let policy = FreshnessPolicy::standard();
+        let trusted = RelayRoles::TRUSTED;
+        // Two independent operators hold the current revision.
         assert!(exact_event_confirmed(
             &seen(vec![
-                ("wss://relay.arcadestr.com/", vec![current.clone()]),
-                ("wss://relay-one.example", vec![]),
+                (
+                    "wss://relay-one.example",
+                    "one",
+                    trusted,
+                    vec![current.clone()]
+                ),
+                (
+                    "wss://relay-two.example",
+                    "two",
+                    trusted,
+                    vec![current.clone()]
+                ),
             ]),
-            &expected
+            &expected,
+            policy
         ));
-        // Superseded there, missing there, or a look-alike: not confirmed.
+        // No relay is privileged: Arcadestr's relay alone is one operator.
         assert!(!exact_event_confirmed(
-            &seen(vec![(
-                "wss://relay.arcadestr.com",
-                vec![current.clone(), newer.clone()]
-            )]),
-            &expected
-        ));
-        assert!(!exact_event_confirmed(
-            &seen(vec![("wss://relay.arcadestr.com", vec![])]),
-            &expected
-        ));
-        assert!(!exact_event_confirmed(
-            &seen(vec![(
-                "wss://relay.arcadestr.com.evil.example",
-                vec![current.clone()]
-            )]),
-            &expected
-        ));
-        // Without it, the usual threshold still confirms.
-        assert!(exact_event_confirmed(
             &seen(vec![
-                ("wss://relay-one.example", vec![current.clone()]),
-                ("wss://relay-two.example", vec![current]),
+                (
+                    "wss://relay.arcadestr.com/",
+                    "arcadestr.com",
+                    trusted,
+                    vec![current.clone()]
+                ),
+                ("wss://relay-one.example", "one", trusted, vec![]),
             ]),
-            &expected
+            &expected,
+            policy
+        ));
+        // Superseded on one of them: not confirmed.
+        assert!(!exact_event_confirmed(
+            &seen(vec![
+                (
+                    "wss://relay-one.example",
+                    "one",
+                    trusted,
+                    vec![current.clone(), newer.clone()]
+                ),
+                (
+                    "wss://relay-two.example",
+                    "two",
+                    trusted,
+                    vec![current.clone()]
+                ),
+            ]),
+            &expected,
+            policy
+        ));
+        // Two URLs of one operator count once; relays outside the query set never count.
+        assert!(!exact_event_confirmed(
+            &seen(vec![
+                ("wss://a.example", "example", trusted, vec![current.clone()]),
+                ("wss://b.example", "example", trusted, vec![current.clone()]),
+                (
+                    "wss://x.other",
+                    "other",
+                    RelayRoles::OTHER,
+                    vec![current.clone()]
+                ),
+            ]),
+            &expected,
+            policy
+        ));
+        // The explicit development policy accepts one local operator.
+        assert!(exact_event_confirmed(
+            &seen(vec![(
+                "ws://127.0.0.1:1",
+                "127.0.0.1:1",
+                trusted,
+                vec![current]
+            )]),
+            &expected,
+            FreshnessPolicy::development_single_operator()
         ));
     }
 }
