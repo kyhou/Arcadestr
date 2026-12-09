@@ -76,6 +76,17 @@ pub trait HttpClient: Send + Sync {
         headers: Vec<(String, String)>,
     ) -> Result<Value, HttpClientError>;
 
+    /// Post JSON with a per-request deadline on transports that support it.
+    async fn post_json_with_timeout(
+        &self,
+        url: &str,
+        body: Value,
+        headers: Vec<(String, String)>,
+        _timeout: Duration,
+    ) -> Result<Value, HttpClientError> {
+        self.post_json(url, body, headers).await
+    }
+
     /// Stream a URL body to `dest` while reporting cumulative bytes.
     async fn download_to_path(
         &self,
@@ -810,6 +821,37 @@ impl ReqwestHttpClient {
             upload_client,
         })
     }
+
+    async fn send_json_post(
+        mut request: reqwest::RequestBuilder,
+        headers: Vec<(String, String)>,
+    ) -> Result<Value, HttpClientError> {
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+
+        let response = request.send().await.map_err(request_error)?;
+
+        if response.status().is_redirection() {
+            return Err(HttpClientError::RedirectBlocked(
+                response.status().to_string(),
+            ));
+        }
+
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|err| format!("<failed to read error body: {err}>"));
+            return Err(HttpClientError::StatusWithBody { status, body });
+        }
+
+        response
+            .json::<Value>()
+            .await
+            .map_err(|e| HttpClientError::Json(e.to_string()))
+    }
 }
 
 #[async_trait]
@@ -896,32 +938,17 @@ impl HttpClient for ReqwestHttpClient {
         body: Value,
         headers: Vec<(String, String)>,
     ) -> Result<Value, HttpClientError> {
-        let mut request = self.client.post(url).json(&body);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
+        Self::send_json_post(self.client.post(url).json(&body), headers).await
+    }
 
-        let response = request.send().await.map_err(request_error)?;
-
-        if response.status().is_redirection() {
-            return Err(HttpClientError::RedirectBlocked(
-                response.status().to_string(),
-            ));
-        }
-
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|err| format!("<failed to read error body: {err}>"));
-            return Err(HttpClientError::StatusWithBody { status, body });
-        }
-
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| HttpClientError::Json(e.to_string()))
+    async fn post_json_with_timeout(
+        &self,
+        url: &str,
+        body: Value,
+        headers: Vec<(String, String)>,
+        timeout: Duration,
+    ) -> Result<Value, HttpClientError> {
+        Self::send_json_post(self.client.post(url).json(&body).timeout(timeout), headers).await
     }
 
     async fn download_to_path(

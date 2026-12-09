@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nostr::Event;
 use serde::{Deserialize, Serialize};
@@ -885,14 +886,18 @@ impl AdpClient {
         signer: &dyn NostrSigner,
         req: CreateSettlementQuoteRequest,
     ) -> Result<SettlementQuoteResponse, AdpClientError> {
+        // The processor checks listing freshness and preflights each payment leg before replying.
+        const QUOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
         let url = self.checked_url("/settlement/quote")?;
         let auth = build_nip98_auth_header(signer, &url, "POST").await?;
         let value = self
             .http
-            .post_json(
+            .post_json_with_timeout(
                 &url,
                 serde_json::to_value(req)?,
                 vec![("Authorization".into(), auth)],
+                QUOTE_REQUEST_TIMEOUT,
             )
             .await
             .map_err(map_purchase_error)?;
@@ -1804,6 +1809,74 @@ mod tests {
                 .any(|tag| tag.as_slice() == ["u", url.as_str()]));
             assert_eq!(http.last_requested_url().as_deref(), Some(url.as_str()));
         }
+    }
+
+    #[tokio::test]
+    async fn settlement_quote_can_outlive_the_default_http_timeout() {
+        use axum::{routing::post, Json, Router};
+
+        let keys = nostr::Keys::generate();
+        let signer = crate::signers::LocalSigner::from_hex(&keys.secret_key().to_secret_hex())
+            .expect("buyer signer");
+        let listing = nostr::EventBuilder::new(nostr::Kind::Custom(30402), "")
+            .sign_with_keys(&keys)
+            .expect("listing fixture");
+        let quote = nostr::EventBuilder::new(nostr::Kind::Custom(1033), "fixture")
+            .sign_with_keys(&keys)
+            .expect("quote fixture");
+        let quote_id = quote.id;
+        let app = Router::new().route(
+            "/settlement/quote",
+            post(move || async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Json(serde_json::json!({"quote": quote, "state": "active"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock processor");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("processor address")
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let http = Arc::new(
+            crate::http_client::ReqwestHttpClient::new(Duration::from_millis(100))
+                .expect("HTTP client"),
+        );
+        let result = AdpClient::new(&base, http.clone())
+            .create_settlement_quote(
+                &signer,
+                CreateSettlementQuoteRequest {
+                    purchase_id: "fixture-purchase".into(),
+                    listing_event: listing,
+                    terms_events: Vec::new(),
+                    refund_destination: crate::adp_settlement::RefundDestination {
+                        endpoint: "buyer@example.test".into(),
+                        min_sendable_msat: 1,
+                        max_sendable_msat: 1_000_000,
+                    },
+                    zap_requests: Default::default(),
+                },
+            )
+            .await;
+        let default_result = http
+            .post_json(
+                &format!("{base}/settlement/quote"),
+                serde_json::json!({}),
+                Vec::new(),
+            )
+            .await;
+        server.abort();
+
+        assert_eq!(
+            result.expect("quote should have its own deadline").quote.id,
+            quote_id
+        );
+        assert!(matches!(
+            default_result,
+            Err(HttpClientError::Request(message)) if message.starts_with("request timed out:")
+        ));
     }
 
     #[tokio::test]
