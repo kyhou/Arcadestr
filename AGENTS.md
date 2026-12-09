@@ -46,3 +46,8 @@ Run focused tests first. Run workspace-wide verification only after multi-crate 
 - Cross-crate change: checks and tests for every affected crate.
 - Protocol/storage change: include malformed-input and persistence tests.
 - UI flow change: verify the relevant desktop or web flow.
+
+## Other
+- Release-affecting changes: enumerate all build paths (Tauri installers in release.yml, Arch package via packaging/arch/PKGBUILD.in).
+- Trace the full flow before fixing; list affected paths before editing.
+- Don't tag a release until the fix is verified locally.
