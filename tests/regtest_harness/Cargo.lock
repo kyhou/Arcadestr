@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "adp-server"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "adp-core",
  "aes-gcm",
@@ -139,7 +139,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "arcadestr-core"
-version = "0.5.6"
+version = "0.6.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -165,6 +165,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "scrypt",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

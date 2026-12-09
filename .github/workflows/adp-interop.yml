@@ -69,6 +69,7 @@ jobs:
           sparse-checkout: |
             adp-core
             adp-server
+            adp-relay-probe
             migrations
 
       - name: Install toolchain
