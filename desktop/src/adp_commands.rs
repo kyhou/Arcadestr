@@ -1609,6 +1609,166 @@ async fn publish_campaign_inner(
 }
 
 #[tauri::command]
+pub async fn replace_legacy_authorization(
+    request: LoadAuthoritativeAdpEditMetadataRequest,
+    state: State<'_, AppState>,
+    signer_state: State<'_, Arc<tokio::sync::Mutex<AppSignerState>>>,
+) -> Result<String, String> {
+    use arcadestr_core::authorization::{
+        legacy_authorization_template, LEGACY_FULFILLMENT_AUTHORIZATION_KIND,
+    };
+    let session = state.settlement_recovery.session_fence()?;
+    let auth = { state.auth.lock().await.clone() };
+    let signer = PublicationSigner {
+        signer: resolve_active_signer(signer_state.inner(), &auth).await?,
+        session: session.clone(),
+    };
+    let publisher = signer.get_public_key().await.map_err(|e| e.to_string())?;
+    let coordinate =
+        listing_coordinate_from_npub(&request.expected_publisher_npub, &request.d_tag)?;
+    if nostr::PublicKey::from_bech32(&request.expected_publisher_npub).map_err(|e| e.to_string())?
+        != publisher
+    {
+        return Err("Switch to the account that published this game.".into());
+    }
+    let _lease = state
+        .settlement_recovery
+        .claim(&publisher.to_hex(), &format!("publish:{coordinate}"))?;
+    let listing = fetch_listing_event_by_coordinate(&state, &coordinate).await?;
+    if listing.id.to_hex() != request.expected_event_id || listing.verify().is_err() {
+        return Err("The published listing changed. Reload before replacing permissions.".into());
+    }
+    let parsed = arcadestr_core::marketplace::parse_listing(listing.clone())?;
+    if !parsed.malformed_fulfillment_authorization_tags.is_empty() {
+        return Err("The listing has malformed permission references and requires review.".into());
+    }
+    let relay_manager = { state.nostr.lock().await.get_relay_manager().clone() };
+    let manager = { relay_manager.lock().await.clone() };
+    let mut templates = std::collections::BTreeMap::new();
+    for reference in &parsed.fulfillment_authorizations {
+        let roots = manager
+            .fetch_events_best_effort(nostr::Filter::new().id(reference.root_event_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let root = roots
+            .iter()
+            .find(|event| event.id == reference.root_event_id)
+            .ok_or("An existing permission could not be retrieved. Reload and retry.")?;
+        if root.kind.as_u16() != LEGACY_FULFILLMENT_AUTHORIZATION_KIND {
+            continue;
+        }
+        let terms = legacy_authorization_template(
+            root,
+            reference,
+            publisher,
+            &coordinate,
+            nostr::Timestamp::now().as_secs(),
+        )?;
+        let successors = manager
+            .fetch_events_best_effort(
+                nostr::Filter::new()
+                    .kind(nostr::Kind::Custom(LEGACY_FULFILLMENT_AUTHORIZATION_KIND))
+                    .author(publisher)
+                    .event(root.id),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if !successors.is_empty() {
+            return Err("A legacy permission has a successor and requires separate review.".into());
+        }
+        templates.insert(root.id.to_hex(), terms);
+    }
+    if templates.is_empty() {
+        return Err("This listing has no legacy permissions to replace.".into());
+    }
+    let mut operators = BTreeSet::new();
+    for url in parsed.servers {
+        arcadestr_core::http_client::validate_publication_endpoint(&url)
+            .map_err(|_| "Unsafe distribution endpoint")?;
+        if let Ok(info) = AdpClient::new(url, Arc::clone(&state.http_client))
+            .well_known()
+            .await
+        {
+            if let Ok(operator) = nostr::PublicKey::from_hex(&info.pubkey) {
+                operators.insert(operator);
+            }
+        }
+    }
+    if templates
+        .values()
+        .any(|terms| !operators.contains(&terms.operator_pubkey))
+    {
+        return Err(
+            "A legacy permission's operator could not be confirmed on the listing's servers."
+                .into(),
+        );
+    }
+    let created_at = arcadestr_core::marketplace::listing_replacement_timestamp(
+        &listing,
+        nostr::Timestamp::now(),
+    )?;
+    ensure_listing_revision_current(&state, &coordinate, Some(&listing)).await?;
+    let mut replacements = std::collections::BTreeMap::new();
+    for (old_id, mut terms) in templates {
+        terms.authorization_id = Uuid::new_v4().to_string();
+        terms.valid_from = nostr::Timestamp::now().as_secs();
+        let mut unsigned = build_fulfillment_authorization_event_builder(&terms)
+            .map_err(|e| e.to_string())?
+            .build(publisher);
+        let expected_id = unsigned.id();
+        let event = signer
+            .sign_event(unsigned)
+            .await
+            .map_err(|e| e.to_string())?;
+        if event.id != expected_id || event.verify().is_err() {
+            return Err("The signer returned a different permission event.".into());
+        }
+        let acks = publish_event(&state, &event, &session).await?;
+        let report = confirm_event_replicated(&state, &event, acks, &session).await?;
+        if !report.replicated {
+            return Err(format!(
+                "New permission not replicated: {}",
+                report.summary()
+            ));
+        }
+        replacements.insert(old_id, event.id.to_hex());
+    }
+    let tags = listing
+        .tags
+        .iter()
+        .map(|tag| {
+            let values = tag.as_slice();
+            if values
+                .first()
+                .is_some_and(|name| name == "fulfillment_authorization")
+            {
+                if let Some(id) = values.get(1).and_then(|id| replacements.get(id)) {
+                    let mut updated = values.to_vec();
+                    updated[1] = id.clone();
+                    return nostr::Tag::parse(updated).map_err(|e| e.to_string());
+                }
+            }
+            Ok(tag.clone())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut unsigned = nostr::EventBuilder::new(listing.kind, listing.content.clone())
+        .tags(tags)
+        .custom_created_at(created_at)
+        .build(publisher);
+    let expected_id = unsigned.id();
+    let updated = validate_and_sign_adp_listing(&signer, unsigned)
+        .await
+        .map_err(|e| e.to_string())?;
+    if updated.id != expected_id || updated.verify().is_err() {
+        return Err("The signer returned a different listing revision.".into());
+    }
+    ensure_listing_revision_current(&state, &coordinate, Some(&listing)).await?;
+    let acks = publish_event(&state, &updated, &session).await?;
+    confirm_listing_update(&state, &updated, &acks).await?;
+    Ok(updated.id.to_hex())
+}
+
+#[tauri::command]
 pub async fn update_campaign_pointer(
     request: UpdateCampaignPointerRequest,
     state: State<'_, AppState>,

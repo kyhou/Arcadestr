@@ -491,6 +491,76 @@ mod isolated_lifecycle {
     }
 
     #[tokio::test]
+    async fn explicit_legacy_replacement_preserves_listing_and_permissions() {
+        let temp = tempfile::tempdir().expect("isolated root");
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let (relay_url, _relay) = relay(events.clone()).await;
+        let (operator, _operator) = operator(events.clone(), false).await;
+        let http = Arc::new(IsolatedHttp {
+            real: ReqwestHttpClient::new(Duration::from_secs(5)).expect("HTTP"),
+            urls: vec![operator.url.clone()],
+        });
+        let app = test_app_with_http(vec![relay_url], temp.path().join("publisher.db"), http).await;
+        let developer = Keys::generate();
+        switch(&app, &developer.secret_key().to_secret_hex()).await;
+        let coordinate = format!("30402:{}:legacy-game", developer.public_key());
+        let fulfillment = operator.held_key.public_key().to_hex();
+        let old = EventBuilder::new(Kind::Custom(30406), "")
+            .tags([
+                tag(&["d", "legacy-permission"]),
+                tag(&["a", &coordinate]),
+                tag(&["p", &operator.operator.public_key().to_hex()]),
+                tag(&["fulfillment_pubkey", &fulfillment]),
+                tag(&["capability", CAPABILITY_ISSUE_RECEIPT]),
+                tag(&["status", "active"]),
+                tag(&["valid_from", "100"]),
+            ])
+            .custom_created_at(Timestamp::from_secs(100))
+            .sign_with_keys(&developer)
+            .expect("legacy root");
+        let listing = EventBuilder::new(Kind::Custom(30402), "unchanged description")
+            .tags([
+                tag(&["d", "legacy-game"]),
+                tag(&["title", "Legacy Game"]),
+                tag(&["t", "game"]),
+                tag(&["price", "100", "SAT"]),
+                tag(&["server", &operator.url]),
+                tag(&["fulfillment_authorization", &old.id.to_hex(), &fulfillment]),
+            ])
+            .custom_created_at(Timestamp::from_secs(101))
+            .sign_with_keys(&developer)
+            .expect("listing");
+        events.lock().expect("events").extend([old, listing.clone()]);
+        assert!(discover_listing_authorizations(&app.state(), &listing).await.is_err());
+        let request = LoadAuthoritativeAdpEditMetadataRequest {
+            expected_publisher_npub: developer.public_key().to_bech32().expect("npub"),
+            d_tag: "legacy-game".into(),
+            expected_event_id: listing.id.to_hex(),
+        };
+        let replacement_id =
+            replace_legacy_authorization(request.clone(), app.state(), app.state())
+                .await
+                .expect("explicit replacement");
+        let updated = current(&events, &coordinate);
+        assert_eq!(updated.id.to_hex(), replacement_id);
+        assert_eq!(updated.content, listing.content);
+        assert_eq!(
+            updated.tags.iter().filter(|tag| tag.as_slice()[0] != "fulfillment_authorization")
+                .collect::<Vec<_>>(),
+            listing.tags.iter().filter(|tag| tag.as_slice()[0] != "fulfillment_authorization")
+                .collect::<Vec<_>>()
+        );
+        let authorities = discover_listing_authorizations(&app.state(), &updated)
+            .await
+            .expect("updated listing passes the normal editor's checks");
+        assert_eq!(authorities.len(), 1);
+        assert_eq!(authorities[0].terms.fulfillment_pubkey, operator.held_key.public_key());
+        assert_eq!(authorities[0].terms.capabilities, BTreeSet::from([CAPABILITY_ISSUE_RECEIPT.into()]));
+        assert!(replace_legacy_authorization(request, app.state(), app.state()).await.is_err());
+        assert_eq!(events.lock().expect("events").iter().filter(|event| event.kind.as_u16() == 1035).count(), 1);
+    }
+
+    #[tokio::test]
     async fn gate6_native_publisher_lifecycle_isolated_end_to_end() {
         let temp = tempfile::tempdir().expect("isolated root");
         let db_path = temp.path().join("publisher.db");

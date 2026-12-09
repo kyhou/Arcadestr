@@ -205,9 +205,44 @@ pub fn parse_attestation_event(event: &Event) -> Result<ParsedAttestation, Proto
 }
 
 pub fn parse_authorization_event(event: &Event) -> Result<AuthorizationEvent, ProtocolEventError> {
-    if event.kind.as_u16() != FULFILLMENT_AUTHORIZATION_KIND {
+    parse_authorization_kind(event, FULFILLMENT_AUTHORIZATION_KIND)
+}
+
+/// The former addressable kind is only recognized as a template for a fresh,
+/// explicitly approved grant. It never participates in authority resolution.
+pub const LEGACY_FULFILLMENT_AUTHORIZATION_KIND: u16 = 30406;
+
+#[cfg(feature = "native")]
+pub fn legacy_authorization_template(
+    event: &Event,
+    reference: &crate::marketplace::FulfillmentAuthorizationReference,
+    publisher: PublicKey,
+    coordinate: &str,
+    now: u64,
+) -> Result<AuthorizationTerms, String> {
+    let parsed = parse_authorization_kind(event, LEGACY_FULFILLMENT_AUTHORIZATION_KIND)
+        .map_err(|error| format!("Invalid legacy authorization: {error}"))?;
+    if event.id != reference.root_event_id
+        || event.pubkey != publisher
+        || parsed.terms.coordinate != coordinate
+        || parsed.terms.fulfillment_pubkey != reference.fulfillment_pubkey
+        || parsed.transition != AuthorizationTransition::ActiveRoot
+        || parsed.terms.valid_from > now
+    {
+        return Err(
+            "The legacy root does not match the published game or its fulfillment key.".into(),
+        );
+    }
+    Ok(parsed.terms)
+}
+
+fn parse_authorization_kind(
+    event: &Event,
+    expected_kind: u16,
+) -> Result<AuthorizationEvent, ProtocolEventError> {
+    if event.kind.as_u16() != expected_kind {
         return Err(ProtocolEventError::WrongKind {
-            expected: FULFILLMENT_AUTHORIZATION_KIND,
+            expected: expected_kind,
             found: event.kind.as_u16(),
         });
     }

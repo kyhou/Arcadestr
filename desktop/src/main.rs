@@ -9087,6 +9087,7 @@ fn main() {
             adp_commands::discover_campaign_summaries,
             adp_commands::publish_campaign,
             adp_commands::update_campaign_pointer,
+            adp_commands::replace_legacy_authorization,
             adp_commands::hash_build_file,
             adp_commands::select_build_file,
             adp_commands::connect_nwc_wallet,

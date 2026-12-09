@@ -7803,6 +7803,42 @@ pub fn PublishView(
     };
     let is_dirty_for_button = is_dirty.clone();
     let is_dirty_for_hint = is_dirty.clone();
+    let legacy_replacement_approved = RwSignal::new(false);
+    let legacy_replacement_result = RwSignal::new(None::<Result<String, String>>);
+    let legacy_publisher = editing_publisher;
+    let replace_legacy = Callback::new(move |()| {
+        if is_publishing.get_untracked()
+            || is_hashing.get_untracked()
+            || uploading_media.get_untracked()
+            || !legacy_replacement_approved.get_untracked()
+        {
+            return;
+        }
+        let identity = published_identity.get_untracked();
+        let (Some(publisher), Some(d_tag), Some(event_id)) =
+            (legacy_publisher.clone(), identity.d_tag, identity.event_id)
+        else {
+            return;
+        };
+        legacy_replacement_approved.set(false);
+        legacy_replacement_result.set(None);
+        is_publishing.set(true);
+        spawn_local(async move {
+            let result = crate::tauri_bridge::invoke_replace_legacy_authorization(
+                LoadAuthoritativeAdpEditMetadataRequest {
+                    expected_publisher_npub: publisher,
+                    d_tag,
+                    expected_event_id: event_id,
+                },
+            )
+            .await;
+            if let Ok(id) = &result {
+                published_identity.update(|identity| identity.event_id = Some(id.clone()));
+            }
+            legacy_replacement_result.set(Some(result));
+            is_publishing.set(false);
+        });
+    });
     let publish_disabled = Signal::derive(move || {
         is_hashing.get()
             || is_publishing.get()
@@ -8984,6 +9020,27 @@ pub fn PublishView(
                     </Show>
 
                     <Show when=move || current_section.get() == HubSection::Delivery>
+                    <Show when=move || editing_delegated_listing && !cfg!(feature = "web")>
+                        <div style="display:grid;gap:10px;padding:14px;border:1px solid rgba(255,255,255,.1);background:#141417;color:oklch(0.68 0.01 60);font:400 13px/1.6 ui-monospace,monospace">
+                            <p>"Use this if the game was published with ADP 0.4. It grants the same permissions to the same distribution service and publishes a new listing revision. Your game files, price and draft edits are unaffected."</p>
+                            <label>
+                                <input type="checkbox"
+                                    prop:checked=move || legacy_replacement_approved.get()
+                                    on:change:target=move |event| legacy_replacement_approved.set(event.target().checked())
+                                />
+                                " I approve a fresh grant with the same permissions."
+                            </label>
+                            <div><button type="button"
+                                style="padding:8px 12px;border:1px solid oklch(0.5 0.13 210);color:oklch(0.8 0.13 210);background:transparent;font:800 13px ui-monospace,monospace;border-radius:4px"
+                                prop:disabled=move || !legacy_replacement_approved.get() || is_publishing.get() || is_hashing.get() || uploading_media.get() || !signed_in.get()
+                                on:click=move |_| replace_legacy.run(())
+                            >"REPLACE LEGACY AUTHORIZATION"</button></div>
+                            <div role="status">{move || legacy_replacement_result.get().map(|result| match result {
+                                Ok(_) => "Authorization replaced and the listing revision confirmed on relays.".to_string(),
+                                Err(message) => message,
+                            })}</div>
+                        </div>
+                    </Show>
                     {move || {
                         let warnings = if delivery_chosen.get() { checklist().warnings } else { Vec::new() };
                         (!warnings.is_empty()).then(|| view! {

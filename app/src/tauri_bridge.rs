@@ -2526,6 +2526,24 @@ pub async fn invoke_publish_campaign(
 }
 
 #[cfg(not(feature = "web"))]
+pub async fn invoke_replace_legacy_authorization(
+    request: arcadestr_core::adp_publish_contract::LoadAuthoritativeAdpEditMetadataRequest,
+) -> Result<String, String> {
+    crate::tauri_invoke::invoke(
+        "replace_legacy_authorization",
+        serde_json::json!({ "request": request }),
+    )
+    .await
+}
+
+#[cfg(feature = "web")]
+pub async fn invoke_replace_legacy_authorization(
+    _request: arcadestr_core::adp_publish_contract::LoadAuthoritativeAdpEditMetadataRequest,
+) -> Result<String, String> {
+    Err("Replacing legacy permissions is only available in desktop builds.".into())
+}
+
+#[cfg(not(feature = "web"))]
 pub async fn invoke_update_campaign_pointer(
     request: UpdateCampaignPointerRequest,
 ) -> Result<String, String> {
