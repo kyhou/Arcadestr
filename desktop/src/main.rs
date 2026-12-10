@@ -9139,6 +9139,7 @@ fn main() {
             update_check::check_for_updates_now,
             update_check::skip_update_version,
             update_check::open_update_release_page,
+            update_check::open_update_download_page,
             update_check::install_update,
             fetch_marketplace,
             fetch_marketplace_stream,

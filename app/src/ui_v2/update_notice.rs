@@ -3,6 +3,8 @@
 //! the network check (`desktop/src/update_check.rs`); the standalone web build
 //! has nothing to update and renders none of this.
 
+use std::future::Future;
+
 use arcadestr_core::update_check::{InstallKind, UpdateInstallProgress, UpdateStatus};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -50,6 +52,10 @@ mod bridge {
         crate::tauri_invoke::invoke_void("open_update_release_page", json!({})).await
     }
 
+    pub async fn open_download_page() -> Result<(), String> {
+        crate::tauri_invoke::invoke_void("open_update_download_page", json!({})).await
+    }
+
     pub async fn install() -> Result<(), String> {
         crate::tauri_invoke::invoke_void("install_update", json!({})).await
     }
@@ -71,6 +77,9 @@ mod bridge {
         Err(UNAVAILABLE.into())
     }
     pub async fn open_release_page() -> Result<(), String> {
+        Err(UNAVAILABLE.into())
+    }
+    pub async fn open_download_page() -> Result<(), String> {
         Err(UNAVAILABLE.into())
     }
     pub async fn install() -> Result<(), String> {
@@ -184,10 +193,10 @@ impl UpdateContext {
         });
     }
 
-    fn open_release_page(self) {
+    fn open_page(self, open: impl Future<Output = Result<(), String>> + 'static) {
         self.error.set(None);
         spawn_local(async move {
-            if let Err(error) = bridge::open_release_page().await {
+            if let Err(error) = open.await {
                 self.error.set(Some(error));
             }
         });
@@ -333,11 +342,11 @@ pub fn UpdateNotice() -> impl IntoView {
                                 <button type="button" class="v2-btn-primary" disabled=move || context.installing.get() on:click=move |_| context.install()>
                                     {move || if context.installing.get() { "Updating…" } else { "Update and restart" }}
                                 </button>
-                                <button type="button" class="v2-btn-ghost" disabled=move || context.installing.get() on:click=move |_| context.open_release_page()>"Release page"</button>
+                                <button type="button" class="v2-btn-ghost" disabled=move || context.installing.get() on:click=move |_| context.open_page(bridge::open_release_page())>"Release page"</button>
                             }.into_any()
                         } else {
                             view! {
-                                <button type="button" class="v2-btn-primary" on:click=move |_| context.open_release_page()>"Download"</button>
+                                <button type="button" class="v2-btn-primary" on:click=move |_| context.open_page(bridge::open_download_page())>"Download"</button>
                             }.into_any()
                         }}
                         <button type="button" class="v2-btn-ghost" disabled=move || context.installing.get() on:click=move |_| context.skip(skip_version.clone())>"Skip this version"</button>
@@ -388,7 +397,7 @@ pub fn UpdateSettingsCard() -> impl IntoView {
                         {move || if context.busy.get() { "Checking…" } else { "Check now" }}
                     </button>
                     <Show when=move || status.get().is_some_and(|status| status.available.is_some())>
-                        <button type="button" class="v2-btn-ghost" on:click=move |_| context.open_release_page()>"Release page"</button>
+                        <button type="button" class="v2-btn-ghost" on:click=move |_| context.open_page(bridge::open_release_page())>"Release page"</button>
                     </Show>
                 </div>
                 {move || context.check_message.get().map(|message| view! { <p class="v2-settings-alert" role="status">{message}</p> })}

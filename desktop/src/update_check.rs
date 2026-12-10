@@ -292,6 +292,13 @@ pub(crate) fn open_update_release_page<R: Runtime>(
         .map_err(|_| "Could not open the release page in your browser.".to_string())
 }
 
+#[tauri::command]
+pub(crate) fn open_update_download_page<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    app.opener()
+        .open_url("https://arcadestr.com/download/", None::<&str>)
+        .map_err(|_| "Could not open the Arcadestr download page in your browser.".to_string())
+}
+
 /// Downloads, verifies and installs the update, then restarts. Only signed
 /// Windows and macOS bundles support this; the updater rejects any download
 /// whose signature does not match the public key in `tauri.conf.json`.
