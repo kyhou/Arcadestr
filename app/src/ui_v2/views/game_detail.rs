@@ -1721,8 +1721,9 @@ pub fn GameDetailView(
                                     }
                                     split_attempt_id.set(Some(next.attempt_id));
                                     split_leg_label.set(Some(format!(
-                                        "{} · {} msat",
-                                        next.leg_id, next.amount_msat
+                                        "{} · {}",
+                                        crate::ui_v2::components::purchase_plan::payment_recipient_label(&next.leg_id),
+                                        crate::ui_v2::components::purchase_plan::msat_label(next.amount_msat)
                                     )));
                                     plan_refresh.update(|v| *v = v.wrapping_add(1));
                                     Ok(())
@@ -1758,8 +1759,9 @@ pub fn GameDetailView(
                                             if !auth_for_response.is_current_auth_flow(auth_epoch) || !account_response_is_current(auth_for_response.npub.get_untracked().as_deref(), &initiating_account) { return Err("Account changed; invoice response discarded".into()); }
                                             split_attempt_id.set(Some(next.attempt_id));
                                             split_leg_label.set(Some(format!(
-                                                "{} · {} msat",
-                                                next.leg_id, next.amount_msat
+                                                "{} · {}",
+                                                crate::ui_v2::components::purchase_plan::payment_recipient_label(&next.leg_id),
+                                                crate::ui_v2::components::purchase_plan::msat_label(next.amount_msat)
                                             )));
                                             plan_refresh.update(|v| *v = v.wrapping_add(1));
                                             Ok(())
@@ -2403,6 +2405,23 @@ pub fn GameDetailView(
                 || refund_status.get().address().is_some())
     });
     let primary_explanation = Signal::derive(move || decision_for_explanation().explanation);
+    let can_pay_checkout = Signal::derive(move || {
+        show_invoice.get()
+            && split_plan
+                .get()
+                .is_some_and(|plan| plan.dispatch_ready(decision_time.get()))
+    });
+    let show_store_action = move || {
+        if !split_enabled || primary_action.get() != PrimaryAction::Buy {
+            return true;
+        }
+        !split_plan.get().is_some_and(|plan| {
+            !plan.purchase_completed
+                && plan.settlement_state == "active"
+                && decision_time.get() < plan.quote.payment_expires_at
+                && (!plan.approved || can_pay_checkout.get())
+        })
+    };
     let unowned_access_label = match &listing.acquisition {
         AcquisitionPolicy::Public => "Public access".to_string(),
         AcquisitionPolicy::TimedAccess { .. } => "Timed access".to_string(),
@@ -2616,7 +2635,13 @@ pub fn GameDetailView(
                     </crate::ui_v2::components::AdvancedOptions>
                 </main>
 
-                <aside class="v2-detail-sidebar">
+                <aside class="v2-detail-sidebar" style=move || {
+                    if split_quote_id.get().is_some() && !purchase_confirmed.get() {
+                        "position:static;max-height:none;overflow:visible"
+                    } else {
+                        ""
+                    }
+                }>
                     <section class="v2-detail-buy-panel" aria-labelledby="detail-access-title">
                     <p class="v2-store-kicker">"Access"</p>
                     <h2 id="detail-access-title" class="sr-only">"Access options"</h2>
@@ -2647,7 +2672,9 @@ pub fn GameDetailView(
                     <Show when=move || install_complete.get() && installation_launchable.get() == Some(false)>
                         <p class="v2-detail-access-note" role="status">"No recorded launch profile resolves to this installation. The verified files remain installed and can be uninstalled or reinstalled from Library."</p>
                     </Show>
-                    <p class="v2-detail-access-note">{move || primary_explanation.get()}</p>
+                    <Show when=move || split_quote_id.get().is_none() || purchase_confirmed.get()>
+                        <p class="v2-detail-access-note">{move || primary_explanation.get()}</p>
+                    </Show>
                     {move || payment_activation.test_build_label().map(|label| view! { <p class="v2-detail-access-note" role="note" data-testid="payment-test-build-banner" style="color:oklch(0.8 0.16 60);font-weight:800">{label}</p> })}
                     <Show
                         when=move || installed_game.get().is_some_and(|game| game.launchable) && primary_action.get() == PrimaryAction::PlayGame
@@ -2663,13 +2690,13 @@ pub fn GameDetailView(
                                     })}
                                 </p>
                             </Show>
-                            <button
+                            <Show when=show_store_action><button
                                 class="v2-btn-primary"
                                 on:click=move |_| on_primary.run(())
                                 disabled=move || !primary_enabled.get()
                             >
-                                {move || primary_label.get()}
-                            </button>
+                                {move || if primary_action.get() == PrimaryAction::Buy && split_quote_id.get().is_some() { "Continue checkout" } else { primary_label.get() }}
+                            </button></Show>
                         }
                     >
                         {move || installed_game.get().map(|installed| view! {
@@ -2734,8 +2761,8 @@ pub fn GameDetailView(
                             "Add to Library"
                         </button>
                     </Show>
-                    <Show when=move||split_enabled && split_quote_id.get().is_some() && !purchase_confirmed.get()>
-                        <button data-testid="detail-safe-recovery" style="padding:10px 14px;border:1px solid oklch(0.5 0.13 210);background:transparent;color:oklch(0.8 0.14 195);font:800 11px ui-monospace,monospace;border-radius:4px" disabled=move||operation_blocks_dispatch(operation.get()) on:click=move |_|on_safe_recovery.run(())>"CHECK EXISTING PAYMENT — NO PAYMENT"</button>
+                    <Show when=move || !cfg!(feature = "web") && split_quote_id.get().is_some() && !purchase_confirmed.get() && wallet.metadata.get().is_none()>
+                        <crate::ui_v2::nwc_wallet::NwcWalletPanel checkout=true />
                     </Show>
                     <Show when=move|| split_enabled && !purchase_confirmed.get()>
                         {move || payment_activation.buyer_label().map(|label| view! { <p class="v2-social-meta">{label}</p> })}
@@ -2780,21 +2807,16 @@ pub fn GameDetailView(
                             })
                             on_recovered=Callback::new(move |()| ownership_refresh.update(|v| *v = v.wrapping_add(1)))/>
                     })}
-                    {move || if !purchase_confirmed.get() && (show_invoice.get() || split_plan.get().is_some_and(|p| p.legs.iter().any(|leg| leg.attempt_id.is_some()))) {
-                        view! {
-                            <div class="v2-detail-invoice">
-                                <p class="v2-social-meta">{move || split_leg_label.get().map(|leg| format!("Committed payment leg · {leg}")).unwrap_or_else(|| "Lightning invoice".into())}</p>
-                                <Show when=move || !cfg!(feature = "web")>
-                                    <crate::ui_v2::nwc_wallet::NwcWalletPanel />
-                                </Show>
-                                {move || payment_activation.test_build_label().map(|label| view! { <p class="v2-social-meta" data-testid="payment-test-build">{label}</p> })}
-                                <button
-                                    class="v2-btn-primary"
-                                    on:click=move |_| on_pay_nwc.run(())
-                                    disabled=move || !show_invoice.get() || !wallet.payment_available() || operation_blocks_dispatch(operation.get()) || !split_plan.get().is_some_and(|p|p.dispatch_ready(current_unix_secs())) || !payment_activation.buyer_enabled()
-                                >
-                                    {move || if split_quote_id.get().is_some() { "Pay this part" } else { "Pay and confirm" }}
-                                </button>
+                    <Show when=move || !purchase_confirmed.get() && can_pay_checkout.get()>
+                        <button class="v2-btn-primary"
+                            on:click=move |_| on_pay_nwc.run(())
+                            disabled=move || !wallet.payment_available() || operation_blocks_dispatch(operation.get()) || !payment_activation.buyer_enabled()
+                        >{move || split_leg_label.get().map(|label| format!("PAY {}",label.to_uppercase())).unwrap_or_else(|| "PAY NEXT INVOICE".into())}</button>
+                    </Show>
+                    <Show when=move||split_enabled && split_quote_id.get().is_some() && !purchase_confirmed.get()>
+                        <crate::ui_v2::components::AdvancedOptions title="PAYMENT HELP">
+                            <button data-testid="detail-safe-recovery" style="padding:10px 14px;border:1px solid oklch(0.5 0.13 210);background:transparent;color:oklch(0.8 0.14 195);font:800 11px ui-monospace,monospace;border-radius:4px" disabled=move||operation_blocks_dispatch(operation.get()) on:click=move |_|on_safe_recovery.run(())>"CHECK EXISTING PAYMENT"</button>
+                            <Show when=move || show_invoice.get() || split_plan.get().is_some_and(|p| p.legs.iter().any(|leg| leg.attempt_id.is_some()))>
                                 <crate::ui_v2::components::AdvancedOptions title="CONFIRM PAYMENT MANUALLY" description="Use this only if your wallet provides a payment proof (preimage) and automatic confirmation has not worked. Paste the proof below; do not pay the invoice again.">
                                 <label for="manual-payment-attempt">"Original payment attempt"</label>
                                 <select id="manual-payment-attempt" class="v2-input"
@@ -2806,7 +2828,7 @@ pub fn GameDetailView(
                                     }>
                                     <option value="">"Select the original attempt"</option>
                                     {move || split_plan.get().into_iter().flat_map(|plan| plan.legs)
-                                        .filter_map(|leg| leg.attempt_id.map(|id| view! { <option value=id.clone()>{format!("{} · {id}", leg.leg_id)}</option> }))
+                                        .filter_map(|leg| leg.attempt_id.map(|id| view! { <option value=id>{crate::ui_v2::components::purchase_plan::payment_recipient_label(&leg.leg_id)}</option> }))
                                         .collect_view()}
                                 </select>
                                 <label for="manual-payment-proof">"Payment proof (preimage)"</label>
@@ -2823,11 +2845,9 @@ pub fn GameDetailView(
                                     "Confirm manual payment"
                                 </button>
                                 </crate::ui_v2::components::AdvancedOptions>
-                            </div>
-                        }.into_any()
-                    } else {
-                        view! { <></> }.into_any()
-                    }}
+                            </Show>
+                        </crate::ui_v2::components::AdvancedOptions>
+                    </Show>
 
                     <div class="v2-detail-buy-meta">
                         <span>{release_label.clone()}</span>

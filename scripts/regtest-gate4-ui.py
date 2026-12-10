@@ -76,10 +76,12 @@ async def verify(port, debug):
 
         mock = """window.plan=PLAN;window.calls=[];window.__TAURI__={core:{invoke:async(cmd,args)=>{
           window.calls.push({cmd,args});
+          if(cmd==='get_payment_activation')return {buyer_purchase:'regtest_only',recipient_refund:'disabled',reported_fees_allowed:true};
           if(cmd==='get_purchase_plan')return structuredClone(window.plan);
           if(cmd==='approve_purchase_plan'){
-            if(!args.request.confirm_complete_plan)throw 'Missing consent';
+            if(!args.request.confirm_complete_plan||!args.request.accept_unenforced_fee_risk)throw 'Missing consent';
             window.plan.approved=true;window.plan.approved_fee_policy=args.request.fee_policy;
+            window.plan.approved_fee_notice='arcadestr/unknown-lightning-routing-fees/v1';
             window.plan.approved_limits={principal_msat:200000,fee_reserve_msat:args.request.fee_reserve_msat,total_msat:args.request.total_msat,maximum_dispatches:2};
             return structuredClone(window.plan);
           }
@@ -94,24 +96,31 @@ async def verify(port, debug):
         await call("Page.navigate", dict(url=f"http://127.0.0.1:{port}/?purchase-plan-preview=1"))
         await until("!!document.querySelector('[data-testid=approve-purchase-plan]')")
         assert await js("document.body.innerText.includes('bob@example.test')&&document.body.innerText.includes('carol@example.test')")
-        assert await js("document.body.innerText.includes('publicly link the buyer')")
+        assert await js("document.body.innerText.includes('publicly links your Nostr account')")
+        assert await js("!document.body.innerText.includes('11'.repeat(32))")
+        await js("Array.from(document.querySelectorAll('summary')).find(s=>s.innerText==='PAYMENT DETAILS').click()")
+        assert await js("document.body.innerText.includes('11'.repeat(32))")
+        await js("Array.from(document.querySelectorAll('summary')).find(s=>s.innerText==='PAYMENT DETAILS').click()")
         assert await js("document.querySelector('[data-testid=approve-purchase-plan]').disabled")
         await js("document.querySelector('[data-testid=purchase-approval-check]').click()")
+        assert await js("document.querySelector('[data-testid=approve-purchase-plan]').disabled")
+        await js("document.querySelector('[data-testid=purchase-fee-risk]').click()")
         await until("!document.querySelector('[data-testid=approve-purchase-plan]').disabled")
         await js("document.querySelector('[data-testid=approve-purchase-plan]').click()")
         await until("document.querySelector('[data-testid=plan-parent-approved]').innerText==='true'")
         assert await js("document.querySelector('[data-testid=plan-parent-dispatch-ready]').innerText==='false'")
-        assert await js("window.calls.find(c=>c.cmd==='approve_purchase_plan').args.request.fee_policy==='provider_ceiling'")
+        assert await js("window.calls.find(c=>c.cmd==='approve_purchase_plan').args.request.fee_policy==='unknown_fees_acknowledged'")
         await js("window.plan.wallet_capabilities.methods.push('pay_invoice');document.querySelector('[data-testid=mock-wallet-change]').click()")
         await until("document.querySelector('[data-testid=plan-parent-dispatch-ready]').innerText==='true'")
-        await js("window.plan.legs[0].progress='paid';window.plan.legs[1].progress='uncertain';window.plan.legs[1].can_reconcile=true;window.plan.legs[1].attempt_id='original-attempt';Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='REFRESH ORIGINAL STATE').click()")
+        await js("window.plan.legs[0].progress='paid';window.plan.legs[1].progress='uncertain';window.plan.legs[1].can_reconcile=true;window.plan.legs[1].attempt_id='original-attempt';Array.from(document.querySelectorAll('summary')).find(s=>s.innerText==='PAYMENT DETAILS').click();Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='REFRESH STATUS').click()")
         await until("document.body.innerText.includes('UNCERTAIN — NO REPAYMENT')")
-        assert await js("document.querySelector('[data-testid=plan-parent-dispatch-ready]').innerText==='false'&&document.querySelector('[data-testid=purchase-completion]').innerText.includes('NOT COMPLETED')")
+        assert await js("document.querySelector('[data-testid=plan-parent-dispatch-ready]').innerText==='false'&&!document.querySelector('[data-testid=purchase-completion]').innerText.includes('PURCHASE COMPLETED')")
         await js("Array.from(document.querySelectorAll('button')).find(b=>b.innerText.includes('CHECK ORIGINAL PAYMENT')&&!b.disabled).click()")
         await until("document.querySelector('[data-testid=plan-parent-recovered]').innerText==='1'")
         await until("!!document.querySelector('[data-testid=purchase-completion]')")
-        await js("window.plan.wallet_connected=false;window.plan.approved=false;document.querySelector('[data-testid=mock-wallet-change]').click()")
+        await js("window.plan.wallet_connected=false;window.plan.approved=false;window.plan.approved_limits=null;document.querySelector('[data-testid=mock-wallet-change]').click()")
         await until("document.querySelector('[data-testid=plan-parent-approved]').innerText==='false'")
+        await until("!!document.querySelector('[data-testid=approve-purchase-plan]')")
         assert await js("document.querySelector('[data-testid=approve-purchase-plan]').disabled")
         for width, height, name in [(1920, 1080, "desktop"), (390, 844, "mobile")]:
             await call("Emulation.setDeviceMetricsOverride", dict(width=width, height=height, deviceScaleFactor=1, mobile=width < 500))
@@ -119,7 +128,7 @@ async def verify(port, debug):
             shot = await call("Page.captureScreenshot", dict(format="png", captureBeyondViewport=True))
             OUT.joinpath(f"gate4-plan-{name}.png").write_bytes(base64.b64decode(shot["data"]))
         calls = await js("window.calls")
-        assert all(c["cmd"] in ["get_purchase_plan", "approve_purchase_plan", "resume_split_payment"] for c in calls)
+        assert all(c["cmd"] in ["get_payment_activation", "get_purchase_plan", "approve_purchase_plan", "resume_split_payment"] for c in calls)
         OUT.joinpath("gate4-ui-result.json").write_text(json.dumps(dict(result="PASS", mode="real WASM / mock IPC only", calls=calls, live_payments=0, live_invoices=0), indent=2))
         print("PASS: explicit consent, privacy, parent approval, capability gating, wallet invalidation, partial/uncertain recovery, parent refresh, responsive UI; mock IPC only")
 

@@ -213,7 +213,7 @@ fn wallet_payment_available(loaded: bool, configured: bool, busy: bool) -> bool 
 }
 
 #[component]
-pub fn NwcWalletPanel() -> impl IntoView {
+pub fn NwcWalletPanel(#[prop(default = false)] checkout: bool) -> impl IntoView {
     let wallet = use_context::<NwcWalletContext>().expect("NwcWalletContext not provided");
     let input = RwSignal::new(String::new());
     let confirming = RwSignal::new(false);
@@ -242,12 +242,20 @@ pub fn NwcWalletPanel() -> impl IntoView {
     };
     view! {
         <section class="v2-settings-card" aria-labelledby="settings-wallet-title" style="font:400 12.5px/1.6 ui-monospace,monospace;color:oklch(0.68 0.01 60)">
-            <header class="v2-settings-card-header">
-                <span class="v2-settings-icon material-symbols-outlined" aria-hidden="true">"bolt"</span>
-                <div><p class="v2-store-kicker">"Payments"</p><h2 id="settings-wallet-title">"Lightning wallet"</h2></div>
-            </header>
-            <p style="margin:0">"Connect a compatible Lightning wallet to pay from Arcadestr. In your wallet, create a Nostr Wallet Connect (NWC) connection and paste it below. Treat this address like a password: it can authorize payments. Set a spending limit in your wallet before connecting."</p>
-            <p style="margin:0">"The connection is saved securely on this device for your current account. Disconnecting here removes the saved connection; revoke it in your wallet too if you no longer want it used."</p>
+            {if checkout {view! {
+                <div>
+                    <h2 id="settings-wallet-title" style="margin:0;font:800 14px ui-monospace,monospace;color:#fff">"Connect a Lightning wallet"</h2>
+                    <p style="margin:6px 0 0">"Create a Nostr Wallet Connect (NWC) connection in your wallet with a spending limit. Paste it here and keep it private."</p>
+                </div>
+            }.into_any()} else {view! {
+                <header class="v2-settings-card-header">
+                    <span class="v2-settings-icon material-symbols-outlined" aria-hidden="true">"bolt"</span>
+                    <div><p class="v2-store-kicker">"Payments"</p><h2 id="settings-wallet-title">"Lightning wallet"</h2></div>
+                </header>
+                <p style="margin:0">"Connect a compatible Lightning wallet to pay from Arcadestr. In your wallet, create a Nostr Wallet Connect (NWC) connection and paste it below. Treat this address like a password: it can authorize payments. Set a spending limit in your wallet before connecting."</p>
+                <p style="margin:0">"The connection is saved securely on this device for your current account. Disconnecting here removes the saved connection; revoke it in your wallet too if you no longer want it used."</p>
+            }.into_any()}}
+            <Show when=move || !checkout || wallet.busy.get() || !wallet.loaded.get() || wallet.account.get().is_none()>
             <strong role="status" style="color:oklch(0.8 0.14 195)">{move || {
                 if wallet.account.get().is_none() { "Sign in to configure a wallet".into() }
                 else if wallet.busy.get() { wallet.operation.get().to_string() }
@@ -260,7 +268,8 @@ pub fn NwcWalletPanel() -> impl IntoView {
                     Verification::Failed => "Configured · verification failed; payment can still be attempted",
                 }.into() }
             }}</strong>
-            <crate::ui_v2::components::AdvancedOptions title="WALLET CONNECTION DETAILS">
+            </Show>
+            {(!checkout).then(||view!{<crate::ui_v2::components::AdvancedOptions title="WALLET CONNECTION DETAILS">
             {move || wallet.metadata.get().map(|metadata| view! {
                 <div style="display:grid;gap:4px;overflow-wrap:anywhere">
                     <span>{format!("Wallet pubkey: {}…{}", &metadata.wallet_pubkey[..8], &metadata.wallet_pubkey[metadata.wallet_pubkey.len()-8..])}</span>
@@ -268,7 +277,7 @@ pub fn NwcWalletPanel() -> impl IntoView {
                     {metadata.lud16.map(|address| view! { <span>{format!("Lightning address: {address}")}</span> })}
                 </div>
             })}
-            </crate::ui_v2::components::AdvancedOptions>
+            </crate::ui_v2::components::AdvancedOptions>})}
             <label style="display:grid;gap:6px;font:800 11px ui-monospace,monospace">"WALLET CONNECTION ADDRESS (NWC)"
                 <input type="password" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="NWC connection URI" placeholder="nostr+walletconnect://…"
                     style="min-width:0;width:100%;box-sizing:border-box;padding:10px;border:1px solid oklch(0.32 0.01 60);border-radius:4px;background:#141417;color:#fff;font:400 12px ui-monospace,monospace"
@@ -276,8 +285,9 @@ pub fn NwcWalletPanel() -> impl IntoView {
             </label>
             <button type="button" on:click=save disabled=move || wallet.busy.get() || wallet.account.get().is_none() || input.get().trim().is_empty()
                 style="padding:11px 20px;border:0;border-radius:5px;background:oklch(0.78 0.16 60);color:#0b0b0d;font:800 13px ui-monospace,monospace">
-                {move || if wallet.metadata.get().is_some() { "REPLACE WALLET" } else { "SAVE WALLET" }}
+                {move || if wallet.metadata.get().is_some() { "REPLACE WALLET" } else if checkout { "CONNECT WALLET" } else { "SAVE WALLET" }}
             </button>
+            {(!checkout).then(||view!{
             <p style="margin:0">"After saving, select Verify connection to check whether your wallet responds. This check does not send a payment. Some wallets do not support it."</p>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button type="button" on:click=move |_| { spawn_local(async move { wallet.refresh().await; }); } disabled=move || wallet.busy.get() || wallet.account.get().is_none()
@@ -294,6 +304,7 @@ pub fn NwcWalletPanel() -> impl IntoView {
                 <button type="button" on:click=move |_| confirming.set(false)
                     style="padding:8px;border:1px solid rgba(255,255,255,.22);background:transparent;color:oklch(0.68 0.01 60);font:800 11px ui-monospace,monospace">"CANCEL"</button>
             </Show>
+            })}
             {move || wallet.error.get().map(|error| view! { <p role="alert" style="margin:0;color:oklch(0.65 0.18 25)">{error}</p> })}
         </section>
     }

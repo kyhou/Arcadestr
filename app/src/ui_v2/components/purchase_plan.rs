@@ -1,3 +1,4 @@
+use super::AdvancedOptions;
 use crate::{
     tauri_bridge::{
         invoke_approve_purchase_plan, invoke_get_purchase_plan, invoke_resume_split_payment,
@@ -32,6 +33,14 @@ pub fn msat_label(value: u64) -> String {
         format!("{} sats", value / 1000)
     } else {
         format!("{}.{:03} sats", value / 1000, value % 1000)
+    }
+}
+
+pub(crate) fn payment_recipient_label(leg_id: &str) -> &'static str {
+    match leg_id.split(':').next() {
+        Some("developer") => "Publisher",
+        Some("operator") => "Distribution operator",
+        _ => "Recipient",
     }
 }
 pub fn progress_label(progress: &LegProgress) -> &'static str {
@@ -332,64 +341,84 @@ pub fn PurchasePlanPanel(
     });
     view! {
         <section style=PANEL data-testid="purchase-plan-panel" aria-label="Settlement plan and recovery">
-            <h3 style="margin:0 0 12px;font:800 12px ui-monospace,monospace;letter-spacing:1.5px;color:oklch(0.8 0.16 60)">"◆ SETTLEMENT PLAN"</h3>
-            <p style="color:oklch(0.8 0.14 195)">"Approving the plan does not send a payment or unlock the wallet."</p>
+            <h3 style="margin:0 0 12px;font:800 12px ui-monospace,monospace;letter-spacing:1.5px;color:oklch(0.8 0.16 60)">"◆ ORDER SUMMARY"</h3>
             {move || error.get().map(|e|view!{<p role="alert" style="color:oklch(0.65 0.18 25)">{e}</p>})}
             {move || if busy.get(){Some(view!{<p role="status">"Checking the original plan or payment…"</p>})}else{None}}
             {move || review.get().map(|r|{
                 let can_approve=r.terms_verified && r.wallet_connected && !r.halted && !r.purchase_completed && r.settlement_state=="active" && r.approved_limits.is_none();
                 let immutable=r.approved_limits.is_some();
-                let approve_disabled=move||!can_approve||!fee_risk.get()||!confirmed.get()||busy.get()||!payment_activation.buyer_enabled()||!payment_activation.reported_fees_allowed();
+                let approve_disabled=move||!can_approve||network.get().is_none()||!fee_risk.get()||!confirmed.get()||busy.get()||!payment_activation.buyer_enabled()||!payment_activation.reported_fees_allowed();
                 let state_label=plan_state_label(&r, payment_activation.buyer_enabled());
                 let statuses=r.legs.clone();
+                let leg_count=r.quote.legs.len();
+                let show_approval=!immutable && r.terms_verified && !r.halted && !r.purchase_completed && r.settlement_state=="active";
+                let fee_policy=fee_policy_label(&r);
                 let operator_fees=r.quote.legs.iter().filter(|l|l.role==arcadestr_core::adp_settlement::PaymentRole::Operator).map(|l|l.amount_msat).sum::<u64>();
                 let capabilities=r.wallet_capabilities.as_ref().map(|c|format!("Advertised: pay_invoice {}; lookup_invoice {}. {}",c.supports("pay_invoice"),c.supports("lookup_invoice"),c.network.as_deref().unwrap_or("network unavailable"))).unwrap_or_else(||"Wallet capabilities unavailable; no payment authority inferred.".into());
                 view!{
-                    <p style="color:#fff" data-testid="purchase-game-price">{format!("Game price: {} · included operator fees: {}",msat_label(r.quote.gross_msat),msat_label(operator_fees))}</p>
-                    <p>"Recipients receive exactly the amounts below. Lightning routing fees are charged by your wallet in addition to the game price."</p>
-                    <p>{format!("Maximum payment dispatches: {} — only original plan legs; no atomic batch settlement.",r.quote.legs.len())}</p>
-                    <p>{format!("Buyer: {} · purchase: {}",r.quote.buyer_pubkey,r.quote.quote_id)}</p>
-                    <p>{format!("Listing: {} · original quote: {}",r.quote.listing_event_id,r.quote_event_id)}</p>
-                    <p data-testid="purchase-completion" style="color:oklch(0.8 0.14 195)">{if r.purchase_completed {"PURCHASE COMPLETED — VALIDATED RECEIPT STORED"}else{"PURCHASE NOT COMPLETED — ALL LEGS AND A VALIDATED RECEIPT ARE REQUIRED"}}</p>
-                    <p>{if r.terms_verified {"Developer-accepted terms and deterministic split verified locally."}else{"Original listing/term evidence unavailable or unverified. Approval is disabled; read-only recovery remains available."}}</p>
-                    <p>{capabilities}</p>
-                    <p>"Aggregate receipts publicly link the buyer, listing, recipients, amounts and payment hashes. This reveals the revenue split and can correlate payments. Raw invoices, preimages and refund destinations remain encrypted."</p>
-                    {fee_policy_label(&r).map(|label|view!{<p data-testid="purchase-fee-policy">{label}</p>})}
-                    <p>"Routing fees go to the Lightning network, not to the publisher or the ADP operator. Refunds return the game price only, not network fees. Multiple Lightning payments are not atomic."</p>
-                    <div style="display:grid;gap:10px;margin:14px 0">
+                    <p style="margin:0;color:#fff;font-weight:800" data-testid="purchase-game-price">{format!("{} total",msat_label(r.quote.gross_msat))}</p>
+                    <p style="margin:2px 0 0">{format!("Includes {} in operator fees. Wallet fees are extra.",msat_label(operator_fees))}</p>
+                    <div style="display:grid;gap:10px;margin:12px 0">
                     {r.quote.legs.into_iter().map(|leg|{
                         let status=statuses.iter().find(|s|s.leg_id==leg.leg_id).cloned();
                         let label=status.as_ref().map(|s|progress_label(&s.progress)).unwrap_or("PENDING — NOT VERIFIED");
-                        let payee=status.as_ref().and_then(|s|s.invoice_payee.clone()).unwrap_or_else(||"Not yet disclosed; only the original invoice can be bound.".into());
-                        let attempt=status.as_ref().filter(|s|s.can_reconcile).and_then(|s|s.attempt_id.clone());let disabled=attempt.is_none();
+                        let payee=status.as_ref().and_then(|s|s.invoice_payee.clone()).unwrap_or_else(||"Not yet available".into());
+                        let attempt=status.as_ref().filter(|s|s.can_reconcile).and_then(|s|s.attempt_id.clone());
+                        let pending=status.as_ref().is_none_or(|s|s.progress==LegProgress::Pending);
                         view!{
-                            <article style="padding:12px;border:1px solid rgba(255,255,255,.1);background:#141417" data-testid="purchase-plan-leg">
-                                <strong style="color:#fff">{format!("{} — {}",leg.leg_id,msat_label(leg.amount_msat))}</strong>
-                                <p>{format!("Recipient: {} · destination: {}",leg.recipient_pubkey,leg.destination)}</p>
-                                <p>{format!("Accepted terms: {}",leg.accepted_terms_id.unwrap_or_else(||"Developer listing policy".into()))}</p>
-                                <p>{format!("Original invoice signing key: {payee}")}</p>
-                                <p data-testid="purchase-leg-progress" style="color:oklch(0.8 0.16 60)">{label}</p>
-                                <p data-testid="purchase-leg-fee">{status.as_ref().map(|s|leg_fee_label(&s.progress,s.fees_paid_msat)).unwrap_or_else(||leg_fee_label(&LegProgress::Pending,None))}</p>
-                                <button type="button" style=SECONDARY disabled=move||disabled||busy.get() on:click=move |_|{if let Some(id)=attempt.clone(){recover.run(id);}}>"CHECK ORIGINAL PAYMENT — NO REPAYMENT"</button>
+                            <article style="padding:8px 0;border-bottom:1px solid rgba(255,255,255,.1)" data-testid="purchase-plan-leg">
+                                <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;color:#fff">
+                                    <strong>{payment_recipient_label(&leg.leg_id)}</strong>
+                                    <strong>{msat_label(leg.amount_msat)}</strong>
+                                </div>
+                                <div>{leg.destination}</div>
+                                <p data-testid="purchase-leg-progress" style="margin:2px 0;color:oklch(0.8 0.16 60)">{if pending {"Awaiting payment"}else{label}}</p>
+                                {(!pending).then(||view!{<p data-testid="purchase-leg-fee">{status.as_ref().map(|s|leg_fee_label(&s.progress,s.fees_paid_msat))}</p>})}
+                                {attempt.map(|id|view!{<button type="button" style=SECONDARY disabled=move||busy.get() on:click=move |_|recover.run(id.clone())>"CHECK ORIGINAL PAYMENT"</button>})}
+                                <details style="font-size:11px">
+                                    <summary style="cursor:pointer;color:oklch(0.8 0.14 195)">"Recipient details"</summary>
+                                    <p>{format!("Recipient key: {}",leg.recipient_pubkey)}</p>
+                                    <p>{format!("Accepted terms: {}",leg.accepted_terms_id.unwrap_or_else(||"Developer listing policy".into()))}</p>
+                                    <p>{format!("Invoice signing key: {payee}")}</p>
+                                </details>
                             </article>
                         }
                     }).collect_view()}
                     </div>
-                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
-                        <label>"INVOICE NETWORK"<select style=FIELD disabled=immutable prop:value=move||network.get().map(|n|format!("{n:?}")).unwrap_or_default() on:change:target=move|e|{network.set(match e.target().value().as_str(){"Bitcoin"=>Some(InvoiceNetwork::Bitcoin),"Testnet"=>Some(InvoiceNetwork::Testnet),"Signet"=>Some(InvoiceNetwork::Signet),"Regtest"=>Some(InvoiceNetwork::Regtest),_=>None});confirmed.set(false);}>
-                            <option value="">"Select explicitly"</option><option value="Bitcoin">"Bitcoin"</option><option value="Testnet">"Testnet"</option><option value="Signet">"Signet"</option><option value="Regtest">"Regtest"</option>
-                        </select></label>
-                    </div>
-                    {move || payment_activation.buyer_label().map(|label| view! { <p data-testid="buyer-payment-policy">{label}</p> })}
-                    <p data-testid="purchase-approved-state">{state_label}</p>
-                    <p role="note" data-testid="purchase-fee-warning" style="padding:10px 12px;border:1px solid oklch(0.6 0.15 60);color:oklch(0.85 0.12 70)">{UNKNOWN_ROUTING_FEES_WARNING}</p>
-                    <label style="display:flex;align-items:flex-start;gap:8px;margin:14px 0"><input data-testid="purchase-fee-risk" type="checkbox" disabled=move||immutable||busy.get()||!payment_activation.reported_fees_allowed() prop:checked=move||fee_risk.get() on:change:target=move|e|{fee_risk.set(e.target().checked());confirmed.set(false);}/>{UNKNOWN_ROUTING_FEES_ACKNOWLEDGEMENT}</label>
-                    <p>{move || (!immutable && !payment_activation.reported_fees_allowed()).then_some("This build accepts only wallets that enforce a routing-fee ceiling. Standard NWC wallets cannot be used for approval.")}</p>
-                    <label style="display:flex;align-items:flex-start;gap:8px;margin:14px 0"><input data-testid="purchase-approval-check" type="checkbox" disabled=move||!can_approve||!fee_risk.get()||busy.get()||!payment_activation.buyer_enabled() prop:checked=move||confirmed.get() on:change:target=move|e|confirmed.set(e.target().checked())/>"I approve every recipient, amount, and operator fee shown. Approval alone does not send a payment."</label>
-                    <button data-testid="approve-purchase-plan" type="button" style=move||primary_style(approve_disabled()) disabled=approve_disabled on:click=move |_|approve.run(())>"APPROVE IMMUTABLE PLAN"</button>
+                     {(!r.terms_verified).then(||view!{<p role="note">"We couldn’t verify the original listing or payment terms. You can still check an existing payment."</p>})}
+                     {(!show_approval).then(||view! {
+                         <p data-testid="purchase-completion" role="status">{state_label}</p>
+                     })}
+                     {show_approval.then(||view! {
+                         {r.network.is_none().then(||view!{<label style="display:grid;gap:4px">"INVOICE NETWORK"<select style=FIELD prop:value=move||network.get().map(|n|format!("{n:?}")).unwrap_or_default() on:change:target=move|e|{network.set(match e.target().value().as_str(){"Bitcoin"=>Some(InvoiceNetwork::Bitcoin),"Testnet"=>Some(InvoiceNetwork::Testnet),"Signet"=>Some(InvoiceNetwork::Signet),"Regtest"=>Some(InvoiceNetwork::Regtest),_=>None});confirmed.set(false);}>
+                             <option value="">"Select explicitly"</option><option value="Bitcoin">"Bitcoin"</option><option value="Testnet">"Testnet"</option><option value="Signet">"Signet"</option><option value="Regtest">"Regtest"</option>
+                         </select></label>})}
+                         <p role="note" data-testid="purchase-fee-warning">"Your wallet may add network fees at payment time. Those fees aren't known in advance and may not be refundable."</p>
+                         <p>"Your receipt publicly links your Nostr account, this game, the recipients, amounts, and payment hashes."</p>
+                         {(leg_count>1).then(||view!{<p>{format!("You’ll confirm {leg_count} separate payments.")}</p>})}
+                         {(!r.wallet_connected).then(||view!{<p role="status">"Connect a Lightning wallet to continue."</p>})}
+                         {move || payment_activation.buyer_label().map(|label| view! { <p data-testid="buyer-payment-policy">{label}</p> })}
+                         {move || (payment_activation.buyer_enabled() && !payment_activation.reported_fees_allowed()).then_some("This build requires a wallet that can cap network fees.")}
+                         <label style="display:flex;align-items:flex-start;gap:8px;margin:10px 0"><input data-testid="purchase-fee-risk" type="checkbox" disabled=move||!can_approve||busy.get()||!payment_activation.buyer_enabled()||!payment_activation.reported_fees_allowed() prop:checked=move||fee_risk.get() on:change:target=move|e|fee_risk.set(e.target().checked())/>{UNKNOWN_ROUTING_FEES_ACKNOWLEDGEMENT}</label>
+                         <label style="display:flex;align-items:flex-start;gap:8px;margin:10px 0"><input data-testid="purchase-approval-check" type="checkbox" disabled=move||!can_approve||busy.get()||!payment_activation.buyer_enabled()||!payment_activation.reported_fees_allowed() prop:checked=move||confirmed.get() on:change:target=move|e|confirmed.set(e.target().checked())/>"I approve the recipients, amounts, and included operator fees above."</label>
+                         <button data-testid="approve-purchase-plan" type="button" style=move||primary_style(approve_disabled()) disabled=approve_disabled on:click=move |_|approve.run(())>"APPROVE ORDER"</button>
+                         <p data-testid="purchase-approved-state" style="margin:6px 0 0">"Approval doesn’t send payment."</p>
+                     })}
+                     <AdvancedOptions title="PAYMENT DETAILS">
+                         {fee_policy.map(|label|view!{<p data-testid="purchase-fee-policy">{label}</p>})}
+                         <p>{UNKNOWN_ROUTING_FEES_WARNING}</p>
+                         <p>"Invoices, payment proofs, and refund addresses stay private. Each Lightning payment can succeed or fail separately."</p>
+                         <p>{format!("Invoice network: {}",r.network.map(|n|format!("{n:?}")).unwrap_or_else(||"Not yet known".into()))}</p>
+                         <p>{capabilities}</p>
+                         <p>{format!("Buyer: {} · purchase: {}",r.quote.buyer_pubkey,r.quote.quote_id)}</p>
+                         <p>{format!("Listing: {} · quote: {}",r.quote.listing_event_id,r.quote_event_id)}</p>
+                         <button type="button" style=SECONDARY disabled=move||busy.get() on:click=move |_|refresh.update(|v|*v=v.wrapping_add(1))>"REFRESH STATUS"</button>
+                     </AdvancedOptions>
                 }
             })}
-            <button type="button" style=SECONDARY disabled=move||busy.get() on:click=move |_|refresh.update(|v|*v=v.wrapping_add(1))>"REFRESH ORIGINAL STATE"</button>
+            <Show when=move||review.get().is_none() && !busy.get()>
+                <button type="button" style=SECONDARY on:click=move |_|refresh.update(|v|*v=v.wrapping_add(1))>"RETRY LOADING ORDER"</button>
+            </Show>
         </section>
     }
 }
@@ -414,7 +443,7 @@ pub fn PurchasePlanPreview() -> impl IntoView {
     let parent_review = RwSignal::new(None::<PurchasePlanReview>);
     let recovered = RwSignal::new(0_u64);
     view! {
-        <main style="max-width:1440px;margin:0 auto;padding:24px;box-sizing:border-box;background:#0b0b0d">
+        <main style="display:grid;grid-template-columns:minmax(0,380px);justify-content:center;padding:16px;box-sizing:border-box;background:#0b0b0d">
             <p style="font:600 12px ui-monospace,monospace;color:oklch(0.8 0.14 195)">"LOCAL UI FIXTURE — MOCK IPC ONLY — NO WALLET OR PAYMENT"</p>
             <p data-testid="plan-parent-approved">{move || parent_review.get().is_some_and(|p|p.approved).to_string()}</p>
             <p data-testid="plan-parent-dispatch-ready">{move || parent_review.get().is_some_and(|p|p.dispatch_ready(101)).to_string()}</p>
